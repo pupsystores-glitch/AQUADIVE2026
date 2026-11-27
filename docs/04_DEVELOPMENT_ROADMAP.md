@@ -39,6 +39,27 @@ This section is the canonical record of owner decisions on product scope. Other 
 
 **Phase status, unchanged by D-0:** Phase 7 is **IN PROGRESS** and **TASK 008** stays the active task; P7-C is not authorized. Phase 8 advances only through individually authorized exceptions. The phase order ("Never skip phases") is unchanged.
 
+### D-1 — Phase 7 QA and P7-C deferred to the final QA stage (APPROVED by the owner, 2026-11-28)
+
+*D-1 belongs to the owner product-decision series (D-0, D-1, …). It is unrelated to the P8-4-0 engineering decisions D-1 – D-3 in docs/09 §41.*
+
+**Decision (approved; a scheduling decision only):**
+
+1. The owner confirms that the implemented Phase 7 audio and visual features are **satisfactory for continued development**.
+2. The remaining Phase 7 QA and the **P7-C** closeout are **deferred** to the final, project-wide QA stage before Classic V1.0 acceptance.
+
+**What D-1 changes:** only when the remaining Phase 7 work is done. Other work no longer waits for the Phase 7 closeout, but each package still needs its own authorization (below).
+
+**What D-1 does not change:**
+
+- **Phase status.** Phase 7 stays **IN PROGRESS** and **TASK 008** stays the active task. P7-C stays **not authorized**.
+- **Gates.** No Phase 7 acceptance gate (docs/08 §15; the gate matrix in docs/19 §11) is passed or waived. "Satisfactory for continued development" is not owner acceptance of any step, gate or asset.
+- **Phase 8.** D-1 authorizes no implementation. Every Phase 8 milestone and work package (docs/09 §29, §47), including P8-4b-3 and Stage 2, keeps its own approval requirement.
+- **Audio commercial rights** stay **BLOCKED** until verified (docs/19 §6). D-1 clears no audio file for commercial use.
+- **D-0.** Classic V1.0 stays **play-money-only**; Endless V2 development stays **prohibited**.
+
+**Condition for Classic V1.0 acceptance:** every deferred Phase 7 requirement must be resolved before Classic V1.0 can be accepted. That covers the open gates in docs/19 §11 (audio quality and listening acceptance, audio commercial rights, physical-device QA including the Android device still to be selected under Q14, owner visual acceptance of the seven-size screenshot matrix and the full gameplay loop, accessibility on a device, performance), the record reconciliation (docs/19 §10), the owner review of the deferred Q12 toggle and A5 sliders (docs/08 §1.3), and P7-C itself. When the Classic V1.0 Definition of Done is written (a separate step, see D-0), it must include these items.
+
 ---
 
 ## Sprint Log

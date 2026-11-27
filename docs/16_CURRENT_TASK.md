@@ -210,6 +210,12 @@ The engine (`src/engine`), renderer (`src/rendering`) and shared floor (`src/sha
 - **Open:** Zod S-1, E-RISK-1, D7 (**NOT VERIFIED**), durable secret persistence (P8-7), payout policy, Node 22 verification; the reflection residual of D-1.
 - **Stop condition:** no push; P8-4a is not authorized.
 
+## Current: D-1 — Phase 7 QA and P7-C deferred to the final QA stage — RECORDED (2026-11-28, documentation only, uncommitted)
+
+- **Decision (owner, 2026-11-28, approved; scheduling only):** the implemented Phase 7 audio and visual features are satisfactory for continued development. The remaining Phase 7 QA and the P7-C closeout are deferred to the final project-wide QA stage before Classic V1.0 acceptance. Canonical record: docs/04 "Product Decisions" (not the docs/09 §41 engineering decisions D-1 – D-3).
+- **Not changed:** no Phase 7 acceptance gate is passed or waived; audio commercial rights stay BLOCKED until verified; every Phase 8 work package keeps its own approval requirement (P8-4b-3 is **not** authorized); Classic V1.0 stays play-money-only; Endless V2 stays prohibited. Every deferred Phase 7 requirement must be resolved before Classic V1.0 acceptance.
+- **Status:** TASK 008 stays active; Phase 7 stays **IN PROGRESS**; P7-C is not authorized. **Stop condition:** no Git action and no implementation without separate owner authorization.
+
 ## Current: D-0 — Classic V1.0 product scope — RECORDED (2026-11-27, documentation only, uncommitted)
 
 - **Decision (owner, 2026-11-27, approved):** Classic V1.0 must be a complete, server-authoritative, online multiplayer, play-money-only game. The local Classic is a development baseline, not the final product. Endless V2 may not be developed until Classic V1.0 is fully completed, verified, accepted and approved by the owner. Canonical record: docs/04 "Product Decisions".

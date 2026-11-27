@@ -499,6 +499,15 @@ Status:
 | Not authorized by D-0 | Any implementation; every Phase 8 milestone and work package keeps its own authorization gate; the Classic V1.0 Definition of Done is not yet written; docs/09 §3.1 stays RECOMMENDED and OD-1 … OD-21 keep their recorded status; no Endless or live multiplayer work |
 | Task status | Not a task. **TASK 008 stays active**; Phase 7 stays **IN PROGRESS** |
 
+## D-1 — Phase 7 QA and P7-C deferred to the final QA stage (owner scheduling decision, documentation only, 2026-11-28)
+
+| Item | Status |
+| --- | --- |
+| Decision | **APPROVED by the owner, 2026-11-28.** The implemented Phase 7 audio and visual features are satisfactory for continued development; the remaining Phase 7 QA and the P7-C closeout are deferred to the final project-wide QA stage before Classic V1.0 acceptance. Scheduling only. Canonical record: docs/04 "Product Decisions" (not the docs/09 §41 engineering decisions D-1 – D-3) |
+| Not changed by D-1 | No Phase 7 acceptance gate is passed or waived; P7-C stays not authorized; every Phase 8 work package (P8-4b-3, Stage 2 and later) keeps its own approval requirement; audio commercial rights stay BLOCKED until verified; Classic V1.0 stays play-money-only; Endless V2 stays prohibited |
+| Before Classic V1.0 acceptance | Every deferred Phase 7 requirement (docs/19 §10, §11; docs/08 §15) and P7-C must be resolved |
+| Task status | Not a task. **TASK 008 stays active**; Phase 7 stays **IN PROGRESS** |
+
 ---
 
 Only one task may be active at a time.

@@ -405,6 +405,13 @@ M2 (the rest of integer minor units) is still deferred.
 - **Frontend:** client `.output/public` 27 / 27 files byte-identical to a `git archive` build of `HEAD`.
 - **Limitations:** the authority classes stay reachable by reflection and `GameEngine` accepts any duck-typed authority (residual, documented); a computed property access with a non-literal key is not resolved statically; on Windows a second, differently-cased absolute path to the fairness module (`c:\` vs `C:\`) loads a second fairness instance (found in a scratch harness; the bundle's own relative `require` is unaffected; P8-4a must load the bundle by a relative require).
 
+## D-1 — Phase 7 QA and P7-C deferred to the final QA stage (owner scheduling decision; documentation only; recorded 2026-11-28, uncommitted)
+
+- **Date:** 2026-11-28
+- **Decision (approved by the owner):** the implemented Phase 7 audio and visual features are satisfactory for continued development. The remaining Phase 7 QA and the P7-C closeout are deferred to the final project-wide QA stage before Classic V1.0 acceptance. A scheduling decision only. Canonical record: docs/04 "Product Decisions" (product-decision series; not the docs/09 §41 engineering decisions D-1 – D-3).
+- **Files:** M `docs/04` (new D-1 entry under "Product Decisions"), `docs/14`, `docs/15`, `docs/16`. No source, test, asset, engine bundle, integrity manifest, configuration or dependency change. The uncommitted I-07 diagnostic files and the uncommitted Q14 updates in `docs/08` and `docs/19` are untouched.
+- **Not changed:** no Phase 7 acceptance gate is passed or waived; P7-C stays not authorized; every Phase 8 work package (P8-4b-3, Stage 2 and later) keeps its own approval requirement; audio commercial rights stay BLOCKED until verified; Classic V1.0 stays play-money-only; Endless V2 stays prohibited. Every deferred Phase 7 requirement must be resolved before Classic V1.0 acceptance. TASK 008 stays active and Phase 7 stays **IN PROGRESS**.
+
 ## D-0 — Classic V1.0 product scope (owner product decision; documentation only; recorded 2026-11-27, uncommitted)
 
 - **Date:** 2026-11-27
