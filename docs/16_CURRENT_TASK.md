@@ -210,6 +210,12 @@ The engine (`src/engine`), renderer (`src/rendering`) and shared floor (`src/sha
 - **Open:** Zod S-1, E-RISK-1, D7 (**NOT VERIFIED**), durable secret persistence (P8-7), payout policy, Node 22 verification; the reflection residual of D-1.
 - **Stop condition:** no push; P8-4a is not authorized.
 
+## Current: D-0 — Classic V1.0 product scope — RECORDED (2026-11-27, documentation only, uncommitted)
+
+- **Decision (owner, 2026-11-27, approved):** Classic V1.0 must be a complete, server-authoritative, online multiplayer, play-money-only game. The local Classic is a development baseline, not the final product. Endless V2 may not be developed until Classic V1.0 is fully completed, verified, accepted and approved by the owner. Canonical record: docs/04 "Product Decisions".
+- **Approved scope vs. unapproved work:** D-0 fixes the product target only. It authorizes no implementation: every Phase 8 milestone and work package (P8-4b-3, Stage 2 and later) keeps its own authorization gate; the Classic V1.0 Definition of Done is not yet written; docs/09 §3.1 stays RECOMMENDED.
+- **Status:** TASK 008 stays active; Phase 7 stays **IN PROGRESS**; P7-C is not authorized. **Stop condition:** no Git action and no Endless or multiplayer implementation without separate owner authorization.
+
 ## Current: Phase 7 owner decisions Q12 = W and A5 = W — RECORDED (2026-11-27, documentation only, uncommitted)
 
 - **Authorization (owner, 2026-11-27):** after the Phase 7 closeout decision-preparation report (read-only), a documentation-only decision-record update. No source, test, asset, manifest, configuration or dependency change; no staging, commit or push.

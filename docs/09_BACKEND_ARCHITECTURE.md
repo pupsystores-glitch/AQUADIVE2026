@@ -123,6 +123,8 @@ This document does **not** claim that AQUADIVE is licensed, certified, audited, 
 
 ## 3. Phase 8 MVP scope and non-goals (RECOMMENDED)
 
+> ▶ **D-0 (owner, 2026-11-27; recorded in docs/04 "Product Decisions"):** Classic V1.0 must be a complete, server-authoritative, online multiplayer, play-money-only game; the local Classic is a development baseline; Endless V2 may not be developed before Classic V1.0 is completed and approved. D-0 approves the product target only: the list in §3.1 stays RECOMMENDED, OD-1 … OD-21 keep their recorded status, and every milestone in §29 keeps its own authorization gate.
+
 ### 3.1 MVP scope
 
 1. One global round loop, server-authoritative, running the existing engine headless.

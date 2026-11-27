@@ -491,6 +491,14 @@ Status:
 | Open | Same-OS-user limits (Stage 2: separate OS user / supervisor, not authorized); SD-9 / F-6; F-1 / F-2 / F-4; **D7 NOT VERIFIED**; A-1 / A-2; D10 / OD-11; P8-7; C4 / OD-8; Zod S-1, E-RISK-1, Node 22 (≥ 22.13 for `--permission`), Linux |
 | Next | **Stop.** The next work package requires separate owner authorization; no push. Stage 2, P8-4b-3 and live integration are not authorized |
 
+## D-0 — Classic V1.0 product scope (owner product decision, documentation only, 2026-11-27)
+
+| Item | Status |
+| --- | --- |
+| Decision | **APPROVED by the owner, 2026-11-27.** Classic V1.0 = a complete, server-authoritative, online multiplayer, play-money-only game; the local Classic is a development baseline (E0 `0c543b5`); Endless V2 may not be developed until Classic V1.0 is completed, verified, accepted and approved by the owner. Canonical record: docs/04 "Product Decisions" |
+| Not authorized by D-0 | Any implementation; every Phase 8 milestone and work package keeps its own authorization gate; the Classic V1.0 Definition of Done is not yet written; docs/09 §3.1 stays RECOMMENDED and OD-1 … OD-21 keep their recorded status; no Endless or live multiplayer work |
+| Task status | Not a task. **TASK 008 stays active**; Phase 7 stays **IN PROGRESS** |
+
 ---
 
 Only one task may be active at a time.

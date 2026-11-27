@@ -16,6 +16,31 @@ Never work ahead without approval.
 
 ---
 
+## Product Decisions
+
+This section is the canonical record of owner decisions on product scope. Other documents point here and do not restate these decisions.
+
+### D-0 — Classic V1.0 product scope (APPROVED by the owner, 2026-11-27)
+
+**Decision (approved):**
+
+1. **AQUADIVE Classic V1.0** must be a complete, **server-authoritative, online multiplayer, PLAY-MONEY-ONLY** game.
+2. The existing local Classic (the browser game with its per-browser `LocalRoundAuthority` and in-memory play-money wallet) is a **development baseline, not the final product**. Its preserved behaviour is pinned by the E0 baseline tests (`0c543b5`).
+3. **Endless V2** (the proposed Endless Ocean V2 game mode, analysed so far only in read-only reports that are not part of `/docs`) may not be developed: no code, engine or fairness-version change, route, stub or feature flag, until Classic V1.0 is fully completed, verified, accepted **and** approved by the owner.
+
+**What D-0 approves:** the product target and the order of products (Classic V1.0 first; Endless V2 only afterwards). Nothing else.
+
+**What D-0 does not approve (still needs separate owner authorization):**
+
+- **Implementation.** D-0 authorizes no work package. Every Phase 8 milestone and work package (docs/09 §29, §47), including P8-4b-3, Stage 2 and the network, identity, ledger and betting milestones, stays subject to its own individual authorization gate, as do the economy analysis E-A and any phase-gate exception. D-0 starts no live multiplayer or Endless implementation.
+- **The detailed scope.** The Phase 8 MVP list (docs/09 §3.1) stays **RECOMMENDED**. The Phase 8 owner decisions OD-1 … OD-21 (docs/09 §31.3, §34.14) stay as recorded; D-0 matches the play-money recommendation of OD-2 and the owner directive of 2026-11-18 (docs/09 §34), but does not change OD-2's recorded status.
+- **A Definition of Done.** The acceptance criteria that make Classic V1.0 "complete, verified and accepted" are not yet written. They need a separate, owner-approved documentation step.
+- **Real money.** Real-money operation stays excluded (docs/09 §3.2, §30).
+
+**Phase status, unchanged by D-0:** Phase 7 is **IN PROGRESS** and **TASK 008** stays the active task; P7-C is not authorized. Phase 8 advances only through individually authorized exceptions. The phase order ("Never skip phases") is unchanged.
+
+---
+
 ## Sprint Log
 
 Sprints are the execution units of this roadmap; each sprint delivers into one or more phases.
@@ -212,6 +237,8 @@ Status: Pending — **not started.** *2026-11-18, P8-0: the owner authorized Pha
 *2026-11-25, P8-4b-2 (implementation exception, OFFLINE DEVELOPMENT ONLY — not production activation): the owner authorized **P8-4b-2 — the offline deterministic Global Round Scheduler** under decisions SD-1 … SD-10 (docs/09 §46). Implemented 2026-11-25; the independent acceptance audit concluded **ACCEPT ONLY AFTER SPECIFIC CORRECTIONS**; the owner-authorized security corrections H-1 (options read once: no source substitution), M-1 (module-private seal opener), L-1 (clock safety) and L-2 (contained asynchronous failures) are applied. Status: **IMPLEMENTED, SECURITY CORRECTIONS APPLIED, BUT NOT YET FINALLY ACCEPTED OR COMMITTED** (uncommitted, not pushed). Trusted manifest still 40 files, 5 scheduler entries changed (`421ca5ed…`), bundle unchanged. No reveal protocol (P8-4b-3 not authorized), network, betting or settlement; not production-ready. D7 (**NOT VERIFIED**), D10 / OD-11, P8-7, A-1 / A-2, F-1 / F-2 / F-4, SD-9 / F-6 and C4 / OD-8 stay open; AQUADIVE stays **play-money only**. The owner later committed P8-4b-2 as `5d90e5f`. R-1 (a replaced source `claim` let same-process code play a chosen 77.77×) was then remediated under an R-1-only authorization in `server/src/scheduler` (one-time binder, source-authenticated seals, frozen modules, references bound at load, process-wide one-scheduler record; docs/09 §46). **R-1b** (forged results through the controller's verifier path: RoundScript verification, canonical check, message parser, worker entry / class / environment) was then remediated under an R-1b authorization in `server/src/prep` and `server/src/round` (references bound at load, module-private worker entry, explicit worker environment, frozen modules); its candidate `d2704520…` supersedes the R-1 candidate `24d3b8df…`. After independent re-verification the owner approved the R-1 / R-1b checkpoint: candidate `d2704520…` installed as the trusted manifest; **R-1 and R-1b REMEDIATED FOR OFFLINE DEVELOPMENT**. Shared-built-in patches remain a limit only process isolation removes: the isolated authority process is the owner-approved direction — **Stage 1 — Isolated Authority Host (offline development)** is the next planned work package, **not implemented and not authorized**. Offline development only; P8-4b-2 is **not production-ready**.*
 
 *2026-11-26, Stage 1 (implementation exception, OFFLINE DEVELOPMENT ONLY — not production activation): the owner authorized **Stage 1 — Isolated Authority Host** on baseline `e403f35` (docs/09 §47). The offline Global Round Scheduler, its preparation worker, verification, seals, disclosure, chain and clock now run in a dedicated Node.js child process (the Authority, `server/src/authority/`), launched with the Node permission model, a fixed environment and two one-way pipes; the application process holds only a relay that retrieves tick-public events by sequence number over a strictly validated, bounded IPC protocol, and fails closed on any loss or violation (no restart). Vectors A / B unchanged. Trusted manifest `b44264d2…` (44 files) installed (owner-approved) and verified. Status: **IMPLEMENTED; ACCEPTED WITH CONDITIONS FOR OFFLINE LOCAL DEVELOPMENT ONLY** (owner, 2026-11-27; server Vitest 986 passed + 5 todo, 0 failed; root Vitest 2,586 passed, 0 failed; scoped ESLint on the 15 Stage 1 code files 0 errors / 0 warnings, full-project ESLint not completed; one local checkpoint commit authorized, not pushed). **Not production-ready.** Same-OS-user isolation only: a separate OS user / supervisor (Stage 2) is required before any network activation and is not authorized; P8-4b-3, live gameplay and production stay out of scope; AQUADIVE stays **play-money only**.*
+
+*2026-11-27, D-0 (owner product decision, documentation only): Classic V1.0 is the server-authoritative, online multiplayer, play-money-only game this phase works toward; Endless V2 is prohibited until Classic V1.0 is completed and approved. D-0 authorizes no milestone; each one keeps its own authorization gate. See "Product Decisions" above.*
 
 Objectives
 

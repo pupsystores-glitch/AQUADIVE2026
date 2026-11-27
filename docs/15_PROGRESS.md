@@ -405,6 +405,13 @@ M2 (the rest of integer minor units) is still deferred.
 - **Frontend:** client `.output/public` 27 / 27 files byte-identical to a `git archive` build of `HEAD`.
 - **Limitations:** the authority classes stay reachable by reflection and `GameEngine` accepts any duck-typed authority (residual, documented); a computed property access with a non-literal key is not resolved statically; on Windows a second, differently-cased absolute path to the fairness module (`c:\` vs `C:\`) loads a second fairness instance (found in a scratch harness; the bundle's own relative `require` is unaffected; P8-4a must load the bundle by a relative require).
 
+## D-0 — Classic V1.0 product scope (owner product decision; documentation only; recorded 2026-11-27, uncommitted)
+
+- **Date:** 2026-11-27
+- **Decision (approved by the owner):** Classic V1.0 must be a complete, server-authoritative, online multiplayer, play-money-only game. The local Classic is a development baseline, not the final product. Endless V2 may not be developed until Classic V1.0 is fully completed, verified, accepted and approved by the owner. Canonical record: docs/04 "Product Decisions".
+- **Files:** M `docs/04` (new "Product Decisions" section; Phase 8 pointer), `docs/09` (§3 pointer), `docs/14`, `docs/15`, `docs/16`. No source, test, asset, engine bundle, integrity manifest, configuration or dependency change. The uncommitted I-07 files and the E0 commit `0c543b5` are untouched.
+- **Not changed:** no work package is authorized. Each Phase 8 milestone keeps its own authorization gate; docs/09 §3.1 stays RECOMMENDED; OD-1 … OD-21 keep their recorded status; the Classic V1.0 Definition of Done is still to be written. TASK 008 stays active and Phase 7 stays **IN PROGRESS**.
+
 ## Phase 7 owner decisions Q12 = W and A5 = W (documentation only; recorded 2026-11-27, uncommitted)
 
 - **Date:** 2026-11-27
