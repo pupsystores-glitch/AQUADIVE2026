@@ -266,17 +266,20 @@ describe("build integrity (P8-4a-1, the trusted manifest)", () => {
     expect(m.schema).toBe("aquadive.engine-integrity");
     // The round runtime's loaded closure (29 files) plus the offline preparation worker's three
     // compiled components (owner-approved P8-4b-0 expansion; they are not part of this closure)
-    // and the offline Global Round Scheduler's eight (owner-approved P8-4b-2 expansion).
+    // and the offline Global Round Scheduler's eight (owner-approved P8-4b-2 expansion), ten since
+    // P8-4c-1 (+ bet-book, lag-guard).
     const prep = [
       "server/src/prep/controller.js",
       "server/src/prep/prep-worker.js",
       "server/src/prep/protocol.js",
     ];
     const scheduler = [
+      "bet-book",
       "clock",
       "core",
       "disclosure",
       "events",
+      "lag-guard",
       "scheduler",
       "sealed",
       "source",
@@ -293,7 +296,7 @@ describe("build integrity (P8-4a-1, the trusted manifest)", () => {
     expect(m.files.map((f: Report) => f.path)).toEqual(
       [...main.closure, ...prep, ...scheduler, ...authority].sort(),
     );
-    expect(m.files).toHaveLength(44);
+    expect(m.files).toHaveLength(46);
     expect(m.files.find((f: Report) => f.path === "engine/engine.cjs").sha256).toBe(
       main.bundleSha256,
     );

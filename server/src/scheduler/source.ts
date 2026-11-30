@@ -127,10 +127,12 @@ const sealing = claimSourceSealing();
 export const SCHEDULER_SOURCE_LOCATION = "server/src/scheduler/source.js";
 export const SCHEDULER_DRIVER_LOCATION = "server/src/scheduler/scheduler.js";
 export const SCHEDULER_PROTECTED_FILES = Object.freeze([
+  "server/src/scheduler/bet-book.js",
   "server/src/scheduler/clock.js",
   "server/src/scheduler/core.js",
   "server/src/scheduler/disclosure.js",
   "server/src/scheduler/events.js",
+  "server/src/scheduler/lag-guard.js",
   SCHEDULER_DRIVER_LOCATION,
   "server/src/scheduler/sealed.js",
   SCHEDULER_SOURCE_LOCATION,

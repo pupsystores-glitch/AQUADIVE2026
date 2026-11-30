@@ -668,7 +668,8 @@ describe("integrity (src/prep is protected: owner-approved P8-4b-0 expansion)", 
     const m = JSON.parse(readFileSync(TRUSTED_MANIFEST, "utf8"));
     // 32 until P8-4b-2; + the scheduler's eight files (owner-approved P8-4b-2 expansion);
     // + the Isolated Authority Host's four (owner-approved Stage 1 expansion).
-    expect(m.files).toHaveLength(44);
+    // + the two P8-4c-1 scheduler files (bet-book, lag-guard).
+    expect(m.files).toHaveLength(46);
     expect(
       m.files.map((f: Report) => f.path).filter((p: string) => p.startsWith("server/src/prep/")),
     ).toEqual(PREP_FILES);
@@ -756,8 +757,8 @@ describe("integrity (src/prep is protected: owner-approved P8-4b-0 expansion)", 
       files: trusted.files.filter((f: Report) => !f.path.startsWith("server/src/prep/")),
     };
     // 29 before P8-4b-2; the scheduler's eight (P8-4b-2) and the Authority's four (Stage 1)
-    // files stay current in this copy.
-    expect(stale.files).toHaveLength(41);
+    // files stay current in this copy (the scheduler's ten since P8-4c-1).
+    expect(stale.files).toHaveLength(43);
     const stalePath = join(copy, "..", "integrity", "engine-manifest.json");
     writeFileSync(stalePath, `${JSON.stringify(stale, null, 2)}\n`);
     const r = probe(copy, "integrity");

@@ -38,6 +38,13 @@
 //   closure                    the scheduler's loaded module closure (all protected files)
 //   startup                    the compiled application loads no scheduler module
 //   bench <rounds>             random chain: processing time per poll, delivery latency, memory
+//   betting <A|B>              P8-4c-1: synthetic bets / cashouts through the compiled driver
+//   betting-lag                P8-4c-1: LG-1 lag suspension through the compiled driver
+//   betting-lag-open           P8-4c-1 Stage A.1: one LG-1 breach whose catch-up crosses a
+//                              round's opening tick (startup round 1; round 3 → 4 mid-run)
+//   live <rounds>              P8-4c-1: real engine rounds (in process) on the compiled core and
+//                              bet book, every tick and decision checked against the RoundScript
+//   samples <A|B>              P8-4c-1: the vector chain's multiplier series, prepared in process
 "use strict";
 const path = require("node:path");
 const { inspect } = require("node:util");
@@ -1221,6 +1228,500 @@ const main = async () => {
         : attempt(() => GlobalRoundScheduler.create({ clock: new SimulatedClock(0n), source }));
     if (source !== null) await source.close();
     return emit({ start, create });
+  }
+
+  // ---- P8-4c-1 Stage A: synthetic betting, cashout timing, lag guard (no money) ------------
+
+  const T = (epoch, k) => modules.tickInstantNs(epoch, k);
+  const placeCmd = (roundId, i, requestId) => ({
+    type: "bet.place",
+    requestId,
+    player: `p${i >> 1}`,
+    slot: i & 1,
+    roundId,
+    stake: 100 + i,
+  });
+  const cashCmd = (roundId, i, requestId) => ({
+    type: "bet.cashout",
+    requestId,
+    player: `p${i >> 1}`,
+    slot: i & 1,
+    roundId,
+  });
+
+  if (scenario === "betting") {
+    // The public vector chain through the real worker and the compiled driver. Polls land on
+    // every tick instant; commands land at the start of their receipt interval, at its end before
+    // the poll of that instant, or at its end after it (the exact-instant tie). 1,200 bets per
+    // round; one cashout per dive boundary k = 1, 2, … (≤ 1,000) until one is refused; a second cashout at
+    // k = 1 with another receipt. The test checks every decision against the in-process scripts.
+    const source = await PrepWorkerRoundSource.start({
+      mode: "test",
+      chain: "public-test-vectors",
+      vectorSalt: arg,
+    });
+    const inner = new SimulatedClock(5_000_000_000n);
+    let reads = 0;
+    const clock = {
+      nowNs() {
+        reads += 1;
+        return inner.nowNs();
+      },
+    };
+    const s = GlobalRoundScheduler.create({ clock, source, eventCapacity: 4096 });
+    const report = { notStarted: attempt(() => s.submit({})), rounds: [] };
+    const epoch = inner.nowNs();
+    s.start();
+    await awaitDelivery(s);
+    let tick = 0;
+    const pollTo = async (k) => {
+      while (tick < k && s.state !== "halted") {
+        tick += 1;
+        inner.setNs(T(epoch, tick));
+        s.poll();
+        await awaitDelivery(s);
+      }
+    };
+    const readsPerSubmit = new Set();
+    /** variant 0: T(g−1) + 1; 1: T(g) before the poll of g; 2: T(g) after it (the tie). */
+    const submitAt = async (g, variant, command) => {
+      await pollTo(variant === 2 ? g : g - 1);
+      inner.setNs(variant === 0 ? T(epoch, g - 1) + 1n : T(epoch, g));
+      const before = reads;
+      const d = s.submit(command);
+      readsPerSubmit.add(reads - before);
+      return d;
+    };
+    const BETS = 1200;
+    let lastRound = 0;
+    while (s.state !== "halted") {
+      const r = s.snapshot().round;
+      if (r === null || r.number === lastRound) {
+        await pollTo(tick + 1);
+        continue;
+      }
+      lastRound = r.number; // opened at the last polled tick
+      if (r.openedAtTick !== tick) throw new Error("round opened between polls");
+      const open = r.openedAtTick;
+      const out = { n: r.number, open, places: {}, cashouts: [], twin: null };
+      const plan = [];
+      for (let i = 0; i < BETS; i++) {
+        plan.push({ i, g: open + 1 + Math.floor((i * 300) / BETS), v: i % 3 });
+      }
+      plan.sort((a, b) => a.g - b.g || a.v - b.v || a.i - b.i);
+      for (const { i, g, v } of plan) {
+        const d = await submitAt(g, v, placeCmd(r.roundId, i, `b${r.number}-${i}`));
+        const key = d.accepted ? "accepted" : d.code;
+        out.places[key] = (out.places[key] ?? 0) + 1;
+      }
+      // One cashout per dive boundary k ≤ 1,000 until refused (bets 1,000 … 1,198 stay open, so a
+      // long floor round keeps bonus-eligible bets); bet BETS − 1 is the twin at k = 1.
+      for (let k = 1; k <= 1000; k++) {
+        const g = open + 300 + k;
+        const v = k % 3;
+        const d = await submitAt(g, v, cashCmd(r.roundId, k - 1, `c${r.number}-${k}`));
+        const terminal = s
+          .events()
+          .find(
+            (e) =>
+              (e.type === "round.crashed" || e.type === "round.impact") && e.round === r.number,
+          );
+        out.cashouts.push({
+          k,
+          v,
+          accepted: d.accepted,
+          code: d.code,
+          multiplier: d.multiplier,
+          diveBoundary: d.diveBoundary,
+          boundaryTick: d.boundaryTick,
+          terminalPublicAtView: terminal !== undefined && terminal.tick <= g - 1,
+        });
+        if (k === 1) {
+          const twin = await submitAt(
+            g,
+            v === 2 ? 2 : v + 1,
+            cashCmd(r.roundId, BETS - 1, `t${r.number}`),
+          );
+          out.twin = {
+            accepted: twin.accepted,
+            multiplier: twin.multiplier,
+            boundaryTick: twin.boundaryTick,
+          };
+        }
+        if (!d.accepted) break;
+      }
+      // Play the round to its end, then record its bets.
+      while (s.state !== "halted" && s.snapshot().round?.number === r.number)
+        await pollTo(tick + 1);
+      const bets = s.bets(r.number);
+      out.bets = {};
+      for (const b of bets.bets) {
+        const key = `${b.status}:${b.bonusEligible}`;
+        out.bets[key] = (out.bets[key] ?? 0) + 1;
+      }
+      out.lastCashed = bets.bets.filter((b) => b.status === "cashed").at(-1) ?? null;
+      report.rounds.push(out);
+    }
+    report.digest = s.digest;
+    report.events = s.events();
+    report.snapshot = s.snapshot();
+    report.readsPerSubmit = [...readsPerSubmit];
+    report.betStats = s.betStats();
+    report.lagStats = s.lagStats();
+    report.afterHalt = s.submit(placeCmd("ab".repeat(32), 0, "late"));
+    await s.close();
+    return emit(report);
+  }
+
+  if (scenario === "betting-lag") {
+    // LG-1 through the compiled driver: an invalid threshold is refused without using up the
+    // process's one scheduler; a 300 ms stall in round 1's dive suspends round 2's bets only; an
+    // exact-threshold (250 ms) stall in round 3 suspends nothing.
+    const source = await PrepWorkerRoundSource.start({
+      mode: "test",
+      chain: "public-test-vectors",
+      vectorSalt: "A",
+    });
+    const clock = new SimulatedClock(5_000_000_000n);
+    const report = {
+      invalid: [0, 60_001, 1.5, "250", null].map((v) =>
+        attempt(() => GlobalRoundScheduler.create({ clock, source, lagThresholdMs: v })),
+      ),
+    };
+    const s = GlobalRoundScheduler.create({ clock, source, lagThresholdMs: 250 });
+    const epoch = clock.nowNs();
+    s.start();
+    await awaitDelivery(s);
+    let tick = 0;
+    const pollTo = async (k, stallNs = 0n) => {
+      while (tick < k && s.state !== "halted") {
+        tick += 1;
+        clock.setNs(T(epoch, tick) + stallNs);
+        s.poll();
+        tick = modules.ticksElapsed(epoch, clock.nowNs());
+        await awaitDelivery(s);
+      }
+    };
+    const stalls = { 1: 300_000_000n, 3: 250_000_000n };
+    report.decisions = {};
+    for (let n = 1; n <= 5; n++) {
+      while (s.snapshot().round?.number !== n) await pollTo(tick + 1);
+      const r = s.snapshot().round;
+      await pollTo(r.openedAtTick + 99);
+      clock.setNs(T(epoch, r.openedAtTick + 100));
+      report.decisions[`place${n}`] = s.submit(placeCmd(r.roundId, 0, `p${n}`));
+      await pollTo(r.openedAtTick + 300);
+      clock.setNs(T(epoch, r.openedAtTick + 301));
+      report.decisions[`cash${n}`] = s.submit(cashCmd(r.roundId, 0, `c${n}`));
+      if (stalls[n] !== undefined) await pollTo(r.openedAtTick + 302, stalls[n]);
+    }
+    report.lagStats = s.lagStats();
+    report.events = s.events();
+    s.stop();
+    report.afterStop = s.submit(placeCmd("ab".repeat(32), 0, "x"));
+    await s.close();
+    return emit(report);
+  }
+
+  if (scenario === "betting-lag-open") {
+    // Stage A.1 C-1 (owner decision LG-1 startup behaviour): ONE late catch-up (a 300 ms stall,
+    // threshold 250 ms) whose range crosses a round's opening tick moves the public lastRound from
+    // `before` to `after` = before + 1, so LG-1 suspends bet.place in rounds before + 1 … after + 1:
+    // the round that catch-up opened AND the round after it; the round after those admits again.
+    // Twice through the compiled driver: across round 1's opening (the startup tick, after the
+    // scheduler start) and across round 3's end, which is round 4's opening (gap 0), mid-run.
+    const source = await PrepWorkerRoundSource.start({
+      mode: "test",
+      chain: "public-test-vectors",
+      vectorSalt: "A",
+    });
+    const clock = new SimulatedClock(5_000_000_000n);
+    const s = GlobalRoundScheduler.create({ clock, source, lagThresholdMs: 250 });
+    const epoch = clock.nowNs();
+    s.start();
+    await awaitDelivery(s);
+    let tick = 0;
+    const pollTo = async (k) => {
+      while (tick < k && s.state !== "halted") {
+        tick += 1;
+        clock.setNs(T(epoch, tick));
+        s.poll();
+        tick = modules.ticksElapsed(epoch, clock.nowNs());
+        await awaitDelivery(s);
+      }
+    };
+    const view = () => {
+      const v = s.snapshot();
+      return {
+        tick: v.tick,
+        lastRound: v.lastRound,
+        round: v.round?.number ?? null,
+        openedAtTick: v.round?.openedAtTick ?? null,
+        phase: v.round?.phase ?? null,
+      };
+    };
+    // Every tick up to openTick − 1 on time, then the one late poll at instant(openTick) + 300 ms.
+    const crossing = async (openTick) => {
+      await pollTo(openTick - 1);
+      const pre = view();
+      const breachesBefore = s.lagStats().breaches;
+      clock.setNs(T(epoch, openTick) + 300_000_000n);
+      s.poll();
+      tick = modules.ticksElapsed(epoch, clock.nowNs());
+      await awaitDelivery(s);
+      const st = s.lagStats();
+      return {
+        openTick,
+        pre,
+        post: view(),
+        newBreaches: st.breaches - breachesBefore,
+        suspendedRounds: st.suspendedRounds,
+      };
+    };
+    // One bet.place, received inside round n's betting window (10 ticks after the later of its
+    // opening and the current tick).
+    const placeIn = async (n) => {
+      while (s.snapshot().round?.number !== n && s.state !== "halted") await pollTo(tick + 1);
+      const r = s.snapshot().round;
+      const at = Math.max(r.openedAtTick, tick) + 10;
+      await pollTo(at - 1);
+      clock.setNs(T(epoch, at));
+      return s.submit(placeCmd(r.roundId, 0, `p${n}`));
+    };
+    const { ADMISSION_DEADLINE_TICKS } = load("server/src/scheduler/timeline.js");
+    const report = { decisions: {} };
+    // Round 1 opens at tick ADMISSION_DEADLINE_TICKS after the start (timeline.ts).
+    report.startup = await crossing(ADMISSION_DEADLINE_TICKS);
+    for (const n of [1, 2, 3]) report.decisions[`place${n}`] = await placeIn(n);
+    // Round 3 to its last phase (crashed / chests), whose end tick is round 4's opening tick.
+    while (
+      s.state !== "halted" &&
+      !(
+        s.snapshot().round?.number === 3 && ["crashed", "chests"].includes(s.snapshot().round.phase)
+      )
+    ) {
+      await pollTo(tick + 1);
+    }
+    report.midRun = await crossing(s.snapshot().round.phaseEndsAtTick);
+    for (const n of [4, 5, 6]) report.decisions[`place${n}`] = await placeIn(n);
+    report.lagStats = s.lagStats();
+    report.events = s.events();
+    report.state = s.state;
+    s.stop();
+    await s.close();
+    return emit(report);
+  }
+
+  if (scenario === "live") {
+    // 1,000+ REAL engine rounds (a fresh development chain prepared in process), each played by
+    // the compiled pure core through a test seal, with the compiled bet book deciding exactly as
+    // the driver does (catch-up to g − 1, the snapshot at g − 1). Every dive tick's public
+    // multiplier, every terminal fact and every cashout is compared with the round's RoundScript.
+    const rounds = Number(arg ?? 1000);
+    const { createOfflineRoundEnvironment } = load("server/src/round/prepare.js");
+    const { createNodeFairnessCrypto } = load("server/src/fairness/crypto-node.js");
+    const { SchedulerCore } = load("server/src/scheduler/core.js");
+    const { sealRoundScript } = load("server/src/scheduler/sealed.js");
+    const { BetBook, receiptBoundaryTick } = load("server/src/scheduler/bet-book.js");
+    const { roundEndTick } = load("server/src/scheduler/timeline.js");
+    const crypto = createNodeFairnessCrypto();
+    const env = createOfflineRoundEnvironment({ mode: "development", crypto });
+    const chain = await env.createChain({ length: rounds });
+    const salt = new Uint8Array(32).fill(0x5a);
+    const scripts = [null];
+    const t0 = performance.now();
+    for (let i = 1; i <= rounds; i++) {
+      scripts.push(await env.prepareScript(chain.chainId, `live-${i}`, salt));
+    }
+    const prepareMs = performance.now() - t0;
+    env.close();
+    const core = new SchedulerCore({
+      chain: { chainId: chain.chainId, chainLength: rounds, fv: 1 },
+      hash: crypto.hash,
+    });
+    const book = new BetBook();
+    const epoch = 7_000_000_003n;
+    let observed = 0;
+    let prevView = null;
+    const apply = (effects) => {
+      for (const e of effects) {
+        if (e.type === "prepare") apply(core.deliver(sealRoundScript(scripts[e.roundNumber])));
+        else if (e.type === "reveal") {
+          apply(
+            core.revealed({
+              chainIndex: e.roundNumber,
+              seed: e.roundNumber.toString(16).padStart(64, "0"),
+              previousLink: chain.chainId,
+              salt: "5a".repeat(32),
+            }),
+          );
+        }
+      }
+    };
+    const observe = () => {
+      if (core.eventTotal === observed) return;
+      book.observe(core.events(observed));
+      observed = core.eventTotal;
+    };
+    const advance = (target) => {
+      if (target <= core.tick) return apply(core.advanceTo(target));
+      apply(core.advanceTo(target - 1));
+      prevView = core.snapshot();
+      apply(core.advanceTo(target));
+    };
+    const poll = (k) => {
+      advance(k);
+      observe();
+    };
+    const submit = (command, at) => {
+      const g = receiptBoundaryTick(epoch, at);
+      advance(g - 1);
+      const view = core.tick === g - 1 ? core.snapshot() : prevView;
+      const d = book.decide(command, {
+        boundaryTick: g,
+        receivedNs: at,
+        view,
+        betsSuspended: false,
+      });
+      observe();
+      return d;
+    };
+    apply(core.start());
+    observe();
+    const stats = {
+      rounds: 0,
+      crash: 0,
+      floor: 0,
+      instant: 0,
+      diveTicksChecked: 0,
+      decisions: 0,
+      accepted: 0,
+      maxDive: 0,
+    };
+    const mismatches = [];
+    const bad = (what) => {
+      if (mismatches.length < 20) mismatches.push(what);
+    };
+    let tick = 0;
+    let open = 240;
+    for (let n = 1; n <= rounds; n++) {
+      const sc = scripts[n].secretContent();
+      const D = sc.exitDiveTick - 300;
+      const end = open + roundEndTick(sc.outcome, sc.exitDiveTick);
+      stats.rounds += 1;
+      stats[sc.outcome] += 1;
+      if (D === 1) stats.instant += 1;
+      stats.maxDive = Math.max(stats.maxDive, D);
+      const ks = [1, D - 1, D, D + 1].filter((k, i, a) => k >= 1 && a.indexOf(k) === i);
+      const shared = 1 + ((n * 7919) % (D + 1));
+      const cmds = [];
+      const players = ks.length + 3;
+      for (let i = 0; i < players; i++) {
+        cmds.push({ at: T(epoch, open + 1 + i * 37) - BigInt(i % 3), i, place: true });
+      }
+      ks.forEach((k, i) => {
+        const g = open + 300 + k;
+        cmds.push({ at: n % 2 === 0 ? T(epoch, g - 1) + 1n : T(epoch, g), i, k });
+      });
+      cmds.push({ at: T(epoch, open + 300 + shared - 1) + 1n, i: ks.length, k: shared });
+      cmds.push({ at: T(epoch, open + 300 + shared), i: ks.length + 1, k: shared });
+      cmds.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+      let ci = 0;
+      while (tick < end) {
+        const next = T(epoch, tick + 1);
+        while (ci < cmds.length && (cmds[ci].at < next || (n % 2 === 0 && cmds[ci].at === next))) {
+          const c = cmds[ci++];
+          const roundId = core.snapshot().round.roundId;
+          const d = submit(
+            c.place ? placeCmd(roundId, c.i * 2, `b${n}`) : cashCmd(roundId, c.i * 2, `c${n}`),
+            c.at,
+          );
+          stats.decisions += 1;
+          if (d.accepted) stats.accepted += 1;
+          if (c.place && !d.accepted) bad({ n, place: c.i, code: d.code });
+          if (!c.place) {
+            const want =
+              c.k <= D
+                ? { accepted: true, multiplier: sc.samples.multiplier[c.k - 1], diveBoundary: c.k }
+                : { accepted: false, code: "not-diving" };
+            for (const [key, value] of Object.entries(want)) {
+              if (d[key] !== value) bad({ n, k: c.k, D, key, got: d[key], want: value });
+            }
+          }
+        }
+        tick += 1;
+        poll(tick);
+        const snap = core.snapshot();
+        if (snap.round && snap.round.number === n) {
+          const rr = tick - open;
+          if (snap.round.phase === "diving") {
+            stats.diveTicksChecked += 1;
+            if (snap.round.multiplier !== sc.samples.multiplier[rr - 300]) {
+              bad({ n, rr, got: snap.round.multiplier, want: sc.samples.multiplier[rr - 300] });
+            }
+          }
+          if (rr === sc.exitDiveTick) {
+            const phase = sc.outcome === "crash" ? "crashed" : "impact";
+            if (snap.round.phase !== phase) bad({ n, rr, phase: snap.round.phase });
+            if (snap.round.crashAt !== (sc.outcome === "crash" ? sc.crashAt : null)) {
+              bad({ n, crashAt: snap.round.crashAt });
+            }
+            if (snap.round.jackpot !== sc.jackpot) bad({ n, jackpot: snap.round.jackpot });
+          }
+          if (
+            snap.round.chests !== null &&
+            JSON.stringify(snap.round.chests) !== JSON.stringify(sc.chests)
+          ) {
+            bad({ n, chests: snap.round.chests });
+          }
+        }
+      }
+      if (ci !== cmds.length) bad({ n, unsent: cmds.length - ci });
+      for (const b of book.round(n).bets) {
+        const want =
+          b.cashout !== null
+            ? "cashed:false"
+            : sc.outcome === "floor"
+              ? "floor:true"
+              : "lost:false";
+        if (`${b.status}:${b.bonusEligible}` !== want) bad({ n, bet: b.betId, status: b.status });
+      }
+      open = end;
+    }
+    return emit({
+      chainLength: rounds,
+      prepareMs: Math.round(prepareMs),
+      stats,
+      mismatches,
+      lastRound: core.snapshot().lastRound,
+      bookFailed: book.failed,
+      digest: core.digest,
+    });
+  }
+
+  if (scenario === "samples") {
+    // The public vector chain's RoundScripts prepared in process, independently of the worker:
+    // per round the outcome, exit tick and dive multiplier series (public test vectors only).
+    const bridge = load("server/src/fairness.js");
+    const { createOfflineRoundEnvironment } = load("server/src/round/prepare.js");
+    const { createNodeFairnessCrypto } = load("server/src/fairness/crypto-node.js");
+    const V = bridge.FAIRNESS_DEV_VECTORS_V1;
+    const env = createOfflineRoundEnvironment({ mode: "test", crypto: createNodeFairnessCrypto() });
+    const chain = await env.importPublicTestVectorChain();
+    const salt = bridge.hexToBytes(arg === "B" ? V.saltBHex : V.saltAHex);
+    const rounds = [];
+    for (let i = 1; i <= 8; i++) {
+      const s = (await env.prepareScript(chain.chainId, `samples-${i}`, salt)).secretContent();
+      rounds.push({
+        outcome: s.outcome,
+        D: s.exitDiveTick - 300,
+        crashAt: s.crashAt,
+        jackpot: s.jackpot,
+        multipliers: [...s.samples.multiplier],
+      });
+    }
+    env.close();
+    return emit({ chainId: chain.chainId, rounds });
   }
 
   if (scenario === "bench") {

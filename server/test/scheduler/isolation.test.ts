@@ -1,6 +1,7 @@
 // Offline Global Round Scheduler isolation (P8-4b-2). PLAY MONEY ONLY; offline only.
 //
-// Source-level boundaries: src/scheduler/ holds exactly its eight modules, imports only what the
+// Source-level boundaries: src/scheduler/ holds exactly its ten modules (P8-4c-1: + bet-book,
+// lag-guard), imports only what the
 // design allows (the pure modules nothing of the worker, Node or the network), starts no timer,
 // loads no code by name; nothing in the startup, HTTP routes, WebSocket gateway, operations code
 // or the frontend reaches it; its public facade exposes no secret accessor. The compiled startup
@@ -60,10 +61,12 @@ const closure = (entry: string): Set<string> => {
 };
 const rel = (f: string) => relative(SERVER, f).split(sep).join("/");
 const MODULES = [
+  "bet-book",
   "clock",
   "core",
   "disclosure",
   "events",
+  "lag-guard",
   "scheduler",
   "sealed",
   "source",
@@ -71,7 +74,7 @@ const MODULES = [
 ];
 
 describe("src/scheduler/ contents and imports", () => {
-  it("holds exactly the eight modules, which the protected-file list names", () => {
+  it("holds exactly the ten modules, which the protected-file list names", () => {
     expect(readdirSync(DIR).sort()).toEqual(MODULES.map((m) => `${m}.ts`));
     expect([...SCHEDULER_PROTECTED_FILES].sort()).toEqual(
       MODULES.map((m) => `server/src/scheduler/${m}.js`),
@@ -82,6 +85,9 @@ describe("src/scheduler/ contents and imports", () => {
     const own = (m: string) => join(DIR, `${m}.ts`);
     const allowed: Record<string, readonly string[]> = {
       clock: [own("events")],
+      // P8-4c-1: the pure bet book and lag guard (no Node, no worker, no secret accessor).
+      "bet-book": [own("clock"), own("core"), own("events"), own("timeline")],
+      "lag-guard": [own("events")],
       timeline: [join(SRC, "round", "round-script.ts"), join(SRC, "round", "engine-types.ts")],
       events: [join(SRC, "fairness.ts")],
       sealed: [join(SRC, "fairness.ts"), join(SRC, "round", "round-script.ts"), own("events")],
@@ -119,6 +125,8 @@ describe("src/scheduler/ contents and imports", () => {
         own("clock"),
         own("events"),
         own("source"),
+        own("bet-book"),
+        own("lag-guard"),
       ],
     };
     for (const m of MODULES) {
@@ -197,10 +205,13 @@ describe("src/scheduler/ contents and imports", () => {
     expect(Object.keys(facade)).toEqual(["GlobalRoundScheduler"]);
     expect(Object.getOwnPropertyNames(GlobalRoundScheduler.prototype).sort()).toEqual(
       [
+        "betStats",
+        "bets",
         "close",
         "constructor",
         "digest",
         "events",
+        "lagStats",
         "poll",
         "residency",
         "releasePending",
@@ -210,6 +221,7 @@ describe("src/scheduler/ contents and imports", () => {
         "start",
         "state",
         "stop",
+        "submit",
         "toJSON",
       ].sort(),
     );

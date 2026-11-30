@@ -11,6 +11,15 @@
 - **Verification (Stage B):** server Vitest 1,055 passed + 5 todo, 0 failed; root Vitest 2,693 passed, 0 failed with `--maxWorkers=6`; the default-worker root run had 2 timeouts (QA-1, docs/14, non-blocking). Not run: Linux, Node 22, full-project ESLint, client production build, physical devices.
 - **Risks:** docs/09 §48 "Open after acceptance". Not production-ready; play money only. At acceptance the work was uncommitted on `9586441`.
 
+**2026-11-30 · P8-4c-1 accepted (Stage A, Stage A.1, Stage B; offline local development only).**
+
+- **Task ID:** P8-4c-1. **Date:** 2026-11-30.
+- **Summary:** offline synthetic bet book (`bet.place` / `bet.cashout`, integer play-money stake units, simulation only), the receipt-tick cashout rule (boundary g decided on the snapshot at g − 1; cashout k accepted iff 1 ≤ k ≤ D at m_{k−1}) and lag guard LG-1 inside the offline scheduler. Stage A was accepted with conditions after the independent audit. Stage A.1 (tests and documentation only) added the compiled-driver regression test `betting-lag-open`, which kills the audit's driver mutant D4, and recorded the offline duplicate-request rule as distinct from network idempotency. Stage B installed the trusted manifest `884e102bb51e0edef707cd07f6aa353fffba95905c1872561dc2865e6509e146` (46 files, replacing `072e17a6…`; bundle `2d1e5bf8…` unchanged) and updated the E0 pin. Classic engine unchanged. Offline only; not connected to live gameplay or networking.
+- **Files modified:** `server/src/scheduler/{bet-book,lag-guard}.ts` (new), `server/src/scheduler/{scheduler,source}.ts`, server tests (one new), `server/integrity/engine-manifest.json`, the E0 pin, `server/README.md` §21, docs 04 / 09 §49 / 14 / 15 / 16.
+- **Architectural decisions:** OD-8 = L-0; C4 / F1 = ALLOW; OD-9 deferred; LG-1 opening-crossing suspends two rounds (fail closed); offline `duplicate-request` ≠ docs/09 §20.1 (docs/09 §49).
+- **Verification (Stage B, AC power):** server Vitest 1,084 passed + 5 todo, 0 failed; root Vitest 2,693 passed, 0 failed with `--maxWorkers=6`; driver mutants D1 – D6 killed. Not run: Linux, Node 22, full-project ESLint, client production build, physical devices.
+- **Risks:** docs/09 §49 "Open after acceptance", including the unmet P8-4 exit criteria (D7 **NOT VERIFIED**). P8-4 is not complete. Not production-ready; play money only. Phase 7 stays In Progress under D-1; Endless V2 stays deferred under D-0. At acceptance the work was uncommitted on `31a5fcd`.
+
 This document tracks the evolution of the AQUADIVE project.
 
 Rules:

@@ -78,6 +78,26 @@
 // Halts (core.ts): after a contract violation, a failed reveal or an internal error the source is
 // terminated at once; otherwise it is left as it is (after a graceful halt it still answers the
 // last ended round's reveal; its chain lives until `close()`). Nothing is restarted or retried.
+//
+// Synthetic betting (P8-4c-1 Stage A; owner decisions OD-8 = L-0, C4/F1 = ALLOW; OFFLINE
+// DEVELOPMENT ONLY, PLAY MONEY ONLY, no wallet, ledger or settlement; not reachable from the
+// Authority protocol, the gateway or any network path). `submit(command)` decides one synthetic
+// `bet.place` / `bet.cashout` synchronously:
+//
+// 1. the receipt instant is the FIRST thing read (one checked clock reading, before validation or
+//    any other work; docs/09 §11.2); its boundary tick g (bet-book.ts `receiptBoundaryTick`);
+// 2. the core is caught up to tick g − 1 only — never to g — so the decision sees the public
+//    snapshot at g − 1 (bet-book.ts: the §11.3 rule, m_{k−1}); if a poll or source result at the
+//    SAME nanosecond as the receipt already processed tick g (an exact-instant tie, the only way
+//    the core can be past g − 1 for a receipt read here), the snapshot kept at g − 1 is used;
+// 3. the bet book decides; a lag-suspended round (lag-guard.ts) refuses `bet.place`.
+//
+// Lag guard (LG-1, lag-guard.ts): every clock-driven catch-up (poll, submit, source result) that
+// has a tick due samples its tick lag; a sample above `lagThresholdMs` (default 250) suspends bet
+// admission for the next round(s). The catch-up target comes from that ONE reading: no loop
+// re-reads the clock, so a catch-up is bounded by the ticks due at the reading. The bet book
+// follows the public event log after every step. `bets` / `betStats` / `lagStats` are INTERNAL
+// diagnostics (offline tests), never public state.
 
 import { isProxy as isProxyExport } from "node:util/types";
 import { createNodeFairnessCrypto as createNodeFairnessCryptoExport } from "../fairness/crypto-node";
@@ -90,8 +110,16 @@ import {
   type SchedulerChain,
   type SchedulerSnapshot,
 } from "./core";
-import { ticksElapsed, type MonotonicClock } from "./clock";
+import { tickInstantNs, ticksElapsed, type MonotonicClock } from "./clock";
 import { SchedulerError, type SchedulerEvent } from "./events";
+import {
+  BetBook,
+  receiptBoundaryTick,
+  type BetBookStats,
+  type BetDecision,
+  type RoundBets,
+} from "./bet-book";
+import { LagGuard, type LagStats } from "./lag-guard";
 import {
   SCHEDULER_DRIVER_LOCATION,
   claimSourceBinder,
@@ -114,6 +142,8 @@ export interface GlobalRoundSchedulerOptions {
   readonly clock: MonotonicClock;
   readonly source: PrepWorkerRoundSource;
   readonly eventCapacity?: number;
+  /** P8-4c-1 (LG-1): tick-lag breach threshold, whole ms 1 … 60,000 (default 250). */
+  readonly lagThresholdMs?: number;
 }
 
 /** The options as read ONCE from the caller and verified (H-1): never the caller's object. */
@@ -122,9 +152,15 @@ interface VerifiedOptions {
   readonly nowNs: (...args: never[]) => unknown;
   readonly source: PrepWorkerRoundSource;
   readonly eventCapacity: unknown;
+  readonly lagThresholdMs: unknown;
 }
 
-const OPTION_KEYS: readonly string[] = Object.freeze(["clock", "source", "eventCapacity"]);
+const OPTION_KEYS: readonly string[] = Object.freeze([
+  "clock",
+  "source",
+  "eventCapacity",
+  "lagThresholdMs",
+]);
 const CONSTRUCT: object = Object.freeze(Object.create(null));
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 /** One global authority per process, for the process's lifetime. */
@@ -166,6 +202,7 @@ function readOptions(options: unknown): VerifiedOptions {
     nowNs: nowNs as VerifiedOptions["nowNs"],
     source,
     eventCapacity: values.get("eventCapacity"),
+    lagThresholdMs: values.get("lagThresholdMs"),
   });
 }
 
@@ -195,6 +232,13 @@ export class GlobalRoundScheduler {
   #broken = false;
   /** The source's request capability and seal check (from its one-time binding; R-1). */
   #access: SourceAccess | null = null;
+  /** P8-4c-1: the no-money synthetic bet book and the tick-lag guard. */
+  readonly #bets = new BetBook();
+  readonly #lag: LagGuard;
+  /** P8-4c-1: the public snapshot at tick (core tick − 1), kept by every catch-up. */
+  #prevView: SchedulerSnapshot | null = null;
+  /** P8-4c-1: the last event `seq` handed to the bet book. */
+  #observedSeq = 0;
 
   private constructor(capability: unknown, verified: VerifiedOptions) {
     if (capability !== CONSTRUCT) throw new SchedulerError("invalid-state", "construction-refused");
@@ -202,6 +246,7 @@ export class GlobalRoundScheduler {
     this.#nowNs = verified.nowNs;
     this.#source = verified.source;
     this.chain = verified.source.chain;
+    this.#lag = new LagGuard(verified.lagThresholdMs);
     // The core keeps its own hash provider instance (the build's verified fairness crypto).
     this.#core = new SchedulerCore({
       chain: this.chain,
@@ -289,10 +334,51 @@ export class GlobalRoundScheduler {
     if (!this.#live() && !this.#revealLive()) return;
     const epoch = this.#epoch!;
     this.#run(() => {
-      const tick = this.#tickNow(epoch); // first: an invalid reading processes nothing
+      const now = this.#read(); // first: an invalid reading processes nothing
+      const tick = this.#tickOf(epoch, now);
       this.#checkHealth();
-      return this.#core.advanceTo(tick);
+      this.#advance(epoch, now, tick);
+      return [];
     });
+  }
+
+  /**
+   * P8-4c-1: decides one synthetic `bet.place` / `bet.cashout` at its receipt boundary (see the
+   * file comment). The receipt is the first clock reading; nothing else is read before it. A
+   * scheduler that is not running refuses without a receipt (`no-round`). A failing clock fails
+   * the scheduler closed exactly like `poll` (and throws `clock-failed`).
+   */
+  submit(command: unknown): BetDecision {
+    if (!this.#broken && this.#core.state === "created") {
+      throw new SchedulerError("invalid-state", "not-started");
+    }
+    if (!this.#live()) return this.#bets.refuse(command);
+    const epoch = this.#epoch!;
+    let decision: BetDecision | null = null;
+    this.#run(() => {
+      const now = this.#read(); // FIRST: the receipt instant (docs/09 §11.2)
+      const g = this.#boundaryOf(epoch, now);
+      this.#checkHealth();
+      this.#advance(epoch, now, g - 1); // to g − 1 only: the decision's snapshot
+      decision = this.#decide(command, g, now);
+      return [];
+    });
+    return decision!;
+  }
+
+  /** INTERNAL diagnostics (offline tests): the synthetic bets of `round` (no money). */
+  bets(round: number): RoundBets | null {
+    return this.#bets.round(round);
+  }
+
+  /** INTERNAL diagnostics (offline tests): bet book counters. */
+  betStats(): BetBookStats {
+    return this.#bets.stats();
+  }
+
+  /** INTERNAL diagnostics (offline tests, provisional observations): tick-lag samples. */
+  lagStats(): LagStats {
+    return this.#lag.stats();
   }
 
   /** Owner stop: immediate halt (the active round is interrupted). The source stays open. */
@@ -388,13 +474,71 @@ export class GlobalRoundScheduler {
     return now;
   }
 
-  /** The global tick of a checked reading now. */
-  #tickNow(epoch: bigint): number {
-    const now = this.#read();
+  /** The global tick of a checked reading. */
+  #tickOf(epoch: bigint, now: bigint): number {
     try {
       return ticksElapsed(epoch, now);
     } catch {
       throw new SchedulerError("clock-failed", "tick-overflow");
+    }
+  }
+
+  /** P8-4c-1: the receipt boundary tick g of a checked reading (bet-book.ts). */
+  #boundaryOf(epoch: bigint, now: bigint): number {
+    try {
+      return receiptBoundaryTick(epoch, now);
+    } catch {
+      throw new SchedulerError("clock-failed", "tick-overflow");
+    }
+  }
+
+  /**
+   * Catches the core up to `target` (from the one reading `now`). P8-4c-1: a catch-up with a
+   * tick due samples its tick lag first (LG-1), stops at target − 1 to keep that snapshot (the
+   * exact-instant tie of `submit`), then processes target. Splitting the catch-up changes no
+   * event, effect or effect order: the core processes the same ticks one at a time either way.
+   */
+  #advance(epoch: bigint, now: bigint, target: number): void {
+    const cursor = this.#core.tick;
+    if (!this.#live() || target <= cursor) {
+      this.#apply(this.#core.advanceTo(target));
+      return;
+    }
+    const breach = this.#lag.sample(now - tickInstantNs(epoch, cursor + 1));
+    const before = this.#core.snapshot().lastRound;
+    this.#apply(this.#core.advanceTo(target - 1));
+    this.#prevView = this.#core.snapshot();
+    this.#apply(this.#core.advanceTo(target));
+    const after = this.#core.snapshot().lastRound;
+    if (breach) this.#lag.suspend(before, after);
+    this.#lag.prune(after);
+  }
+
+  /** P8-4c-1: the decision of `submit` against the snapshot at g − 1 (see the file comment). */
+  #decide(command: unknown, g: number, now: bigint): BetDecision {
+    const cursor = this.#core.tick;
+    let view: SchedulerSnapshot | null = null;
+    if (!this.#live() || cursor === g - 1) view = this.#core.snapshot();
+    else if (cursor === g && this.#prevView !== null && this.#prevView.tick === g - 1) {
+      view = this.#prevView; // the exact-instant tie
+    }
+    const round = view?.round?.number;
+    return this.#bets.decide(command, {
+      boundaryTick: g,
+      receivedNs: now,
+      view,
+      betsSuspended: round !== undefined && this.#lag.suspends(round),
+    });
+  }
+
+  /** P8-4c-1: hands the bet book every public event it has not seen (in seq order). */
+  #observe(): void {
+    try {
+      if (this.#core.eventTotal === this.#observedSeq) return;
+      this.#bets.observe(this.#core.events(this.#observedSeq));
+      this.#observedSeq = this.#core.eventTotal;
+    } catch {
+      // the book is pure; a failure here leaves it as it was (never a scheduler fault)
     }
   }
 
@@ -409,6 +553,7 @@ export class GlobalRoundScheduler {
       throw this.#failClosed(error);
     } finally {
       this.#busy = false;
+      this.#observe();
     }
   }
 
@@ -446,10 +591,12 @@ export class GlobalRoundScheduler {
   #handle(event: SourceEvent): void {
     if (!this.#accepts(event)) return discardEvent(event);
     try {
-      const tick = this.#tickNow(this.#epoch!); // first: an invalid reading processes nothing
+      const epoch = this.#epoch!;
+      const now = this.#read(); // first: an invalid reading processes nothing
+      const tick = this.#tickOf(epoch, now);
       // A loss noticed now is applied first: a script delivered by a lost worker is never played.
       this.#checkHealth();
-      this.#apply(this.#core.advanceTo(tick));
+      this.#advance(epoch, now, tick);
       if (event.kind === "revealed") {
         this.#apply(this.#core.revealed(event.record));
       } else if (event.kind === "reveal-failed") {

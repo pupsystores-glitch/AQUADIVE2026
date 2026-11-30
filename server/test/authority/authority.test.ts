@@ -646,7 +646,7 @@ describe("the real monotonic clock (development random chain)", () => {
 describe("integrity (src/authority is protected: owner-approved Stage 1 expansion)", () => {
   it("the trusted manifest names the four Authority files; a clean build starts", () => {
     const m = JSON.parse(readFileSync(TRUSTED_MANIFEST, "utf8"));
-    expect(m.files).toHaveLength(44);
+    expect(m.files).toHaveLength(46); // P8-4c-1: + bet-book, lag-guard
     expect(
       m.files
         .map((f: Report) => f.path)

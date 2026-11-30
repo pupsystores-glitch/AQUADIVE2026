@@ -103,10 +103,12 @@ const cliVerify = (buildDir: string): string[] => {
 };
 
 const SCHEDULER_FILES = [
+  "bet-book",
   "clock",
   "core",
   "disclosure",
   "events",
+  "lag-guard",
   "scheduler",
   "sealed",
   "source",
@@ -702,7 +704,7 @@ describe("R-1 source authenticity (compiled CommonJS)", () => {
 describe("integrity (src/scheduler is protected: owner-approved P8-4b-2 expansion)", () => {
   it("the trusted manifest names the eight scheduler files; a clean build is accepted", () => {
     const m = JSON.parse(readFileSync(TRUSTED_MANIFEST, "utf8"));
-    expect(m.files).toHaveLength(44); // + the Isolated Authority Host's four (Stage 1)
+    expect(m.files).toHaveLength(46); // + the Authority's four (Stage 1), + bet-book, lag-guard (P8-4c-1)
     expect(
       m.files
         .map((f: Report) => f.path)
@@ -804,4 +806,148 @@ describe("performance and memory smoke (provisional; NOT D7)", () => {
       `P8-4b-2 bench: ${JSON.stringify({ poll: r.poll, delivery: r.delivery, memory: r.memory })}`,
     );
   }, 240_000);
+});
+
+describe("P8-4c-1 synthetic betting through the compiled driver (no money; OD-8 = L-0, C4/F1)", () => {
+  it.each(["A", "B"])(
+    "salt %s: every cashout is m_{k−1} of the in-process script; refusal only after the public crash",
+    (salt) => {
+      const samples = probe(dist, "samples", salt);
+      const r = probe(dist, "betting", salt);
+      // Betting never perturbs the scheduler: the pinned public event log of this chain.
+      expect(r.digest).toBe(PINNED_DIGEST[salt]);
+      expect(r.notStarted.error).toMatchObject({ code: "invalid-state", reason: "not-started" });
+      expect(r.readsPerSubmit).toEqual([1]); // the receipt is the one clock reading of a submit
+      expect(r.lagStats.breaches).toBe(0);
+      expect(r.betStats.failed).toBe(false);
+      expect(r.rounds).toHaveLength(8);
+      let floorRounds = 0;
+      r.rounds.forEach((o: Report, i: number) => {
+        const s = samples.rounds[i];
+        expect(o.n).toBe(i + 1);
+        expect(o.places).toEqual({ accepted: 1200 });
+        // k = 1 … min(D, 1000) accepted at m_{k−1}; then (if k = D + 1 was reached) not-diving.
+        for (const c of o.cashouts) {
+          if (c.k <= s.D) {
+            expect(c, `round ${o.n} k ${c.k}`).toMatchObject({
+              accepted: true,
+              multiplier: s.multipliers[c.k - 1],
+              diveBoundary: c.k,
+              boundaryTick: o.open + 300 + c.k,
+              terminalPublicAtView: false,
+            });
+          } else {
+            expect(c).toMatchObject({ k: s.D + 1, accepted: false, code: "not-diving" });
+            expect(c.terminalPublicAtView).toBe(true);
+          }
+        }
+        expect(o.cashouts.length).toBe(Math.min(s.D + 1, 1000));
+        expect(o.cashouts[0].multiplier).toBe(1); // k = 1: m₀ = 1.00 (C4/F1)
+        expect(o.twin).toEqual({ accepted: true, multiplier: 1, boundaryTick: o.open + 301 });
+        const cashed = Math.min(s.D, 1000) + 1; // + the twin
+        const open = 1200 - cashed;
+        expect(o.bets).toEqual(
+          s.outcome === "floor"
+            ? { "cashed:false": cashed, "floor:true": open }
+            : { "cashed:false": cashed, "lost:false": open },
+        );
+        if (s.outcome === "floor") floorRounds += 1;
+      });
+      expect(floorRounds).toBeGreaterThanOrEqual(1);
+      expect(r.afterHalt).toMatchObject({ accepted: false, code: "no-round", boundaryTick: null });
+    },
+    240_000,
+  );
+
+  it("LG-1: a 300 ms stall suspends the next round's bets only; 250 ms exactly suspends nothing", () => {
+    const r = probe(dist, "betting-lag");
+    for (const attemptResult of r.invalid) {
+      expect(attemptResult.error).toMatchObject({ reason: "invalid-lag-threshold" });
+    }
+    const d = r.decisions;
+    expect(d.place1).toMatchObject({ accepted: true, round: 1 });
+    expect(d.cash1).toMatchObject({ accepted: true, multiplier: 1, diveBoundary: 1 });
+    expect(d.place2).toMatchObject({ accepted: false, code: "betting-suspended", round: 2 });
+    expect(d.cash2).toMatchObject({ accepted: false, code: "no-bet" });
+    for (const n of [3, 4, 5]) {
+      expect(d[`place${n}`]).toMatchObject({ accepted: true, round: n });
+      expect(d[`cash${n}`]).toMatchObject({ accepted: true, diveBoundary: 1, multiplier: 1 });
+    }
+    expect(r.lagStats).toMatchObject({ breaches: 1, maxNs: 300_000_000, thresholdNs: 250_000_000 });
+    // Stalls change no outcome: the events so far are a prefix of the unstalled vector A run.
+    const full = probe(dist, "run", "A", "every");
+    expect(full.digest).toBe(PINNED_DIGEST.A);
+    expect(r.events.length).toBeGreaterThan(20);
+    expect(r.events).toEqual(full.events.slice(0, r.events.length));
+    expect(r.afterStop).toMatchObject({ accepted: false, code: "no-round" });
+  }, 240_000);
+
+  it("LG-1 (Stage A.1): one breach whose catch-up crosses a round's opening suspends that round and the next", () => {
+    // Owner decision (Stage A.1, LG-1 startup behaviour): the catch-up moves lastRound from
+    // `before` to `after` = before + 1, so rounds before + 1 … after + 1 are suspended: the newly
+    // opened round AND the following round; the round after those admits bets again.
+    const r = probe(dist, "betting-lag-open");
+    const d = r.decisions;
+    // Across round 1's opening (startup tick 240): on time to 239, then one poll 300 ms late.
+    expect(r.startup.pre).toEqual({
+      tick: 239,
+      lastRound: 0,
+      round: null,
+      openedAtTick: null,
+      phase: null,
+    });
+    expect(r.startup.post).toEqual({
+      tick: 258,
+      lastRound: 1,
+      round: 1,
+      openedAtTick: 240,
+      phase: "betting",
+    });
+    expect(r.startup.newBreaches).toBe(1);
+    expect(r.startup.suspendedRounds).toEqual([1, 2]);
+    expect(d.place1).toMatchObject({ accepted: false, code: "betting-suspended", round: 1 });
+    expect(d.place2).toMatchObject({ accepted: false, code: "betting-suspended", round: 2 });
+    expect(d.place3).toMatchObject({ accepted: true, round: 3 });
+    // Across round 3's end = round 4's opening (gap 0), mid-run.
+    const open4 = r.midRun.openTick;
+    expect(r.midRun.pre).toEqual({
+      tick: open4 - 1,
+      lastRound: 3,
+      round: 3,
+      openedAtTick: expect.any(Number),
+      phase: expect.stringMatching(/^(crashed|chests)$/),
+    });
+    expect(r.midRun.post).toEqual({
+      tick: open4 + 18,
+      lastRound: 4,
+      round: 4,
+      openedAtTick: open4,
+      phase: "betting",
+    });
+    expect(r.midRun.newBreaches).toBe(1);
+    expect(r.midRun.suspendedRounds).toEqual([4, 5]);
+    expect(d.place4).toMatchObject({ accepted: false, code: "betting-suspended", round: 4 });
+    expect(d.place5).toMatchObject({ accepted: false, code: "betting-suspended", round: 5 });
+    expect(d.place6).toMatchObject({ accepted: true, round: 6 });
+    expect(r.lagStats).toMatchObject({ breaches: 2, maxNs: 300_000_000, thresholdNs: 250_000_000 });
+    expect(r.state).toBe("running");
+    // Stalls change no outcome: the events so far are a prefix of the unstalled vector A run.
+    const full = probe(dist, "run", "A", "every");
+    expect(full.digest).toBe(PINNED_DIGEST.A);
+    expect(r.events.length).toBeGreaterThan(20);
+    expect(r.events).toEqual(full.events.slice(0, r.events.length));
+  }, 240_000);
+
+  it("1,000 real engine rounds: every dive tick, terminal fact and decision equals its RoundScript", () => {
+    const r = probe(dist, "live", "1000");
+    expect(r.mismatches).toEqual([]);
+    expect(r.lastRound).toBe(1000);
+    expect(r.bookFailed).toBe(false);
+    expect(r.stats.rounds).toBe(1000);
+    expect(r.stats.floor).toBeGreaterThan(50);
+    expect(r.stats.instant).toBeGreaterThan(5);
+    expect(r.stats.diveTicksChecked).toBeGreaterThan(100_000);
+    expect(r.stats.decisions).toBeGreaterThan(8_000);
+    console.info(`P8-4c-1 live: ${JSON.stringify({ prepareMs: r.prepareMs, stats: r.stats })}`);
+  }, 300_000);
 });
