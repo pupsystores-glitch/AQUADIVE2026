@@ -80,9 +80,16 @@ export type HaltReason =
   /** The injected clock threw, went backwards or gave an invalid reading (driver). */
   | "clock-failed"
   /** An unexpected error inside the driver or the core (fail closed; the source is stopped). */
-  | "internal-error";
+  | "internal-error"
+  /** P8-4b-3 (RV-6): a reveal failed or did not verify (immediate halt; the source is stopped). */
+  | "reveal-failed"
+  /** P8-4b-3 (RV-6): an ended round's record was not held by its release tick (halting). */
+  | "reveal-deadline-missed";
 
-/** Reveal status of a round at its end. The reveal protocol itself is P8-4b-3 (SD-7). */
+/**
+ * Reveal status of a round at its end (P8-4b-3 keeps the literal `deferred`: the seed is released
+ * later, through the read-only reveal lookup, never as an event; core.ts).
+ */
 export type RevealStatus = "deferred" | "unavailable";
 /** What the round source reported. */
 export type SourceFailure = "lost" | "preparation-failed" | "contract-violation";

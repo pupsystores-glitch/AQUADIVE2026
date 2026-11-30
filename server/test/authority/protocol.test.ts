@@ -15,7 +15,7 @@ const frame = (body: Uint8Array) => {
   return out;
 };
 const START = {
-  v: 1,
+  v: 2,
   id: 1,
   op: "start",
   mode: "test",
@@ -76,12 +76,13 @@ describe("framing", () => {
 });
 
 describe("commands", () => {
-  it("accepts exactly the five ops with their fixed arguments", () => {
+  it("accepts exactly the six ops with their fixed arguments", () => {
     expect(cmd(START)).toEqual({ ok: true, command: { ...START, v: undefined } });
     for (const op of ["snapshot", "stop", "shutdown"]) {
-      expect(cmd({ v: 1, id: 7, op })).toEqual({ ok: true, command: { id: 7, op } });
+      expect(cmd({ v: 2, id: 7, op })).toEqual({ ok: true, command: { id: 7, op } });
     }
-    expect(cmd({ v: 1, id: 2, op: "events", after: 0, limit: 256 })).toMatchObject({ ok: true });
+    expect(cmd({ v: 2, id: 2, op: "events", after: 0, limit: 256 })).toMatchObject({ ok: true });
+    expect(cmd({ v: 2, id: 2, op: "reveal", round: 1 })).toMatchObject({ ok: true });
     // Round trip: the relay's encoder emits what the parser accepts.
     const f = p.encodeCommand({ ...START, id: 9 } as never);
     expect(new p.FrameDecoder(p.MAX_COMMAND_BYTES).push(f)).toHaveLength(1);
@@ -92,17 +93,17 @@ describe("commands", () => {
       ["{v:1}", "frame-invalid-json"],
       ["[1,2]", "frame-not-object"],
       ["1", "frame-not-object"],
-      ['{"v": 1,"id":1,"op":"snapshot"}', "frame-not-canonical"],
-      ['{"v":1,"id":1,"id":2,"op":"snapshot"}', "frame-not-canonical"],
-      ['{"v":1,"\\u0069d":1,"op":"snapshot"}', "frame-not-canonical"],
-      ['{"v":1,"id":1.0,"op":"snapshot"}', "frame-not-canonical"],
-      ['{"id":1,"v":1,"op":"snapshot"}', "frame-invalid-envelope"],
-      ['{"v":1,"id":1}', "frame-invalid-envelope"],
-      ['{"v":2,"id":1,"op":"snapshot"}', "frame-invalid-version"],
-      ['{"v":1,"id":0,"op":"snapshot"}', "frame-invalid-id"],
-      ['{"v":1,"id":"1","op":"snapshot"}', "frame-invalid-id"],
-      ['{"v":1,"id":2147483648,"op":"snapshot"}', "frame-invalid-id"],
-      ['{"v":1,"id":1.5,"op":"snapshot"}', "frame-invalid-id"],
+      ['{"v": 2,"id":1,"op":"snapshot"}', "frame-not-canonical"],
+      ['{"v":2,"id":1,"id":2,"op":"snapshot"}', "frame-not-canonical"],
+      ['{"v":2,"\\u0069d":1,"op":"snapshot"}', "frame-not-canonical"],
+      ['{"v":2,"id":1.0,"op":"snapshot"}', "frame-not-canonical"],
+      ['{"id":1,"v":2,"op":"snapshot"}', "frame-invalid-envelope"],
+      ['{"v":2,"id":1}', "frame-invalid-envelope"],
+      ['{"v":1,"id":1,"op":"snapshot"}', "frame-invalid-version"],
+      ['{"v":2,"id":0,"op":"snapshot"}', "frame-invalid-id"],
+      ['{"v":2,"id":"1","op":"snapshot"}', "frame-invalid-id"],
+      ['{"v":2,"id":2147483648,"op":"snapshot"}', "frame-invalid-id"],
+      ['{"v":2,"id":1.5,"op":"snapshot"}', "frame-invalid-id"],
     ] as const) {
       expect(
         fatalCode(() => p.parseCommand(enc(text))),
@@ -112,19 +113,29 @@ describe("commands", () => {
     expect(fatalCode(() => p.parseCommand(Uint8Array.from([0x7b, 0xc3, 0x28, 0x7d])))).toBe(
       "frame-invalid-utf8",
     );
-    expect(fatalCode(() => p.parseCommand(enc(`{"v":1,"id":1,"op":"${"x".repeat(1024)}"}`)))).toBe(
+    expect(fatalCode(() => p.parseCommand(enc(`{"v":2,"id":1,"op":"${"x".repeat(1024)}"}`)))).toBe(
       "frame-too-large",
     );
   });
 
   it("unknown ops and invalid arguments are rejected with the command's id", () => {
-    for (const op of ["reveal", "deliver", "seal", "eval", "residency", "inspect", "__proto__"]) {
-      expect(cmd({ v: 1, id: 3, op })).toEqual({ ok: false, id: 3, code: "unknown-op" });
+    for (const op of [
+      "reveal-next",
+      "deliver",
+      "seal",
+      "eval",
+      "residency",
+      "inspect",
+      "__proto__",
+    ]) {
+      expect(cmd({ v: 2, id: 3, op })).toEqual({ ok: false, id: 3, code: "unknown-op" });
     }
     const invalid: object[] = [
+      ...[0, -1, 1.5, "1", null, 2 ** 31].map((round) => ({ v: 2, id: 1, op: "reveal", round })),
+      { v: 2, id: 1, op: "reveal", round: 1, extra: true },
       { ...START, salt: "ab".repeat(32) },
       { ...START, eventCapacity: undefined },
-      { v: 1, id: 1, op: "snapshot", round: 1 },
+      { v: 2, id: 1, op: "snapshot", round: 1 },
       { ...START, mode: "production" },
       { ...START, chain: "other" },
       { ...START, clock: "simulated" },
@@ -133,10 +144,10 @@ describe("commands", () => {
       { ...START, chainLength: 2.5 },
       { ...START, vectorSalt: "C" },
       { ...START, eventCapacity: 15 },
-      { v: 1, id: 1, op: "events", after: -1, limit: 1 },
-      { v: 1, id: 1, op: "events", after: 0, limit: 0 },
-      { v: 1, id: 1, op: "events", after: 0, limit: 257 },
-      { v: 1, id: 1, op: "events", limit: 1, after: 0 },
+      { v: 2, id: 1, op: "events", after: -1, limit: 1 },
+      { v: 2, id: 1, op: "events", after: 0, limit: 0 },
+      { v: 2, id: 1, op: "events", after: 0, limit: 257 },
+      { v: 2, id: 1, op: "events", limit: 1, after: 0 },
     ];
     for (const o of invalid) {
       expect(cmd(o), JSON.stringify(o)).toEqual({ ok: false, id: 1, code: "invalid-arguments" });
@@ -172,18 +183,18 @@ describe("replies", () => {
 
   it("refuses anything outside the reply schema", () => {
     const bad: [object, p.AuthorityOp | null][] = [
-      [{ v: 1, type: "ready", extra: 1 }, null],
-      [{ v: 1, type: "fatal", code: "anything" }, null],
-      [{ v: 1, type: "rejected", re: 1, code: "nope", reason: null }, null],
-      [{ v: 1, type: "result", re: 1, result: { state: "closed" } }, null], // not awaited
-      [{ v: 1, type: "result", re: 1, result: { state: "running" } }, "shutdown"],
-      [{ v: 1, type: "result", re: 1, result: { state: "running", chain: {} } }, "start"],
-      [{ v: 1, type: "prepared", script: "00" }, null],
-      [{ v: 1, type: "result", re: 1, result: { snapshot: {}, digest: "00" } }, "snapshot"],
+      [{ v: 2, type: "ready", extra: 1 }, null],
+      [{ v: 2, type: "fatal", code: "anything" }, null],
+      [{ v: 2, type: "rejected", re: 1, code: "nope", reason: null }, null],
+      [{ v: 2, type: "result", re: 1, result: { state: "closed" } }, null], // not awaited
+      [{ v: 2, type: "result", re: 1, result: { state: "running" } }, "shutdown"],
+      [{ v: 2, type: "result", re: 1, result: { state: "running", chain: {} } }, "start"],
+      [{ v: 2, type: "prepared", script: "00" }, null],
+      [{ v: 2, type: "result", re: 1, result: { snapshot: {}, digest: "00" } }, "snapshot"],
     ];
     for (const [o, op] of bad) expect(() => reply(o, op), JSON.stringify(o)).toThrow();
     const ev = (e: object) => ({
-      v: 1,
+      v: 2,
       type: "result",
       re: 1,
       result: { tick: 9, lastSeq: 1, events: [e], more: false },
@@ -200,6 +211,52 @@ describe("replies", () => {
     ]) {
       expect(() => reply(ev(e), "events"), JSON.stringify(e)).toThrow();
     }
+  });
+
+  it("rejects malformed and misplaced reveal records, including a V1 reply", () => {
+    const hex = "ab".repeat(32);
+    const record = {
+      schema: p.REVEAL_RECORD_SCHEMA,
+      version: 1,
+      chainId: hex,
+      chainLength: 3,
+      fv: 1,
+      round: 1,
+      chainIndex: 1,
+      seed: hex,
+      previousLink: hex,
+      salt: hex,
+    };
+    const check = (result: object, v = 2) => reply({ v, type: "result", re: 1, result }, "reveal");
+    const valid = { round: 1, status: "revealed", record };
+    for (const table of [
+      p.REVEAL_STATUSES,
+      p.REVEAL_RECORD_KEYS,
+      p.ARGUMENT_KEYS.reveal,
+      p.RESULT_KEYS.reveal,
+    ]) {
+      expect(Array.isArray(table)).toBe(true);
+      expect(Object.isFrozen(table)).toBe(true);
+    }
+    expect(check(valid)).toMatchObject({ result: valid });
+    expect(() => check(valid, 1)).toThrow("frame-invalid-version");
+    for (const status of ["not-ended", "pending", "expired", "unavailable"]) {
+      expect(() => check({ ...valid, status })).toThrow();
+      expect(check({ ...valid, status, record: null })).toMatchObject({ type: "result" });
+    }
+    for (const invalid of [
+      null,
+      { ...record, seed: hex.toUpperCase() },
+      { ...record, previousLink: "00" },
+      { ...record, salt: "abc" },
+      { ...record, chainIndex: 2 },
+      { ...record, round: 4, chainIndex: 4 },
+      { ...record, fv: 2 },
+      { ...record, extra: 1 },
+    ]) {
+      expect(() => check({ ...valid, record: invalid })).toThrow();
+    }
+    expect(() => check({ ...valid, round: 2 })).toThrow();
   });
 
   it("the event-shape copy equals the scheduler's EVENT_FIELDS", () => {

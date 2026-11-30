@@ -30,6 +30,17 @@
 // disposition of its chain: the controller reports the pending requests as INDETERMINATE, never
 // as completed or voided. Crash recovery is NOT provided (durable storage is P8-7).
 //
+// Reveals (P8-4b-3, owner decisions RV-1 … RV-16; offline development only). `reveal-next` runs in
+// the same serial queue, in arrival order, so a reveal the controller sent before a preparation
+// finishes before that preparation starts (the scheduler sends reveal(n) before prepare(n + 2)).
+// It names no index: the worker reveals its cursor + 1 (1, 2, 3, …), only an index it prepared
+// successfully itself, at most one at a time, through the vault's own lifecycle
+// (OfflineRoundEnvironment.revealRound: a concluded round, every earlier index revealed, the seed
+// verified against the chain). The worker cannot tell a played round from a held one; the gate is
+// the scheduler core's, which asks only after a round's `round.ended`. A failed reveal halts
+// revealing (every later `reveal-next` is refused with `reveal-halted`); preparation is not
+// affected by it, nor revealing by a preparation halt.
+//
 // Isolation is for performance (the main event loop never runs a round). A worker thread shares
 // the process: it is not a security boundary against compromised code in the same process.
 
@@ -59,10 +70,19 @@ import {
   type PrepWorkerConfig,
   type PrepareMessage,
   type PreparedMessage,
+  type RevealFailedMessage,
+  type RevealFailureCode,
+  type RevealedMessage,
   type WorkerFailureCode,
 } from "./protocol";
 
 const codeOf = (error: unknown): { code: WorkerFailureCode; reason: string | null } =>
+  error instanceof RoundScriptError
+    ? { code: error.code, reason: error.reason }
+    : { code: "unexpected-error", reason: null };
+
+/** RoundScriptError codes are reveal failure codes too (REVEAL_FAILURE_CODES). */
+const revealCodeOf = (error: unknown): { code: RevealFailureCode; reason: string | null } =>
   error instanceof RoundScriptError
     ? { code: error.code, reason: error.reason }
     : { code: "unexpected-error", reason: null };
@@ -78,6 +98,12 @@ class PreparationWorker {
   #shuttingDown = false;
   #prepared = 0;
   #failed = 0;
+  /** P8-4b-3: the highest index this worker prepared successfully. */
+  #lastPreparedIndex = 0;
+  /** P8-4b-3: the last index this worker revealed (the next reveal is this + 1). */
+  #revealCursor = 0;
+  #revealOutstanding = false;
+  #revealHalted = false;
 
   constructor(
     port: MessagePort,
@@ -105,6 +131,26 @@ class PreparationWorker {
         this.#shuttingDown = true;
         this.#enqueue(() => this.#finish());
       }
+      return;
+    }
+    if (message.type === "reveal-next") {
+      const index = this.#revealCursor + 1;
+      const refused: RevealFailureCode | null = this.#shuttingDown
+        ? "shutting-down"
+        : this.#revealOutstanding
+          ? "backpressure"
+          : this.#revealHalted
+            ? "reveal-halted"
+            : null;
+      if (refused !== null) return this.#postRevealFailed(index, refused, null);
+      this.#revealOutstanding = true;
+      this.#enqueue(async () => {
+        try {
+          await this.#reveal(index);
+        } finally {
+          this.#revealOutstanding = false;
+        }
+      });
       return;
     }
     const refusal: WorkerFailureCode | null = this.#shuttingDown
@@ -180,8 +226,52 @@ class PreparationWorker {
       bytes,
     };
     this.#prepared += 1;
+    this.#lastPreparedIndex = script.public.chainIndex;
     // Transferred: this thread's copy of the bytes is detached by the post.
     this.#port.postMessage(prepared, [bytes.buffer]);
+  }
+
+  /** P8-4b-3: reveals `index` (= cursor + 1) through the vault (see the file comment). */
+  async #reveal(index: number): Promise<void> {
+    if (this.#revealHalted) return this.#postRevealFailed(index, "reveal-halted", null);
+    if (index > this.#lastPreparedIndex) {
+      this.#revealHalted = true;
+      return this.#postRevealFailed(index, "not-prepared", null);
+    }
+    let record;
+    try {
+      record = await this.#env.revealRound(this.#chainId, index);
+    } catch (error) {
+      this.#revealHalted = true;
+      const { code, reason } = revealCodeOf(error);
+      return this.#postRevealFailed(index, code, reason);
+    }
+    if (
+      record.chainIndex !== index ||
+      record.chainId !== this.#chainId ||
+      record.chainLength !== this.#config.chainLength ||
+      record.salt === null
+    ) {
+      this.#revealHalted = true;
+      return this.#postRevealFailed(index, "unexpected-error", null);
+    }
+    this.#revealCursor = index;
+    const revealed: RevealedMessage = {
+      type: "revealed",
+      chainIndex: index,
+      chainId: record.chainId,
+      chainLength: record.chainLength,
+      fv: record.fv,
+      seedHex: record.seed,
+      previousLinkHex: record.previousLink,
+      saltHex: record.salt,
+    };
+    this.#port.postMessage(revealed);
+  }
+
+  #postRevealFailed(chainIndex: number, code: RevealFailureCode, reason: string | null): void {
+    const failed: RevealFailedMessage = { type: "reveal-failed", chainIndex, code, reason };
+    this.#port.postMessage(failed);
   }
 
   #postFailed(

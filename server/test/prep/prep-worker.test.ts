@@ -401,6 +401,53 @@ describe("lifecycle and failures", () => {
   );
 });
 
+describe("P8-4b-3 reveal lane (compiled)", () => {
+  it("a reveal of an unprepared index is refused `not-prepared` by the worker and halts", () => {
+    const r = probe(dist, "reveal-unprepared");
+    expect(r.exitCode).toBe(0);
+    // The worker's own code, before the vault is asked (which would also refuse the index).
+    expect(r.answers).toEqual([
+      { type: "reveal-failed", chainIndex: 1, code: "not-prepared", reason: null },
+      { type: "reveal-failed", chainIndex: 1, code: "reveal-halted", reason: null },
+    ]);
+    expect(r.closed).toMatchObject({ lastReservedIndex: 0, revealedCount: 0 });
+  });
+
+  it("a second reveal while one is outstanding is refused: the index is sent once", () => {
+    // The delay only holds the first reveal open, so the overlap does not depend on timing.
+    const anchor = "record = await this.#env.revealRound(this.#chainId, index);";
+    const copy = patched(
+      "reveal-overlap",
+      "server/src/prep/prep-worker.js",
+      anchor,
+      "await new Promise((done) => setTimeout(done, 500)); " + anchor,
+      "rehashed",
+    );
+    const r = probe(copy, "reveal-overlap");
+    expect(r.exitCode).toBe(0);
+    expect(r.answers).toEqual([
+      { type: "reveal-failed", chainIndex: 1, code: "backpressure" },
+      { type: "revealed", chainIndex: 1, code: null },
+    ]);
+    expect(r.closed).toMatchObject({ prepared: 1, revealedCount: 1 });
+  });
+
+  it("the controller refuses a record of another index: terminal, nothing resolved", () => {
+    const copy = patched(
+      "reveal-index",
+      "server/src/prep/prep-worker.js",
+      "chainIndex: index,",
+      "chainIndex: index + 1,",
+      "rehashed",
+    );
+    const r = probe(copy, "reveal-index");
+    expect(r.reveal).toEqual(INDETERMINATE("protocol-violation", "reveal-sequence"));
+    expect(r.state).toBe("failed");
+    expect(r.fault).toBe(true);
+    expect(r.after.error).toMatchObject({ code: "not-ready", reason: "failed" });
+  });
+});
+
 describe("P8-4b-1 lifecycle: ordering, halt, timeout, cancellation, request ids", () => {
   const expectEnded = (r: Report) => {
     expect(r.state).toBe("failed");

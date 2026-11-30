@@ -15,18 +15,18 @@
     },
     {
       "path": "server/src/authority/host.js",
-      "bytes": 16368,
-      "sha256": "7401b529b898702ed1e56be283137ee7c4d3916651db8bdb2aa0dcfafaeb538c"
+      "bytes": 18197,
+      "sha256": "a1188eba5ecd0e0a634430842c36c73a161196c1242163305bdb4d42483f1583"
     },
     {
       "path": "server/src/authority/launcher.js",
-      "bytes": 16931,
-      "sha256": "722ca090c1992d0a5355f3a7dce1ca224ea5ba79afd64ad8023991f1405a10fc"
+      "bytes": 21255,
+      "sha256": "dc91dca26688025ddf731cabbee23566c9cb52112de31c9e4d01255d7dfbcad7"
     },
     {
       "path": "server/src/authority/protocol.js",
-      "bytes": 25161,
-      "sha256": "eb23452478692cfb3cbda49fc6c1345588bb86ef17572b795aa7ed79e237eff8"
+      "bytes": 28647,
+      "sha256": "3bcc6ad66e69599b48daa1bca19d80f6f494e3a7d936987931dd904fee6b5c2f"
     },
     {
       "path": "server/src/fairness.js",
@@ -85,18 +85,18 @@
     },
     {
       "path": "server/src/prep/controller.js",
-      "bytes": 26941,
-      "sha256": "8c8eb62472bc92fa562983b7eee119653d2da3d4bc8fc5304a6bc11491f8a9ff"
+      "bytes": 31809,
+      "sha256": "f860f95749d748c8513d6c95b1b5d0f102e90984ae0b8d7ccfaf7d33cb8ebf38"
     },
     {
       "path": "server/src/prep/prep-worker.js",
-      "bytes": 10112,
-      "sha256": "499f3311ea27683df88c071719514e25ae79a2f28e3721c667910294dc710769"
+      "bytes": 14008,
+      "sha256": "5183932f0ae08cd61e8bda6228cc76bdf4c3266d7cbd3f0a60e56aba87c79475"
     },
     {
       "path": "server/src/prep/protocol.js",
-      "bytes": 14909,
-      "sha256": "e5e576193ac0b9bd5dd3cb70c094ec7d79dce568fd918a878af9fc532b8b8909"
+      "bytes": 18028,
+      "sha256": "e509c563cb5657fd5a5f57a7f3220fe0fd086398b02eb4b10f88fa9def1341c1"
     },
     {
       "path": "server/src/round/canonical.js",
@@ -145,8 +145,8 @@
     },
     {
       "path": "server/src/scheduler/core.js",
-      "bytes": 22769,
-      "sha256": "fb0e9eff817b48427b73f1694c89854f32632692ea97e3385a121099564d25f4"
+      "bytes": 33861,
+      "sha256": "f658308d76ad86ffc587fce692d408909331ebe784c522e8d6217f5f60b179bc"
     },
     {
       "path": "server/src/scheduler/disclosure.js",
@@ -160,8 +160,8 @@
     },
     {
       "path": "server/src/scheduler/scheduler.js",
-      "bytes": 19248,
-      "sha256": "da0f26060311db04bf62622d8321a6e83e467e8638d442af1c1b580b1a1247d0"
+      "bytes": 22390,
+      "sha256": "17c3f4fa13fc87d921fa4ef4b312f2dbddb64ae487f646fa4a5f57cbf445a1ff"
     },
     {
       "path": "server/src/scheduler/sealed.js",
@@ -170,8 +170,8 @@
     },
     {
       "path": "server/src/scheduler/source.js",
-      "bytes": 21043,
-      "sha256": "9570b4b7eb175ca4727ce892da332e5a7bd7eaabe7fe73283b529448592f4f02"
+      "bytes": 25474,
+      "sha256": "e2a8cbed4bd1bf34167c876121414e28a69a27a17eff94066661334f92c84955"
     },
     {
       "path": "server/src/scheduler/timeline.js",

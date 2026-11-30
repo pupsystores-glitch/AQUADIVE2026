@@ -69,6 +69,21 @@
 //   that set NODE_OPTIONS (e.g. `--require`) at run time ran inside the worker before its entry;
 // - the class, its prototype and this module's CommonJS exports are frozen as it loads.
 //
+// P8-4b-3 reveal lane (owner decisions RV-1 … RV-16; offline development only):
+//
+// - `revealNext()` sends one `reveal-next` (no index, no request id: the worker reveals the index
+//   after the last one it revealed) and resolves with the worker's record. At most ONE reveal is
+//   outstanding (`backpressure` otherwise, nothing sent); it is outside the preparation look-ahead
+//   and uses none of the request-id budget. It is allowed while the controller is `ready` or
+//   preparation-`halted`; a failed reveal ends revealing for good (`not-ready: reveal-halted`).
+// - The record must be exactly the next index (previous reveal + 1) of THIS worker's chain, with
+//   the chain's length and fv; a `revealed` or `reveal-failed` nobody asked for, a skipped,
+//   repeated or foreign index is a protocol violation (the worker is terminated, everything
+//   pending INDETERMINATE). The controller checks the record's SHAPE only; the scheduler's source
+//   verifies its salt and its link to the chain (source.ts), before anything is released.
+// - The worker processes messages in arrival order, so a reveal sent before a preparation is
+//   answered first (the scheduler relies on this: reveal(n) before prepare(n + 2)).
+//
 // Before R-1b, each of those replacements made the controller deliver an attacker-chosen outcome.
 // Still NOT covered (no in-process check can be): code that runs before these modules load or
 // rewrites shared built-ins (EventEmitter, MessagePort, Promise, typed arrays, JSON, …), module
@@ -169,6 +184,20 @@ export interface PreparedRound {
   readonly script: RoundScript;
 }
 
+/**
+ * P8-4b-3: the worker's reveal record of the next index (shape-checked; the scheduler's source
+ * verifies the salt and the chain link). Secret until the scheduler releases it.
+ */
+export interface RevealedRound {
+  readonly chainIndex: number;
+  readonly chainId: string;
+  readonly chainLength: number;
+  readonly fv: number;
+  readonly seed: string;
+  readonly previousLink: string;
+  readonly salt: string;
+}
+
 export type PrepControllerState =
   "ready" | "halted" | "closing" | "closed" | "failed" | "terminated";
 
@@ -207,6 +236,13 @@ interface Pending {
   readonly reject: (error: PrepWorkerError) => void;
 }
 
+/** P8-4b-3: the one outstanding reveal (its expected index). */
+interface PendingReveal {
+  readonly chainIndex: number;
+  readonly resolve: (record: RevealedRound) => void;
+  readonly reject: (error: PrepWorkerError) => void;
+}
+
 type WorkerEvent =
   | { readonly kind: "message"; readonly raw: unknown }
   | { readonly kind: "error" }
@@ -231,6 +267,11 @@ export class PrepWorkerController {
   #lost = false;
   #state: PrepControllerState = "ready";
   #lastIndex = 0;
+  /** P8-4b-3: the outstanding reveal (≤ 1), the last revealed index, a failed reveal. */
+  #reveal: PendingReveal | null = null;
+  #lastRevealed = 0;
+  #revealHalted = false;
+  #revealProtocolFailed = false;
   #closed: ClosedMessage | null = null;
   #closeWaiters: { resolve: (c: ClosedMessage) => void; reject: (e: PrepWorkerError) => void }[] =
     [];
@@ -347,6 +388,11 @@ export class PrepWorkerController {
     return this.#state;
   }
 
+  /** Terminal reveal protocol fault, including an unsolicited reply with no pending caller. */
+  get revealProtocolFailed(): boolean {
+    return this.#revealProtocolFailed;
+  }
+
   /** Requests sent and not yet answered (never more than `maxInFlight`). */
   get inFlight(): number {
     return this.#pending.size;
@@ -380,6 +426,29 @@ export class PrepWorkerController {
     return new Promise<PreparedRound>((resolve, reject) => {
       this.#pending.set(requestId, { resolve, reject });
       this.#worker.postMessage({ type: "prepare", requestId, saltHex });
+    });
+  }
+
+  /**
+   * P8-4b-3: reveals the next index of the worker's chain (see the file comment). Sends nothing
+   * when it refuses: a reveal outstanding (`backpressure`), every index revealed, a failed earlier
+   * reveal, or a controller that is not `ready` / preparation-`halted`.
+   */
+  revealNext(): Promise<RevealedRound> {
+    if (this.#state !== "ready" && this.#state !== "halted") {
+      return Promise.reject(new PrepWorkerError("not-ready", this.#state));
+    }
+    if (this.#lost) return Promise.reject(new PrepWorkerError("not-ready", "worker-lost"));
+    if (this.#revealHalted)
+      return Promise.reject(new PrepWorkerError("not-ready", "reveal-halted"));
+    if (this.#reveal !== null) return Promise.reject(new PrepWorkerError("backpressure"));
+    const chainIndex = this.#lastRevealed + 1;
+    if (chainIndex > this.chain.chainLength) {
+      return Promise.reject(new PrepWorkerError("invalid-request", "chain-revealed"));
+    }
+    return new Promise<RevealedRound>((resolve, reject) => {
+      this.#reveal = { chainIndex, resolve, reject };
+      this.#worker.postMessage({ type: "reveal-next" });
     });
   }
 
@@ -523,8 +592,50 @@ export class PrepWorkerController {
         );
         return;
       }
+      case "revealed": {
+        const pending = this.#reveal;
+        if (pending === null) return this.#fail("protocol-violation", "unknown-reveal");
+        if (
+          message.chainIndex !== pending.chainIndex ||
+          message.chainId !== this.chain.chainId ||
+          message.chainLength !== this.chain.chainLength ||
+          message.fv !== this.chain.fv
+        ) {
+          return this.#fail("protocol-violation", "reveal-sequence");
+        }
+        this.#reveal = null;
+        this.#lastRevealed = message.chainIndex;
+        pending.resolve(
+          Object.freeze({
+            chainIndex: message.chainIndex,
+            chainId: message.chainId,
+            chainLength: message.chainLength,
+            fv: message.fv,
+            seed: message.seedHex,
+            previousLink: message.previousLinkHex,
+            salt: message.saltHex,
+          }),
+        );
+        return;
+      }
+      case "reveal-failed": {
+        const pending = this.#reveal;
+        if (pending === null) return this.#fail("protocol-violation", "unknown-reveal");
+        if (message.chainIndex !== pending.chainIndex) {
+          return this.#fail("protocol-violation", "reveal-sequence");
+        }
+        this.#reveal = null;
+        this.#revealHalted = true;
+        pending.reject(new PrepWorkerError("reveal-failed", message.code));
+        return;
+      }
       case "closed": {
-        if (this.#state !== "closing" || this.#pending.size > 0 || this.#closed !== null) {
+        if (
+          this.#state !== "closing" ||
+          this.#pending.size > 0 ||
+          this.#reveal !== null ||
+          this.#closed !== null
+        ) {
           return this.#fail("protocol-violation", "unexpected-close");
         }
         this.#closed = Object.freeze({ ...message });
@@ -585,10 +696,16 @@ export class PrepWorkerController {
       return;
     }
     this.#state = code === "worker-terminated" ? "terminated" : "failed";
+    this.#revealProtocolFailed =
+      code === "protocol-violation" &&
+      (this.#reveal !== null || reason === "unknown-reveal" || reason === "reveal-sequence");
     for (const pending of this.#pending.values()) {
       pending.reject(new PrepWorkerError(code, reason, { indeterminate: true }));
     }
     this.#pending.clear();
+    const reveal = this.#reveal;
+    this.#reveal = null;
+    reveal?.reject(new PrepWorkerError(code, reason, { indeterminate: true }));
     for (const w of this.#closeWaiters.splice(0)) {
       w.reject(new PrepWorkerError(code, reason, { indeterminate: true }));
     }

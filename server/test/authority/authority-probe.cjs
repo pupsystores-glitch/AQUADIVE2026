@@ -157,7 +157,7 @@ const rawAuthority = () => {
   return raw;
 };
 const START = (id, extra = {}) => ({
-  v: 1,
+  v: 2,
   id,
   op: "start",
   mode: "test",
@@ -174,10 +174,10 @@ const rawDrain = async (raw, firstId) => {
   let id = firstId;
   const events = [];
   for (;;) {
-    raw.send({ v: 1, id: id++, op: "snapshot" });
+    raw.send({ v: 2, id: id++, op: "snapshot" });
     const s = await raw.next();
     if (s.type !== "result") return { error: s, events };
-    raw.send({ v: 1, id: id++, op: "events", after: events.length, limit: 256 });
+    raw.send({ v: 2, id: id++, op: "events", after: events.length, limit: 256 });
     const e = await raw.next();
     if (e.type !== "result") return { error: e, events };
     events.push(...e.result.events);
@@ -201,6 +201,91 @@ const main = async () => {
   }
 
   const { AuthorityRelay } = load("server/src/authority/launcher.js");
+
+  if (scenario === "bad-worker-record") {
+    const relay = await AuthorityRelay.launch();
+    await relay.start(replayOptions("A"));
+    const { snapshot } = await drain(relay);
+    const lookup = await relay.reveal(1);
+    await relay.shutdown();
+    return emit({ snapshot, lookup, captured: Buffer.concat(captured).toString("base64") });
+  }
+
+  if (scenario === "reveal-validation") {
+    const relay = await AuthorityRelay.launch();
+    await relay.start(replayOptions("A"));
+    await drain(relay);
+    const response = await settle(relay.reveal(2));
+    const later = await settle(relay.reveal(1));
+    const state = relay.state;
+    await relay.terminate();
+    return emit({ response, later, state });
+  }
+
+  if (scenario === "random-reveal") {
+    const relay = await AuthorityRelay.launch();
+    const { chain } = await relay.start({
+      mode: "test",
+      chain: "random",
+      clock: "monotonic",
+      chainLength: 1,
+      vectorSalt: null,
+      eventCapacity: 256,
+    });
+    const { events } = await drain(relay);
+    let lookup = await relay.reveal(1);
+    const limit = Date.now() + 3000;
+    while (lookup.status === "pending" && Date.now() < limit) {
+      await sleep(10);
+      lookup = await relay.reveal(1);
+    }
+    await relay.shutdown();
+    // Report distinct hash fields so the test can check every random-chain reply without
+    // serializing thousands of snapshots into the probe's bounded stdout pipe.
+    const { FrameDecoder, MAX_REPLY_BYTES } = protocolOf();
+    const decoder = new FrameDecoder(MAX_REPLY_BYTES);
+    const fields = new Set();
+    for (const chunk of captured) {
+      for (const body of decoder.push(chunk)) {
+        const f = JSON.parse(Buffer.from(body).toString("utf8"));
+        JSON.stringify(f, function (key, value) {
+          if (typeof value === "string" && /^[a-f0-9]{64}$/i.test(value)) {
+            const inRecord = f.result?.status === "revealed" && this === f.result.record;
+            fields.add(JSON.stringify([key, value, inRecord, f.result?.snapshot?.lastSeq ?? null]));
+          }
+          return value;
+        });
+      }
+    }
+    return emit({ chain, lookup, events, fields: [...fields].map((x) => JSON.parse(x)) });
+  }
+
+  if (scenario === "reveals") {
+    const relay = await AuthorityRelay.launch();
+    const started = await relay.start(replayOptions(arg));
+    const { events, authorityDigest } = await drain(relay);
+    const until = Date.now() + 10000;
+    while ((await relay.reveal(8)).status === "pending" && Date.now() < until) await sleep(2);
+    const records = [];
+    for (const round of [8, 1, 2, 3, 4, 5, 6, 7, 8]) records.push(await relay.reveal(round));
+    if (process.argv[5] === "lose-after-release") {
+      const outside = await settle(relay.reveal(9));
+      process.kill(relay.pid);
+      await relay.exited();
+      const reread = await settle(relay.reveal(8));
+      return emit({
+        started,
+        records,
+        events,
+        authorityDigest,
+        outside,
+        reread,
+        state: relay.state,
+      });
+    }
+    await relay.shutdown();
+    return emit({ started, records, events, authorityDigest });
+  }
 
   if (scenario === "replay") {
     const relay = await AuthorityRelay.launch();
@@ -472,15 +557,15 @@ const main = async () => {
       "invalid-utf8": frame(Buffer.from([0x7b, 0xc3, 0x28, 0x7d])),
       "not-json": frame(Buffer.from("{v:1}", "utf8")),
       array: frame(json([1, 2, 3])),
-      whitespace: frame(Buffer.from('{"v": 1,"id":1,"op":"snapshot"}', "utf8")),
-      "duplicate-key": frame(Buffer.from('{"v":1,"id":1,"id":2,"op":"snapshot"}', "utf8")),
-      "escaped-key": frame(Buffer.from('{"v":1,"\\u0069d":1,"op":"snapshot"}', "utf8")),
-      version: frame(json({ v: 2, id: 1, op: "snapshot" })),
-      "id-zero": frame(json({ v: 1, id: 0, op: "snapshot" })),
-      "id-string": frame(json({ v: 1, id: "1", op: "snapshot" })),
-      "id-fraction": frame(json({ v: 1, id: 1.5, op: "snapshot" })),
-      "envelope-order": frame(json({ id: 1, v: 1, op: "snapshot" })),
-      "no-op": frame(json({ v: 1, id: 1 })),
+      whitespace: frame(Buffer.from('{"v": 2,"id":1,"op":"snapshot"}', "utf8")),
+      "duplicate-key": frame(Buffer.from('{"v":2,"id":1,"id":2,"op":"snapshot"}', "utf8")),
+      "escaped-key": frame(Buffer.from('{"v":2,"\\u0069d":1,"op":"snapshot"}', "utf8")),
+      version: frame(json({ v: 1, id: 1, op: "snapshot" })),
+      "id-zero": frame(json({ v: 2, id: 0, op: "snapshot" })),
+      "id-string": frame(json({ v: 2, id: "1", op: "snapshot" })),
+      "id-fraction": frame(json({ v: 2, id: 1.5, op: "snapshot" })),
+      "envelope-order": frame(json({ id: 1, v: 2, op: "snapshot" })),
+      "no-op": frame(json({ v: 2, id: 1 })),
       "nul-bytes": frame(Buffer.alloc(16)),
     };
     const results = {};
@@ -518,18 +603,18 @@ const main = async () => {
       return f;
     };
     replies.push(await raw.next()); // ready
-    await ask({ v: 1, id: 1, op: "events", after: 0, limit: 10 }); // not-started
-    await ask({ v: 1, id: 2, op: "reveal", round: 1 }); // unknown-op
-    await ask({ v: 1, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
+    await ask({ v: 2, id: 1, op: "events", after: 0, limit: 10 }); // not-started
+    await ask({ v: 2, id: 2, op: "reveal", round: 1 }); // not-started
+    await ask({ v: 2, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
     await ask({ ...START(4), salt: "ab".repeat(32) }); // invalid-arguments (extra key)
     await ask(START(5, { clock: "replay", chain: "random" })); // refused: replay needs vectors
     await ask(START(5)); // id-not-increasing (duplicate id)
     const started = await ask(START(6));
     await ask(START(7)); // already-started
-    await ask({ v: 1, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
+    await ask({ v: 2, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
     const drained = await rawDrain(raw, 9);
     // The ninth rejection is fatal.
-    const fatalFrame = await ask({ v: 1, id: drained.nextId, op: "inspect" });
+    const fatalFrame = await ask({ v: 2, id: drained.nextId, op: "inspect" });
     const code = await raw.exited;
     return emit({
       replies,
@@ -546,7 +631,7 @@ const main = async () => {
     await raw.next();
     const frames = [
       START(1),
-      ...Array.from({ length: 9 }, (_, i) => ({ v: 1, id: i + 2, op: "snapshot" })),
+      ...Array.from({ length: 9 }, (_, i) => ({ v: 2, id: i + 2, op: "snapshot" })),
     ];
     const bufs = frames.map((o) => {
       const b = Buffer.from(JSON.stringify(o), "utf8");

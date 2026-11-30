@@ -1,7 +1,7 @@
 // The offline Isolated Authority Host (Stage 1). PLAY MONEY ONLY; OFFLINE DEVELOPMENT ONLY. Runs
 // ONLY inside the Authority child process (authority-main.ts), never in the application process.
-// Not connected to the server's startup, HTTP routes or WebSocket gateway; no reveal protocol
-// (P8-4b-3), no betting, cashout, wallet, settlement or persistence.
+// Not connected to the server's startup, HTTP routes or WebSocket gateway; no betting, cashout,
+// wallet, settlement or persistence.
 //
 // The host owns, inside the Authority process:
 //
@@ -9,16 +9,24 @@
 //   preparation worker thread, the controller's verification, the sealed scripts, the disclosure
 //   cursor and the chain all live here, and nothing of them is ever sent;
 // - the clock. `monotonic`: the real monotonic clock (process.hrtime), polled by the host's own
-//   loop every POLL_INTERVAL_MS and before every reply. `replay` (TEST ONLY; public vector chain
+//   loop every POLL_INTERVAL_MS and before snapshot, events and stop. Reveal reads the last poll.
+//   `replay` (TEST ONLY; public vector chain
 //   and test mode only): a SimulatedClock the host itself advances one tick (+1 ns) per poll and
-//   holds while a requested script is not yet delivered — the deterministic pacing of the P8-4b-2
-//   vector tests, so the public vectors A / B give their pinned event-log digests. No command
-//   reads, sets or advances either clock.
+//   normally waits for requested scripts before advancing. A held reveal takes priority until
+//   its public release tick. The public vectors A / B keep their pinned event-log digests.
+//   No command reads, sets or advances either clock.
 //
 // Commands (protocol.ts) run strictly one at a time, in arrival order. A reply carries only what
 // the scheduler's public API exposes at the current tick: the public snapshot, the public events
 // (each with tick ≤ the current tick), the public event-log digest and the chain's public id.
 // The scheduler's internal residency diagnostics are used only by the replay pacing, never sent.
+//
+// P8-4b-3 (owner decisions RV-1 … RV-16; offline development only): `reveal` is a read-only
+// lookup of the scheduler's public reveal state (scheduler.reveal); it never makes the worker do
+// anything — the scheduler itself asks the worker when a round ends. A round beyond the chain is
+// rejected (`invalid-round`). After a graceful halt, both clocks keep driving the scheduler until
+// the last ended round's release tick has passed (`releasePending`). Replay waits for the reveal
+// answer, then yields for commands at release regardless of the next preparation's progress.
 //
 // Fail closed (`fail`): a malformed frame, a channel failure (the application closed the pipe or
 // died), a bound exceeded or an unexpected error halts the scheduler at once (owner stop: the
@@ -202,6 +210,12 @@ export class AuthorityHost {
     if (c.op === "shutdown") return this.#shutdown(c.id);
     const s = this.#scheduler;
     if (s === null) return this.#reject(c.id, "not-started");
+    // RV-11: lookup reads the last processed tick. Polling here could request worker work.
+    if (c.op === "reveal") {
+      if (c.round > s.chain.chainLength) return this.#reject(c.id, "invalid-round");
+      const r = s.reveal(c.round);
+      return this.#result(c.id, "reveal", { round: r.round, status: r.status, record: r.record });
+    }
     if (this.#clockMode === "monotonic") this.#poll();
     if (c.op === "snapshot") {
       return this.#result(c.id, "snapshot", { snapshot: s.snapshot(), digest: s.digest });
@@ -299,10 +313,15 @@ export class AuthorityHost {
 
   // ---- Clocks ---------------------------------------------------------------------------------
 
+  /** The scheduler still needs its clock (running, or a release pending after the halt). */
+  static #driven(s: GlobalRoundScheduler): boolean {
+    return s.state !== "halted" || s.releasePending;
+  }
+
   /** One poll of the real clock (a failure has already failed the scheduler closed). */
   #poll(): void {
     const s = this.#scheduler;
-    if (s === null || s.state === "halted") return;
+    if (s === null || !AuthorityHost.#driven(s)) return;
     try {
       s.poll();
     } catch {
@@ -315,7 +334,7 @@ export class AuthorityHost {
     this.#loop = setTimeoutBound(() => {
       this.#loop = null;
       this.#poll();
-      if (this.#scheduler !== null && this.#scheduler.state !== "halted") this.#schedule();
+      if (this.#scheduler !== null && AuthorityHost.#driven(this.#scheduler)) this.#schedule();
     }, POLL_INTERVAL_MS);
   }
 
@@ -329,8 +348,13 @@ export class AuthorityHost {
     const s = this.#scheduler!;
     const clock = this.#replayClock!;
     let waitingSince: bigint | null = null;
-    while (!this.#ended && s.state !== "halted") {
-      if (s.residency().next === "requested") {
+    // Outside a held reveal's release window, keep the existing bounded delivery wait.
+    const awaiting = () =>
+      (s.state !== "halted" && s.residency().next === "requested") ||
+      s.revealResidency() === "requested";
+    while (!this.#ended && AuthorityHost.#driven(s)) {
+      const releasing = s.revealResidency() === "held";
+      if (!releasing && awaiting()) {
         const now = hrtime();
         waitingSince ??= now;
         if (now - waitingSince < REPLAY_DELIVERY_LIMIT_NS) {
@@ -338,15 +362,18 @@ export class AuthorityHost {
           continue;
         }
       }
-      waitingSince = null;
-      for (let i = 0; i < REPLAY_SLICE_TICKS && s.state !== ("halted" as string); i++) {
+      // Once a reveal has exhausted its real-time wait, drive it to its tick deadline.
+      if (s.revealResidency() !== "requested") waitingSince = null;
+      for (let i = 0; i < REPLAY_SLICE_TICKS && AuthorityHost.#driven(s); i++) {
         clock.advanceNs(NS_PER_TICK + 1n);
         try {
           s.poll();
         } catch {
           break; // failed closed: halted
         }
-        if (s.residency().next === "requested") break;
+        // Serve commands at the release tick in both the fast and slow preparation cases.
+        // The next script's admission deadline (E + 240) is still ahead when pacing resumes.
+        if (releasing ? !s.releasePending : awaiting()) break;
       }
       await turn();
     }

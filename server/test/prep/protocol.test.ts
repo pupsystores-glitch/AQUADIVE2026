@@ -6,6 +6,7 @@ import {
   MAX_IN_FLIGHT_LIMIT,
   MAX_SCRIPT_BYTES,
   PrepWorkerError,
+  REVEAL_FAILURE_CODES,
   WORKER_FAILURE_CODES,
   parseMainMessage,
   parseWorkerConfig,
@@ -17,7 +18,7 @@ import { MAX_ROUND_SCRIPT_BYTES } from "../../src/round/round-script";
 const HEX64 = "ab".repeat(32);
 const SALT = "cd".repeat(32);
 const config = (over: Record<string, unknown> = {}) => ({
-  protocol: 1,
+  protocol: 2,
   mode: "development",
   chain: "random",
   chainLength: 1024,
@@ -60,8 +61,8 @@ describe("worker configuration", () => {
     ["fractional length", config({ chainLength: 1.5 })],
     ["maxInFlight 0", config({ maxInFlight: 0 })],
     ["maxInFlight 3", config({ maxInFlight: 3 })],
-    ["protocol 2", config({ protocol: 2 })],
-    ["missing key", { protocol: 1, mode: "development", chain: "random", chainLength: 8 }],
+    ["protocol 1", config({ protocol: 1 })],
+    ["missing key", { protocol: 2, mode: "development", chain: "random", chainLength: 8 }],
     ["array", []],
     ["null", null],
     ["class instance", Object.assign(new (class X {})(), config())],
@@ -78,12 +79,13 @@ describe("worker configuration", () => {
 });
 
 describe("main → worker messages", () => {
-  it("accepts prepare and shutdown only, with exact keys", () => {
+  it("accepts prepare, reveal-next and shutdown, with exact keys", () => {
     expect(parseMainMessage({ type: "prepare", requestId: "r-1", saltHex: SALT })).toEqual({
       type: "prepare",
       requestId: "r-1",
       saltHex: SALT,
     });
+    expect(parseMainMessage({ type: "reveal-next" })).toEqual({ type: "reveal-next" });
     expect(parseMainMessage({ type: "shutdown" })).toEqual({ type: "shutdown" });
   });
 
@@ -108,13 +110,23 @@ describe("main → worker messages", () => {
 });
 
 describe("worker → main messages", () => {
-  const ready = { type: "ready", protocol: 1, threadId: 3, chainId: HEX64, chainLength: 8, fv: 1 };
+  const ready = { type: "ready", protocol: 2, threadId: 3, chainId: HEX64, chainLength: 8, fv: 1 };
   const prepared = {
     type: "prepared",
     requestId: "r-1",
     chainIndex: 1,
     digest: HEX64,
     bytes: new Uint8Array([123, 125]),
+  };
+  const revealed = {
+    type: "revealed",
+    chainIndex: 1,
+    chainId: HEX64,
+    chainLength: 8,
+    fv: 1,
+    seedHex: HEX64,
+    previousLinkHex: HEX64,
+    saltHex: SALT,
   };
   const failed = {
     type: "failed",
@@ -128,6 +140,10 @@ describe("worker → main messages", () => {
   it("accepts the contract", () => {
     expect(parseWorkerMessage(ready)).toEqual(ready);
     expect(parseWorkerMessage(prepared)).toEqual(prepared);
+    expect(parseWorkerMessage(revealed)).toEqual(revealed);
+    expect(Object.isFrozen(parseWorkerMessage(revealed))).toBe(true);
+    expect(Object.isFrozen(parseMainMessage({ type: "reveal-next" }))).toBe(true);
+    expect(Object.isFrozen(REVEAL_FAILURE_CODES)).toBe(true);
     expect(parseWorkerMessage(failed)).toEqual(failed);
     expect(
       parseWorkerMessage({ ...failed, indexState: "untouched", chainIndex: null, reason: null }),
@@ -150,6 +166,12 @@ describe("worker → main messages", () => {
 
   it.each([
     ["ready from the main thread id", { ...ready, threadId: 0 }],
+    ["revealed with index past chain end", { ...revealed, chainIndex: 9 }],
+    ["revealed with unsupported version", { ...revealed, fv: 2 }],
+    ["revealed with an extra field", { ...revealed, extra: true }],
+    ["revealed with a shared buffer", { ...revealed, seedHex: new SharedArrayBuffer(32) }],
+    ["revealed with oversized seed bytes", { ...revealed, seedHex: new Uint8Array(65) }],
+    ["revealed with short previous link", { ...revealed, previousLinkHex: "ab" }],
     ["ready with a seed", { ...ready, seed: HEX64 }],
     ["prepared with a seed", { ...prepared, seed: HEX64 }],
     ["prepared with keys", { ...prepared, keys: {} }],

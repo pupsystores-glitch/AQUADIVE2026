@@ -16,6 +16,7 @@
 // - malformed frames, invalid / unauthorized / duplicate commands, queue overflow;
 // - Authority killed, parent killed, pipe closed, event gaps, dropped events, tampered events;
 // - the real monotonic clock; integrity of the four Authority files; startup isolation.
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -47,6 +48,10 @@ type Report = any;
 const PINNED_DIGEST: Record<string, string> = {
   A: "0218d4a2d6fb756bf6ed6083961e8d889b0cefa3f7f1fa0810f212c50180dc38",
   B: "816b34082f68ba57bdd5c4440961c1b9b7a996e00d1b718e2978f9c4d9d6305d",
+};
+const REVEAL_DIGEST: Record<string, string> = {
+  A: "52187267b8401b63c30a7e800fa6f1e0aa5fcb796107a0b8b793fe556f8f8466",
+  B: "8e657e4c1534652375cf12971d34f7257005f1d22329e3f29b7e3f3f6ef407c5",
 };
 const AUTHORITY_FILES = ["authority-main", "host", "launcher", "protocol"].map(
   (f) => `server/src/authority/${f}.js`,
@@ -184,13 +189,211 @@ describe("deterministic replay through the isolated Authority (vectors A / B unc
     },
   );
 
+  it.each(["A", "B"])(
+    "salt %s: relay verifies all released records including sparse and repeated reads",
+    (salt) => {
+      const r = probe(dist, "reveals", salt);
+      expect(r.authorityDigest).toBe(PINNED_DIGEST[salt]);
+      expect(outcomesOf(r.events)).toEqual(vectorOutcomes(salt));
+      const records = r.records.slice(1).map((item: Report) => item.record);
+      expect(createHash("sha256").update(JSON.stringify(records)).digest("hex")).toBe(
+        REVEAL_DIGEST[salt],
+      );
+      const links = FAIRNESS_DEV_VECTORS_V1.linksHex;
+      expect(r.records.map((item: Report) => item.round)).toEqual([8, 1, 2, 3, 4, 5, 6, 7, 8]);
+      for (const item of r.records) {
+        const n = item.round;
+        expect(item).toEqual({
+          round: n,
+          status: "revealed",
+          record: {
+            schema: "aquadive.authority.reveal",
+            version: 1,
+            chainId: links[0],
+            chainLength: 8,
+            fv: 1,
+            round: n,
+            chainIndex: n,
+            seed: links[n],
+            previousLink: links[n - 1],
+            salt:
+              salt === "A" ? FAIRNESS_DEV_VECTORS_V1.saltAHex : FAIRNESS_DEV_VECTORS_V1.saltBHex,
+          },
+        });
+      }
+    },
+  );
+
+  it.each([
+    ["chain identity", '{ ...r.record, chainId: "ff".repeat(32) }'],
+    ["salt", '{ ...r.record, salt: "00".repeat(32) }'],
+    ["seed", '{ ...r.record, seed: "00".repeat(32) }'],
+    [
+      "continuity",
+      '{ ...r.record, seed: "' +
+        FAIRNESS_DEV_VECTORS_V1.linksHex[1] +
+        '", previousLink: "' +
+        FAIRNESS_DEV_VECTORS_V1.linksHex[0] +
+        '" }',
+    ],
+  ])("relay rejects an incorrect %s and closes before returning any record", (name, record) => {
+    const copy = patched(
+      "relay-" + name,
+      "server/src/authority/host.js",
+      "record: r.record }",
+      "record: " + record + " }",
+    );
+    const r = probe(copy, "reveal-validation");
+    expect(r.state).toBe("failed");
+    expect(r.response).toMatchObject({ ok: false, error: { code: "protocol-violation" } });
+    expect(r.later).toEqual(r.response);
+  });
+  it.each([
+    ["index", "chainIndex: index,", "chainIndex: index + 1,"],
+    ["chain id", "chainId: record.chainId,", 'chainId: "ff".repeat(32),'],
+    ["chain length", "chainLength: record.chainLength,", "chainLength: record.chainLength + 1,"],
+    ["record fields", "seedHex: record.seed,", "seedHex: record.seed, extra: true,"],
+    ["seed type", "seedHex: record.seed,", "seedHex: new SharedArrayBuffer(32),"],
+    ["oversized bytes", "seedHex: record.seed,", "seedHex: new Uint8Array(65),"],
+    [
+      "duplicate response",
+      "this.#port.postMessage(revealed);",
+      "this.#port.postMessage(revealed); this.#port.postMessage(revealed);",
+    ],
+    [
+      "unsolicited response",
+      "const before = await this.#frontier();",
+      'this.#port.postMessage({type:"reveal-failed",chainIndex:1,code:"not-prepared",reason:null}); const before = await this.#frontier();',
+    ],
+    ["salt", "saltHex: record.salt,", 'saltHex: "00".repeat(32),'],
+    ["link", "previousLinkHex: record.previousLink,", 'previousLinkHex: "00".repeat(32),'],
+    ["seed", "seedHex: record.seed,", 'seedHex: "00".repeat(32),'],
+  ])("source rejects a worker record with the wrong %s", (name, anchor, substitute) => {
+    const copy = patched(
+      "worker-record-" + name,
+      "server/src/prep/prep-worker.js",
+      anchor,
+      substitute,
+    );
+    const r = probe(copy, "bad-worker-record");
+    expect(r.snapshot.halted.reason).toBe("reveal-failed");
+    expect(r.lookup).toEqual({ round: 1, status: "unavailable", record: null });
+    expect(leaks(Buffer.from(r.captured, "base64"))).toEqual([]);
+  });
+  it("a worker exit during reveal cancels disclosure and lets the active round finish", () => {
+    const copy = patched(
+      "lost-at-reveal",
+      "server/src/prep/prep-worker.js",
+      "this.#port.postMessage(revealed);",
+      "process.exit(1);",
+    );
+    const r = probe(copy, "bad-worker-record");
+    expect(r.snapshot.halted).toMatchObject({ reason: "source-lost", interruptedRound: null });
+    expect(r.lookup).toEqual({ round: 1, status: "unavailable", record: null });
+    expect(leaks(Buffer.from(r.captured, "base64"))).toEqual([]);
+  });
+  it("the worker receives reveal(n) before prepare(n+2) on both vector chains", () => {
+    const anchor = "const before = await this.#frontier();";
+    const copy = patched(
+      "worker-order",
+      "server/src/prep/prep-worker.js",
+      anchor,
+      anchor +
+        '\nif (before > 0 && this.#revealCursor !== before - 1) throw new Error("worker order");',
+    );
+    const { referenceRound } = createRequire(import.meta.url)("../independent/reference-round.mjs");
+    for (const salt of ["A", "B"]) {
+      const r = probe(copy, "reveals", salt, "lose-after-release");
+      expect(r.outside).toMatchObject({
+        ok: false,
+        error: { code: "rejected", reason: "invalid-round" },
+      });
+      expect(r.reread).toMatchObject({ ok: false, error: { code: "authority-lost" } });
+      expect(r.state).toBe("lost");
+      expect(r.spawned).toBe(1);
+      expect(r.authorityDigest).toBe(PINNED_DIGEST[salt]);
+      const records = r.records.slice(1).map((lookup: Report) => lookup.record);
+      expect(records).toHaveLength(8);
+      expect(createHash("sha256").update(JSON.stringify(records)).digest("hex")).toBe(
+        REVEAL_DIGEST[salt],
+      );
+      const links = [
+        Buffer.from(records[0].chainId, "hex"),
+        ...records.map((v: Report) => Buffer.from(v.seed, "hex")),
+      ];
+      for (const record of records) {
+        const expected = referenceRound(
+          links,
+          record.round,
+          Buffer.from(record.salt, "hex"),
+        ).record;
+        const events = r.events.filter((e: Report) => e.round === record.round);
+        expect(events.find((e: Report) => e.type === "round.ended")).toMatchObject({
+          outcome: expected.outcome,
+          reveal: "deferred",
+        });
+        if (expected.outcome === "crash") {
+          expect(events.find((e: Report) => e.type === "round.crashed").crashAt).toBe(
+            expected.crashAt,
+          );
+        } else {
+          expect(events.find((e: Report) => e.type === "round.impact").jackpot).toBe(
+            expected.jackpot,
+          );
+          expect(events.find((e: Report) => e.type === "round.chests").chests).toEqual(
+            expected.chests,
+          );
+        }
+      }
+    }
+    checkRandomRound(probe(copy, "random-reveal"));
+  }, 120_000);
+
+  function checkRandomRound({ chain, lookup, events, fields }: Report) {
+    expect(lookup.status).toBe("revealed");
+    const seed = Buffer.from(lookup.record.seed, "hex");
+    const anchor = Buffer.from(chain.chainId, "hex");
+    expect(createHash("sha256").update(seed).digest()).toEqual(anchor);
+    const salt = createHash("sha256")
+      .update("AQUADIVE|scheduler|salt|v1\0")
+      .update(anchor)
+      .update(Buffer.from("0000000000000001", "hex"))
+      .digest();
+    expect(lookup.record.salt).toBe(salt.toString("hex"));
+    expect(fields.length).toBeGreaterThan(0);
+    for (const [key, value, inRecord, seq] of fields) {
+      if (inRecord) {
+        expect(["chainId", "seed", "previousLink", "salt"]).toContain(key);
+        expect(value).toBe(lookup.record[key]);
+      } else if (key === "chainId") expect(value).toBe(chain.chainId);
+      else if (key === "roundId") expect(value).toBe(ref.roundId(chain.chainId, 1, 1));
+      else {
+        expect(key).toBe("digest");
+        expect(value).toBe(ref.logDigest(events.slice(0, seq)));
+      }
+    }
+    const { referenceRound } = createRequire(import.meta.url)("../independent/reference-round.mjs");
+    const { record } = referenceRound([anchor, seed], 1, salt);
+    expect(events.find((e: Report) => e.type === "round.ended")?.outcome).toBe(record.outcome);
+    if (record.outcome === "crash")
+      expect(events.find((e: Report) => e.type === "round.crashed")?.crashAt).toBe(record.crashAt);
+    else {
+      expect(events.find((e: Report) => e.type === "round.impact")?.jackpot).toBe(record.jackpot);
+      expect(events.find((e: Report) => e.type === "round.chests")?.chests).toEqual(record.chests);
+    }
+  }
+
+  it("recomputes a random-chain round from the released seed and independently derived salt", () => {
+    checkRandomRound(probe(dist, "random-reveal"));
+  }, 120_000);
+
   it("secrecy: every byte received is a valid frame; no seed, link or salt; only public ids", () => {
     const r = probe(dist, "replay", "A");
     const bytes = Buffer.from(r.captured, "base64");
     expect(bytes.length).toBeGreaterThan(1000);
     expect(leaks(bytes)).toEqual([]);
     const frames = framesOf(r.captured);
-    expect(frames[0]).toEqual({ v: 1, type: "ready" });
+    expect(frames[0]).toEqual({ v: 2, type: "ready" });
     expect(new Set(frames.map((f) => f.type))).toEqual(new Set(["ready", "result"]));
     const roundIds = new Set(
       r.events.filter((e: Report) => e.roundId).map((e: Report) => e.roundId as string),
@@ -295,7 +498,7 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     expect(Object.keys(r.results)).toHaveLength(17);
     for (const [name, x] of Object.entries<Report>(r.results)) {
       expect(x.reply, name).toEqual({
-        v: 1,
+        v: 2,
         type: "fatal",
         code: expected[name] ?? "frame-invalid",
       });
@@ -312,7 +515,7 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     expect(codes).toEqual([
       "ready",
       "1:not-started",
-      "2:unknown-op", // reveal
+      "2:not-started", // reveal
       "3:unknown-op", // deliver (a script)
       "4:invalid-arguments", // a caller-chosen salt
       "5:refused:replay-test-vectors-only",
@@ -325,13 +528,13 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     // The rejections changed nothing: the chain plays exactly the pinned vectors.
     expect(r.digest).toBe(PINNED_DIGEST.A);
     expect(outcomesOf(r.events)).toEqual(vectorOutcomes("A"));
-    expect(r.fatalFrame).toEqual({ v: 1, type: "fatal", code: "too-many-rejections" });
+    expect(r.fatalFrame).toEqual({ v: 2, type: "fatal", code: "too-many-rejections" });
     expect(r.code).toBe(68);
   });
 
   it("more commands queued than allowed is fatal (exit 68)", () => {
     const r = probe(dist, "overflow");
-    expect(r.replies).toEqual([{ v: 1, type: "fatal", code: "queue-overflow" }]);
+    expect(r.replies).toEqual([{ v: 2, type: "fatal", code: "queue-overflow" }]);
     expect(r.code).toBe(68);
   });
 });
@@ -449,7 +652,7 @@ describe("integrity (src/authority is protected: owner-approved Stage 1 expansio
         .map((f: Report) => f.path)
         .filter((p: string) => p.startsWith("server/src/authority/")),
     ).toEqual(AUTHORITY_FILES);
-    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 1, type: "ready" } });
+    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 2, type: "ready" } });
     expect(tool.verifyAgainstTrusted(dist)).toEqual([]);
   });
 

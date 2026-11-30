@@ -22,6 +22,9 @@
 //   start       (patched builds, P8-4b-1) start() of a worker that never reports ready
 //   ids         (P8-4b-1) the request-id bound: chainLength + 64 ids, none evicted
 //   slice       (patched controller, P8-4b-1) terminate() between two verification slices
+//   reveal-*    (P8-4b-3) unprepared: a reveal before any preparation; overlap (patched worker):
+//               a second reveal while one is outstanding; index (patched worker): the controller
+//               refuses a record of another index
 //   r1b <v>     (P8-4b-2 R-1b) the controller alone: a replacement made after it loaded on the
 //               path from the worker to a result (verifier, message parser, worker entry / class,
 //               NODE_OPTIONS) is refused or never reached; rounds equal the independent vectors
@@ -209,7 +212,7 @@ function rawWorker(workerData) {
   return { worker, messages, exit, errored, until };
 }
 const CONFIG = (over = {}) => ({
-  protocol: 1,
+  protocol: 2,
   mode: "test",
   chain: "public-test-vectors",
   chainLength: 8,
@@ -441,7 +444,7 @@ const CONFIG = (over = {}) => ({
       vectorsInDevelopment: CONFIG({ mode: "development" }),
       maxInFlight3: CONFIG({ maxInFlight: 3 }),
       randomLength0: CONFIG({ chain: "random", chainLength: 0 }),
-      protocol2: CONFIG({ protocol: 2 }),
+      protocol1: CONFIG({ protocol: 1 }),
       notObject: "test",
       missing: undefined,
     };
@@ -552,7 +555,7 @@ const CONFIG = (over = {}) => ({
     const fakeWorker = { on() {}, off() {}, postMessage() {}, terminate() {} };
     const ready = {
       type: "ready",
-      protocol: 1,
+      protocol: 2,
       threadId: 1,
       chainId: V.linksHex[0],
       chainLength: 8,
@@ -681,6 +684,53 @@ const CONFIG = (over = {}) => ({
       };
     }
     report.lifecycle = r;
+    return emit(report);
+  }
+
+  // ==== reveal-unprepared (P8-4b-3): a reveal of an index the worker never prepared ============
+  if (scenario === "reveal-unprepared") {
+    const w = rawWorker(CONFIG());
+    await w.until((m) => m.some((x) => x.type === "ready"));
+    const answers = () => w.messages.filter((m) => /^reveal/.test(m.type));
+    for (let k = 1; k <= 2; k++) {
+      w.worker.postMessage({ type: "reveal-next" });
+      await w.until(() => answers().length >= k);
+    }
+    w.worker.postMessage({ type: "shutdown" });
+    report.exitCode = await w.exit;
+    report.answers = answers();
+    report.closed = w.messages.find((m) => m.type === "closed");
+    return emit(report);
+  }
+
+  // ==== reveal-overlap (P8-4b-3; run on a build whose reveal is delayed) ========================
+  if (scenario === "reveal-overlap") {
+    const w = rawWorker(CONFIG());
+    await w.until((m) => m.some((x) => x.type === "ready"));
+    w.worker.postMessage({ type: "prepare", requestId: "r-1", saltHex: V.saltAHex });
+    await w.until((m) => m.some((x) => x.type === "prepared"));
+    // The second reveal arrives while the first is still outstanding.
+    w.worker.postMessage({ type: "reveal-next" });
+    w.worker.postMessage({ type: "reveal-next" });
+    await w.until((m) => m.filter((x) => /^reveal/.test(x.type)).length >= 2);
+    w.worker.postMessage({ type: "shutdown" }); // everything queued is answered before `closed`
+    report.exitCode = await w.exit;
+    report.answers = w.messages
+      .filter((m) => /^reveal/.test(m.type))
+      .map((m) => ({ type: m.type, chainIndex: m.chainIndex, code: m.code ?? null }));
+    report.closed = w.messages.find((m) => m.type === "closed");
+    return emit(report);
+  }
+
+  // ==== reveal-index (P8-4b-3; run on a build whose worker answers with the wrong index) ========
+  if (scenario === "reveal-index") {
+    const c = await PrepWorkerController.start({ mode: "test", chain: "public-test-vectors" });
+    await c.prepare("r-1", V.saltAHex);
+    report.reveal = await settle(c.revealNext().then((r) => ({ chainIndex: r.chainIndex })));
+    report.state = c.state;
+    report.fault = c.revealProtocolFailed;
+    report.after = await settle(c.revealNext());
+    await c.terminate();
     return emit(report);
   }
 

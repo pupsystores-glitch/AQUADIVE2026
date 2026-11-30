@@ -268,6 +268,34 @@ describe("admission, contract and failure behaviour (compiled)", () => {
     expect(r.snapshot.halted.tick).toBe(ended[1].tick);
   });
 
+  it("F-1: worker exit with a reveal and a preparation both pending: one source.failed", () => {
+    // reveal(1) and prepare(3) are sent together at round 1's end; the worker exits instead of
+    // answering the first, so both are rejected as lost.
+    const copy = patched(
+      "loss-both-lanes",
+      "server/src/prep/prep-worker.js",
+      "this.#port.postMessage(revealed);",
+      "process.exit(3);",
+      "rehashed",
+    );
+    const r = probe(copy, "loss");
+    expect(r.events.filter((e: Report) => e.type === "source.failed")).toEqual([
+      expect.objectContaining({ failure: "lost" }),
+    ]);
+    const ended = r.events.filter((e: Report) => e.type === "round.ended");
+    expect(ended.map((e: Report) => [e.round, e.reveal])).toEqual([
+      [1, "deferred"],
+      [2, "unavailable"],
+    ]);
+    // Round 3 was still only requested: it never opens.
+    expect(r.events.some((e: Report) => e.type === "round.betting" && e.round === 3)).toBe(false);
+    expect(r.snapshot).toMatchObject({
+      state: "halted",
+      lastRound: 2,
+      halted: { reason: "source-lost", interruptedRound: null },
+    });
+  });
+
   it("worker loss after round 2 was delivered (no request pending): round 2 is never played", () => {
     const copy = patched(
       "loss-idle",

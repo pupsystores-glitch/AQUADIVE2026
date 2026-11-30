@@ -7,6 +7,7 @@
 // the chain it created itself. The main thread (controller.ts) only ever sends:
 //
 //   { type: "prepare", requestId, saltHex }   a preparation; the VAULT assigns the chain index
+//   { type: "reveal-next" }                   P8-4b-3: reveal the NEXT index (see below)
 //   { type: "shutdown" }                      drain, close the environment, exit
 //
 // and only ever accepts:
@@ -14,16 +15,27 @@
 //   { type: "ready",    protocol, threadId, chainId, chainLength, fv }
 //   { type: "prepared", requestId, chainIndex, digest, bytes }       canonical RoundScript bytes
 //   { type: "failed",   requestId, code, reason, indexState, chainIndex }
+//   { type: "revealed", chainIndex, chainId, chainLength, fv, seedHex, previousLinkHex, saltHex }
+//   { type: "reveal-failed", chainIndex, code, reason }
 //   { type: "rejected", code: "invalid-message" }
 //   { type: "fatal",    code, reason, detail }
 //   { type: "closed",   prepared, failed, lastReservedIndex, revealedCount, chainState }
 //
 // Every message is a plain object with EXACTLY these keys, validated on receipt in both
-// directions; anything else is refused. No message carries a seed, a key, an RNG, a RoundKeys, a
+// directions; anything else is refused. No message carries a key, an RNG, a RoundKeys, a
 // RoundDerivation, a function, a path, code or a runtime: the structured clone between threads
-// could not carry their behaviour anyway, and the validators refuse every extra field. The only
+// could not carry their behaviour anyway, and the validators refuse every extra field. The
 // outcome-derived data that crosses is the finished RoundScript (canonical bytes and its internal
-// digest), SECRET until the round's reveal, transferred (not copied) out of the worker.
+// digest), SECRET until the round's reveal, transferred (not copied) out of the worker, and —
+// only in a `revealed` reply — the seed of a round the scheduler has already ENDED.
+//
+// P8-4b-3 (owner decisions RV-1 … RV-16; offline development only). `reveal-next` names no index:
+// the worker reveals the index after the last one it revealed (1, 2, 3, …), at most one reveal is
+// outstanding, and only an index it prepared itself; the vault applies its own lifecycle (a
+// concluded round, every earlier index revealed, verified against the chain). The worker cannot
+// know whether a round was PLAYED: that gate is the scheduler core's (it asks only after the
+// round's `round.ended`), so nothing but the scheduler's source sends `reveal-next`. A reveal
+// request uses no request id (the preparation request-id budget is unchanged).
 //
 // Errors are fixed codes (PrepWorkerError); a `reason` is a fixed kebab-case code, never data.
 //
@@ -41,8 +53,8 @@
 
 import { ROUND_SCRIPT_ERROR_CODES } from "../round/errors";
 
-/** Version of this message contract. */
-export const PREP_PROTOCOL_VERSION = 1;
+/** Version of this message contract (2: P8-4b-3 added the reveal messages). */
+export const PREP_PROTOCOL_VERSION = 2;
 /**
  * The hard upper bound of outstanding preparations per worker (owner decision: a look-ahead of at
  * most two prepared scripts). A controller may lower it to 1, never raise it.
@@ -97,7 +109,11 @@ export interface PrepareMessage {
 export interface ShutdownMessage {
   readonly type: "shutdown";
 }
-export type MainMessage = PrepareMessage | ShutdownMessage;
+/** P8-4b-3: reveal the index after the last revealed one (no index, no request id). */
+export interface RevealNextMessage {
+  readonly type: "reveal-next";
+}
+export type MainMessage = PrepareMessage | RevealNextMessage | ShutdownMessage;
 
 // ---- Worker → main thread -------------------------------------------------------------------
 
@@ -114,6 +130,22 @@ export const WORKER_FAILURE_CODES = Object.freeze([
   "unexpected-error",
 ] as const);
 export type WorkerFailureCode = (typeof WORKER_FAILURE_CODES)[number];
+
+/** P8-4b-3: failure codes a worker reports for a reveal (`reveal-failed`). */
+export const REVEAL_FAILURE_CODES = Object.freeze([
+  ...ROUND_SCRIPT_ERROR_CODES,
+  /** A reveal is already outstanding (at most one). */
+  "backpressure",
+  /** The next index was never prepared by this worker. */
+  "not-prepared",
+  /** An earlier reveal failed: the worker reveals nothing more. */
+  "reveal-halted",
+  /** The worker is draining for shutdown. */
+  "shutting-down",
+  /** A non-RoundScriptError failure, or a vault record that does not match (no detail). */
+  "unexpected-error",
+] as const);
+export type RevealFailureCode = (typeof REVEAL_FAILURE_CODES)[number];
 
 /**
  * What the failed request did to the chain, from the vault's own reservation frontier read before
@@ -150,6 +182,30 @@ export interface FailedMessage {
   /** The reserved index when `indexState` is `consumed`, otherwise null. */
   readonly chainIndex: number | null;
 }
+/**
+ * P8-4b-3: the vault's reveal record of an ENDED round (the controller and the scheduler's source
+ * verify it before anything is released; the seed is public only from its release tick on).
+ */
+export interface RevealedMessage {
+  readonly type: "revealed";
+  readonly chainIndex: number;
+  readonly chainId: string;
+  readonly chainLength: number;
+  readonly fv: number;
+  /** x_j, the round seed. */
+  readonly seedHex: string;
+  /** x_(j−1) = SHA-256(x_j) (the chain id for j = 1). */
+  readonly previousLinkHex: string;
+  /** The round's bound public salt. */
+  readonly saltHex: string;
+}
+export interface RevealFailedMessage {
+  readonly type: "reveal-failed";
+  /** The index the worker tried to reveal (its cursor + 1). */
+  readonly chainIndex: number;
+  readonly code: RevealFailureCode;
+  readonly reason: string | null;
+}
 export interface RejectedMessage {
   readonly type: "rejected";
   readonly code: "invalid-message";
@@ -171,7 +227,14 @@ export interface ClosedMessage {
   readonly chainState: string | null;
 }
 export type WorkerMessage =
-  ReadyMessage | PreparedMessage | FailedMessage | RejectedMessage | FatalMessage | ClosedMessage;
+  | ReadyMessage
+  | PreparedMessage
+  | FailedMessage
+  | RevealedMessage
+  | RevealFailedMessage
+  | RejectedMessage
+  | FatalMessage
+  | ClosedMessage;
 
 // ---- Errors ---------------------------------------------------------------------------------
 
@@ -199,6 +262,8 @@ export type PrepWorkerErrorCode =
   | "worker-terminated"
   /** The worker sent something outside the contract: it is terminated, pending INDETERMINATE. */
   | "protocol-violation"
+  /** P8-4b-3: the worker could not reveal the next index (`reason`: its fixed code). */
+  | "reveal-failed"
   /** A development-only component was asked to run in production. */
   | "development-only";
 
@@ -347,6 +412,10 @@ export const parseMainMessage = guarded((value: unknown): MainMessage => {
     exact(value, ["type"]);
     return Object.freeze({ type: "shutdown" });
   }
+  if (type === "reveal-next") {
+    exact(value, ["type"]);
+    return Object.freeze({ type: "reveal-next" });
+  }
   if (type !== "prepare") return refuse();
   const v = exact(value, ["type", "requestId", "saltHex"]);
   if (!isRequestId(v.requestId)) refuse();
@@ -391,6 +460,32 @@ export const parseWorkerMessage = guarded((value: unknown): WorkerMessage => {
         refuse();
       }
       return Object.freeze({ ...v }) as unknown as FailedMessage;
+    }
+    case "revealed": {
+      const v = exact(value, [
+        "type",
+        "chainIndex",
+        "chainId",
+        "chainLength",
+        "fv",
+        "seedHex",
+        "previousLinkHex",
+        "saltHex",
+      ]);
+      if (!isInt(v.chainIndex, 1, MAX_PREP_CHAIN_LENGTH)) refuse();
+      if (!isInt(v.chainLength, 1, MAX_PREP_CHAIN_LENGTH) || v.fv !== 1) refuse();
+      if ((v.chainIndex as number) > (v.chainLength as number)) refuse();
+      for (const k of ["chainId", "seedHex", "previousLinkHex"]) {
+        if (typeof v[k] !== "string" || !HEX64.test(v[k] as string)) refuse();
+      }
+      if (typeof v.saltHex !== "string" || !SALT_HEX_PATTERN.test(v.saltHex)) refuse();
+      return Object.freeze({ ...v }) as unknown as RevealedMessage;
+    }
+    case "reveal-failed": {
+      const v = exact(value, ["type", "chainIndex", "code", "reason"]);
+      if (!isInt(v.chainIndex, 1, MAX_PREP_CHAIN_LENGTH + 1)) refuse();
+      if (!REVEAL_FAILURE_CODES.includes(v.code as never) || !isReason(v.reason)) refuse();
+      return Object.freeze({ ...v }) as unknown as RevealFailedMessage;
     }
     case "rejected": {
       const v = exact(value, ["type", "code"]);

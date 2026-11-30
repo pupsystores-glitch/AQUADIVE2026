@@ -3,7 +3,18 @@
 // worker source (source.ts). PLAY MONEY ONLY; OFFLINE DEVELOPMENT ONLY. NOT a production or
 // network component: nothing in the server's startup, HTTP routes or WebSocket gateway imports it
 // (boundary tests check it), it creates no timer and no loop, and it refuses a production
-// NODE_ENV. There is no reveal protocol (P8-4b-3), no betting, cashout, wallet or settlement.
+// NODE_ENV. There is no betting, cashout, wallet or settlement.
+//
+// Reveal (P8-4b-3; owner decisions RV-1 … RV-16; offline development only). The core's `reveal`
+// effect (an ended round) is passed to the source's reveal capability IN EFFECT ORDER, so the
+// reveal of round n reaches the worker before the preparation of round n + 2 (core.ts). A source
+// result `revealed` / `reveal-failed` is applied like a script: at the tick of its arrival, after
+// the catch-up. `reveal(round)` is a read-only lookup of the core's public reveal state (it reads
+// no clock and changes nothing). After a GRACEFUL halt, poll() keeps advancing the core's reveal
+// frontier and reveal results are still applied until the last ended round's release tick has
+// passed (`releasePending`); a `reveal-failed` terminates the source. Reveal timing is bound to
+// the same polling: a poll gap that crosses a round's end and its release tick (60 ticks) misses
+// the reveal deadline (fail closed), exactly like a gap that crosses an admission deadline.
 //
 // `GlobalRoundScheduler.create({ clock, source })`:
 //
@@ -64,9 +75,9 @@
 // caller, so its failure is contained (no unhandled rejection) and visible as the halt. A result
 // that settles after the halt is discarded unopened and changes nothing.
 //
-// Halts (core.ts): after a contract violation or an internal error the source is terminated at
-// once; otherwise it is left as it is (its chain holds the reveal records of played rounds until
-// `close()`; the reveal protocol is P8-4b-3). Nothing is restarted or retried.
+// Halts (core.ts): after a contract violation, a failed reveal or an internal error the source is
+// terminated at once; otherwise it is left as it is (after a graceful halt it still answers the
+// last ended round's reveal; its chain lives until `close()`). Nothing is restarted or retried.
 
 import { isProxy as isProxyExport } from "node:util/types";
 import { createNodeFairnessCrypto as createNodeFairnessCryptoExport } from "../fairness/crypto-node";
@@ -74,6 +85,8 @@ import {
   SchedulerCore,
   type CoreEffect,
   type Residency,
+  type RevealLookup,
+  type RevealResidency,
   type SchedulerChain,
   type SchedulerSnapshot,
 } from "./core";
@@ -265,16 +278,19 @@ export class GlobalRoundScheduler {
     this.#run(() => this.#core.start());
   }
 
-  /** Processes every tick up to the clock's current reading (no-op once halted). */
+  /**
+   * Processes every tick up to the clock's current reading (no-op once halted, except that the
+   * reveal frontier still advances while `releasePending`; P8-4b-3).
+   */
   poll(): void {
     if (!this.#broken && this.#core.state === "created") {
       throw new SchedulerError("invalid-state", "not-started");
     }
-    if (!this.#live()) return;
+    if (!this.#live() && !this.#revealLive()) return;
     const epoch = this.#epoch!;
     this.#run(() => {
       const tick = this.#tickNow(epoch); // first: an invalid reading processes nothing
-      if (this.#source.checkHealth()) this.#apply(this.#core.sourceFailed("lost"));
+      this.#checkHealth();
       return this.#core.advanceTo(tick);
     });
   }
@@ -284,13 +300,13 @@ export class GlobalRoundScheduler {
     if (!this.#broken && this.#core.state === "created") {
       throw new SchedulerError("invalid-state", "not-started");
     }
-    if (!this.#live()) return;
-    this.#run(() => this.#core.stop());
+    if (!this.#live() && !this.#revealLive()) return;
+    this.#run(() => this.#core.stop()); // P8-4b-3: also cancels a reveal pending after a halt
   }
 
   /** Owner shutdown: stops (if still running) and closes the source. */
   async close(): Promise<void> {
-    if (this.#live()) {
+    if (this.#live() || this.#revealLive()) {
       try {
         this.stop();
       } catch {
@@ -313,6 +329,24 @@ export class GlobalRoundScheduler {
     return this.#core.residency();
   }
 
+  /**
+   * P8-4b-3: the reveal status of `round` at the last processed tick (core.ts `reveal`): a
+   * read-only lookup of public state; throws `invalid-argument: invalid-round` outside the chain.
+   */
+  reveal(round: number): RevealLookup {
+    return this.#core.reveal(round);
+  }
+
+  /** P8-4b-3: an ended round's release tick has not been processed yet (public tick state). */
+  get releasePending(): boolean {
+    return !this.#broken && this.#core.revealOutstanding;
+  }
+
+  /** INTERNAL diagnostics (offline tests, replay pacing): NOT public state (arrival times). */
+  revealResidency(): RevealResidency {
+    return this.#core.revealResidency();
+  }
+
   toJSON(): { scheduler: string; state: SchedulerSnapshot["state"] } {
     return { scheduler: "GlobalRoundScheduler", state: this.state };
   }
@@ -325,6 +359,16 @@ export class GlobalRoundScheduler {
   #live(): boolean {
     const s = this.#core.state;
     return !this.#broken && (s === "running" || s === "halting");
+  }
+
+  /** P8-4b-3: gracefully halted, with an ended round's release still to come. */
+  #revealLive(): boolean {
+    return !this.#broken && this.#core.state === "halted" && this.#core.revealOutstanding;
+  }
+
+  /** Whether a source event is still applied (a reveal result also after a graceful halt). */
+  #accepts(event: SourceEvent): boolean {
+    return this.#live() || (this.#revealLive() && event.kind !== "prepared");
   }
 
   /** One checked clock reading (see the file comment); throws `clock-failed` otherwise. */
@@ -388,7 +432,7 @@ export class GlobalRoundScheduler {
 
   #receive(event: SourceEvent): void {
     try {
-      if (!this.#live()) return discardEvent(event);
+      if (!this.#accepts(event)) return discardEvent(event);
       this.#inbox.push(event);
       if (!this.#busy) this.#run(() => []);
     } catch {
@@ -400,13 +444,18 @@ export class GlobalRoundScheduler {
 
   /** Applies one source event at the tick of this moment (catching the core up first). */
   #handle(event: SourceEvent): void {
-    if (!this.#live()) return discardEvent(event);
+    if (!this.#accepts(event)) return discardEvent(event);
     try {
       const tick = this.#tickNow(this.#epoch!); // first: an invalid reading processes nothing
       // A loss noticed now is applied first: a script delivered by a lost worker is never played.
-      if (this.#source.checkHealth()) this.#apply(this.#core.sourceFailed("lost"));
+      this.#checkHealth();
       this.#apply(this.#core.advanceTo(tick));
-      if (event.kind !== "prepared") {
+      if (event.kind === "revealed") {
+        this.#apply(this.#core.revealed(event.record));
+      } else if (event.kind === "reveal-failed") {
+        this.#apply(this.#core.revealFailed());
+        void this.#source.terminate(); // also after a graceful halt (no `halted` effect then)
+      } else if (event.kind !== "prepared") {
         this.#apply(this.#core.sourceFailed(event.failure));
       } else if (!this.#access!.owns(event.sealed)) {
         // R-1: not sealed by THIS scheduler's source: never admitted, never opened.
@@ -421,10 +470,21 @@ export class GlobalRoundScheduler {
     }
   }
 
+  // A malformed reveal terminates both worker lanes. The order of their promise callbacks
+  // must never turn that terminal fault into a preparation failure or a graceful worker loss.
+  #checkHealth(): void {
+    if (this.#access!.revealProtocolFailed()) this.#apply(this.#core.revealFailed());
+    else if (this.#source.checkHealth()) this.#apply(this.#core.sourceFailed("lost"));
+  }
+
   #apply(effects: readonly CoreEffect[]): void {
+    // In effect order: a `reveal` of the same step always precedes its `prepare` (core.ts).
     for (const effect of effects) {
       if (effect.type === "prepare") this.#access!.request(effect.roundNumber);
-      else if (effect.reason === "source-contract-violation") void this.#source.terminate();
+      else if (effect.type === "reveal") this.#access!.reveal(effect.roundNumber);
+      else if (effect.reason === "source-contract-violation" || effect.reason === "reveal-failed") {
+        void this.#source.terminate();
+      }
     }
   }
 }

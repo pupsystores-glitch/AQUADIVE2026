@@ -1,6 +1,6 @@
 // The approved round source of the offline Global Round Scheduler (P8-4b-2): a minimal adapter
-// over the existing PrepWorkerController (P8-4b-0 / P8-4b-1, unchanged; its message contract is
-// not modified). PLAY MONEY ONLY; OFFLINE DEVELOPMENT ONLY. Not connected to the server's startup,
+// over the existing PrepWorkerController (P8-4b-0 / P8-4b-1; P8-4b-3 added its reveal lane, see
+// REVEALS below). PLAY MONEY ONLY; OFFLINE DEVELOPMENT ONLY. Not connected to the server's startup,
 // HTTP routes or WebSocket gateway.
 //
 // `PrepWorkerRoundSource.start(options)` accepts exactly `mode`, `chain` and, for the random chain,
@@ -52,6 +52,17 @@
 // unexpected error while a result is handed over (the listener throws) never becomes an
 // unhandled rejection: the script is discarded unopened and the source stops (L-2 backstop).
 //
+// REVEALS (P8-4b-3; owner decisions RV-1 … RV-16; offline development only). The request
+// capability also carries `reveal(n)`, which the scheduler calls only for a round that reached
+// `round.ended` with reveal `deferred`: n must be the previous reveal + 1 (starting at 1), at most
+// one reveal is outstanding, and n must already have been requested. The worker's record (prep
+// controller `revealNext`) is VERIFIED here before it is handed over — chain index n, the
+// worker's own chain id, length and fv, the very salt this source prepared round n with, and the
+// link: SHA-256(seed) = previousLink, and previousLink = the previous verified seed (the chain
+// id for n = 1), so by induction SHA-256ⁿ(seed) = chain id (link continuity, O(1) per round;
+// RV-11). A record that fails any check is reported as `reveal-failed` (the scheduler halts at
+// once and terminates the source); a worker loss as `lost`. Nothing is retried.
+//
 // RECORDED RISK (SD-9; NOT mitigated, so no public or network activation). Round n + 1 is
 // prepared in the worker and VERIFIED ON THIS THREAD (in slices) during round n's betting window.
 // Both durations grow with round n + 1's secret dive length, so the arrival instant and the
@@ -61,16 +72,18 @@
 
 import { join as joinExport } from "node:path";
 import * as fairness from "../fairness";
+import type { FairnessHashProvider } from "../fairness";
 import { createNodeFairnessCrypto as createNodeFairnessCryptoExport } from "../fairness/crypto-node";
 import {
   PrepWorkerController as PrepWorkerControllerExport,
   type PreparedRound,
+  type RevealedRound,
 } from "../prep/controller";
 import * as prepProtocol from "../prep/protocol";
 import { REQUIRED_PROTECTED_FILES as REQUIRED_PROTECTED_FILES_EXPORT } from "../round/engine-runtime";
 import { RoundScriptError as RoundScriptErrorExport } from "../round/errors";
 import * as integrity from "../round/integrity";
-import type { SchedulerChain } from "./core";
+import type { RevealInput, SchedulerChain } from "./core";
 import { SchedulerError, type SourceFailure } from "./events";
 import { claimSourceSealing, type SealedRound } from "./sealed";
 
@@ -92,9 +105,14 @@ const PROTECTED_FILES: readonly string[] = Object.freeze([
 const Controller = PrepWorkerControllerExport;
 const controllerStart = Controller.start;
 const controllerPrepare = Controller.prototype.prepare;
+const controllerRevealNext = Controller.prototype.revealNext;
 const controllerClose = Controller.prototype.close;
 const controllerTerminate = Controller.prototype.terminate;
 const controllerState = Object.getOwnPropertyDescriptor(Controller.prototype, "state")!.get!;
+const controllerRevealFault = Object.getOwnPropertyDescriptor(
+  Controller.prototype,
+  "revealProtocolFailed",
+)!.get!;
 type ControllerState = PrepWorkerController["state"];
 /** The controller's state through the bound getter (throws for anything but a controller). */
 const stateOf = (c: PrepWorkerController): ControllerState =>
@@ -130,7 +148,11 @@ export interface RoundSourceOptions {
 
 export type SourceEvent =
   | { readonly kind: "prepared"; readonly roundNumber: number; readonly sealed: SealedRound }
-  | { readonly kind: "failed"; readonly roundNumber: number; readonly failure: SourceFailure };
+  | { readonly kind: "failed"; readonly roundNumber: number; readonly failure: SourceFailure }
+  /** P8-4b-3: round n's verified reveal record (secret until the core releases it). */
+  | { readonly kind: "revealed"; readonly roundNumber: number; readonly record: RevealInput }
+  /** P8-4b-3: round n's reveal failed or did not verify. */
+  | { readonly kind: "reveal-failed"; readonly roundNumber: number };
 
 export type SourceListener = (event: SourceEvent) => void;
 
@@ -140,6 +162,9 @@ export type RoundSourceState = "ready" | "ended" | "closed";
 export interface SourceAccess {
   /** Requests round `n` (see the file comment). */
   readonly request: (n: number) => void;
+  /** P8-4b-3: requests round `n`'s reveal (see the file comment). */
+  readonly reveal: (n: number) => void;
+  readonly revealProtocolFailed: () => boolean;
   /** True only for an unopened seal this source made (R-1; sealed.ts `sealedBy`). */
   readonly owns: (sealed: unknown) => boolean;
 }
@@ -148,6 +173,7 @@ export type SourceBinder = (source: unknown, listener: SourceListener) => Source
 
 const OPTION_KEYS = ["mode", "chain", "chainLength", "vectorSalt"];
 const SALT_DOMAIN = "AQUADIVE|scheduler|salt|v1";
+const HEX64 = /^[0-9a-f]{64}$/;
 const CONSTRUCT: object = Object.freeze(Object.create(null));
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 /** Module-private (set by the class's static block; R-1): the binder and the brand check. */
@@ -196,6 +222,11 @@ export class PrepWorkerRoundSource {
   #pending = false;
   #state: RoundSourceState = "ready";
   #lossReported = false;
+  readonly #hash: FairnessHashProvider;
+  /** P8-4b-3: the last reveal requested, one outstanding, the last VERIFIED seed (x_0 first). */
+  #lastRevealRequested = 0;
+  #revealPending = false;
+  #lastLink: string;
 
   /** Use `PrepWorkerRoundSource.start`. */
   private constructor(
@@ -211,8 +242,10 @@ export class PrepWorkerRoundSource {
       chainLength: controller.chain.chainLength,
       fv: controller.chain.fv,
     });
+    this.#lastLink = this.chain.chainId;
     this.#fixedSalt = fixedSalt;
     const hash = createNodeFairnessCrypto().hash;
+    this.#hash = hash;
     const chainId = hexToBytes(this.chain.chainId);
     const domain = new TextEncoder().encode(SALT_DOMAIN);
     this.#salt =
@@ -245,6 +278,8 @@ export class PrepWorkerRoundSource {
       source.#listener = listener;
       return Object.freeze({
         request: (n: number) => source.#request(n),
+        reveal: (n: number) => source.#reveal(n),
+        revealProtocolFailed: () => Reflect.apply(controllerRevealFault, source.#controller, []),
         owns: (sealed: unknown) => sealing.sealedBy(sealed, source),
       });
     };
@@ -324,6 +359,77 @@ export class PrepWorkerRoundSource {
       )
       // Backstop (L-2): nothing of an asynchronous result may become an unhandled rejection.
       .catch(() => this.#fault());
+  }
+
+  /** P8-4b-3: requests round `n`'s reveal (see the file comment); only through the binder. */
+  #reveal(n: number): void {
+    if (this.#state !== "ready") {
+      return this.#emit({ kind: "failed", roundNumber: n, failure: "lost" });
+    }
+    if (
+      n !== this.#lastRevealRequested + 1 ||
+      this.#revealPending ||
+      n > this.#lastRequested ||
+      n > this.chain.chainLength
+    ) {
+      return this.#emit({ kind: "failed", roundNumber: n, failure: "contract-violation" });
+    }
+    this.#lastRevealRequested = n;
+    this.#revealPending = true;
+    (Reflect.apply(controllerRevealNext, this.#controller, []) as Promise<RevealedRound>)
+      .then(
+        (record) => this.#revealed(n, record),
+        (error: unknown) => this.#revealFailed(n, error),
+      )
+      // Backstop (L-2): nothing of an asynchronous result may become an unhandled rejection.
+      .catch(() => this.#fault());
+  }
+
+  /** Verifies round n's record (see the file comment) and hands it over, or reports a failure. */
+  #revealed(n: number, record: RevealedRound): void {
+    this.#revealPending = false;
+    let ok = false;
+    try {
+      const salt = this.#fixedSalt ?? this.#salt!(n);
+      ok =
+        record.chainIndex === n &&
+        record.chainId === this.chain.chainId &&
+        record.chainLength === this.chain.chainLength &&
+        record.fv === this.chain.fv &&
+        record.salt === salt &&
+        HEX64.test(record.seed) &&
+        record.previousLink === this.#lastLink &&
+        bytesToHex(sha256(this.#hash, hexToBytes(record.seed))) === record.previousLink;
+    } catch {
+      ok = false;
+    }
+    if (!ok) return this.#emit({ kind: "reveal-failed", roundNumber: n });
+    this.#lastLink = record.seed;
+    const input: RevealInput = Object.freeze({
+      chainIndex: n,
+      seed: record.seed,
+      previousLink: record.previousLink,
+      salt: record.salt,
+    });
+    this.#emit({ kind: "revealed", roundNumber: n, record: input });
+  }
+
+  #revealFailed(n: number, error: unknown): void {
+    this.#revealPending = false;
+    let lost = false;
+    if (error instanceof PrepWorkerError) {
+      if (error.code === "worker-lost" || error.code === "worker-terminated") lost = true;
+      else if (error.code === "not-ready") {
+        const s = stateOf(this.#controller);
+        lost = s === "failed" || s === "terminated";
+      }
+    }
+    if (lost) {
+      this.#lossReported = true;
+      if (this.#state === "ready") this.#state = "ended";
+      return this.#emit({ kind: "failed", roundNumber: n, failure: "lost" });
+    }
+    this.#emit({ kind: "reveal-failed", roundNumber: n });
   }
 
   /**

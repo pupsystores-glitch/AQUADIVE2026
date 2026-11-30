@@ -1,5 +1,16 @@
 # PROJECT PROGRESS
 
+**2026-11-28 · P8-4b-3 Stage A.** The isolated Authority supports post-round release at E+60. The owner approved sparse, independently authenticated relay lookups under RV-11. See the backend architecture §48 for the disclosure and manifest decisions.
+
+**2026-11-30 · P8-4b-3 accepted (Stage A, Stage A.1, Stage B; offline local development only).**
+
+- **Task ID:** P8-4b-3. **Date:** 2026-11-30.
+- **Summary:** post-round reveal in the isolated Authority (IPC v2, release at E+60). Stage A.1 fixed F-1 and kept F-3 fail-closed. Stage B installed the trusted manifest `072e17a66629a9e8c7587ed1d8200e9f304d5be88a32de578fcd2855a3e802d1` (replacing `b44264d2…`; 9 of 44 entries; bundle `2d1e5bf8…` unchanged) and updated the E0 pin. The owner accepted all three stages.
+- **Files modified:** `server/src/{authority,prep,scheduler}`, server tests, `server/integrity/engine-manifest.json`, `server/README.md`, docs 04 / 09 §48 / 14 / 15 / 16.
+- **Architectural decisions:** RV-1 … RV-16, including the RV-11 sparse-lookup clarification (docs/09 §48).
+- **Verification (Stage B):** server Vitest 1,055 passed + 5 todo, 0 failed; root Vitest 2,693 passed, 0 failed with `--maxWorkers=6`; the default-worker root run had 2 timeouts (QA-1, docs/14, non-blocking). Not run: Linux, Node 22, full-project ESLint, client production build, physical devices.
+- **Risks:** docs/09 §48 "Open after acceptance". Not production-ready; play money only. At acceptance the work was uncommitted on `9586441`.
+
 This document tracks the evolution of the AQUADIVE project.
 
 Rules:
@@ -342,7 +353,7 @@ M2 (the rest of integer minor units) is still deferred.
 - **Verification (2026-11-26, Node 24.21.0):** Server suite in a clean-install copy of the working tree with the CANDIDATE manifest: 32 files / 986 passed + 5 todo, 0 failed (was 29 / 943 + 5 at `e403f35`; 3 new files, 43 new tests). In the working tree against the still-trusted `d2704520…` the compiled tests fail closed as expected: 6 files / 140 failed + 86 skipped, every failure an integrity refusal (`unexpected-file` for the four Authority files, the Authority exiting 65, manifest size 40 ≠ 44). Root Vitest 102 / 2,586 (`--maxWorkers=6`, 242 s, on battery); `tsc` root, server and engine clean; ESLint 0 on `server/{src,test,scripts,engine}`; Prettier clean on every changed file and `server/README.md`; `git diff --check` clean. Two independent clean-install builds byte-identical (75 files), both giving exactly candidate `b44264d2…`; every size and SHA-256 recomputed with `sha256sum` / `stat` (0 / 44 mismatches; membership = every protected file of the build); against the `e403f35` build the only differences are the new `server/src/authority/` and `round/integrity.js` (scheduler, prep, round, fairness and the bundle byte-identical); the `e403f35` build is refused under the candidate. Pinned vector digests A `0218d4a2…` / B `816b3408…` unchanged, in process and through the Authority. No root `src/` file changed (client build inputs unchanged).
 - **Final acceptance gates (owner-accepted 2026-11-27):** with the installed trusted manifest, server Vitest 32 files / 986 passed + 5 todo, 0 failed; root Vitest 102 files / 2,586 passed, 0 failed; ESLint scoped to the 15 Stage 1 code files 0 errors / 0 warnings; full-project `eslint .` NOT completed (stopped after about 30 minutes; no result claimed; run-time optimization is a separate maintenance item, not a production-readiness approval); `npm run integrity:verify` OK; deterministic A / B replay unchanged.
 - **Security evidence:** caller-side `EventEmitter` / `Promise` / `JSON` patches, inspector access (own, `_debugProcess`, inside), `NODE_OPTIONS` / `NODE_PATH` / `NODE_DEBUG` injection, unhardened launches, 17 malformed frames, invalid / unknown / duplicate / wrong-state commands, queue overflow, Authority kill, parent kill, pipe close, dropped / skipped / tampered events — all refused or failed closed; vectors A `0218d4a2…` / B `816b3408…` unchanged; no seed, link or salt in the captured IPC stream.
-- **Manifest:** `b44264d2…` (44 files) generated twice independently and re-hashed; **installed** as the trusted manifest (owner-approved) and verified; no further regeneration authorized.
+- **Manifest:** `b44264d2…` (44 files) generated twice independently and re-hashed; **installed** as the trusted manifest (owner-approved) and verified; no further regeneration authorized. *Historical (2026-11-27): superseded on 2026-11-30 by `072e17a6…` (P8-4b-3, top of this document).*
 - **Not claimed / open:** same-OS-user limits (Stage 2), SD-9 / F-6, D7 (**NOT VERIFIED**), A-1 / A-2, D10 / OD-11, P8-7, production readiness.
 
 ## P8-4b-1 — Hardened and bounded RoundScript verification (Phase 8 implementation exception; OFFLINE DEVELOPMENT ONLY, not production activation; delivered and audited 2026-11-24; ACCEPTED FOR OFFLINE LOCAL DEVELOPMENT ONLY 2026-11-24; committed locally as one isolated commit `perf(server): harden and optimize RoundScript verification (P8-4b-1)` on top of `2994be1`, not pushed)

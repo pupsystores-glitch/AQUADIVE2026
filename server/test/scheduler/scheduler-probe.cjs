@@ -307,7 +307,10 @@ const main = async () => {
   /** Polls until the requested script is no longer pending (real time; the clock stays put). */
   const awaitDelivery = async (s, limitMs = 30_000) => {
     const t0 = Date.now();
-    while (s.residency().next === "requested" && s.state !== "halted") {
+    while (
+      (s.residency().next === "requested" && s.state !== "halted") ||
+      s.revealResidency() === "requested"
+    ) {
       if (Date.now() - t0 > limitMs) throw new Error("delivery timeout");
       await turn();
     }
@@ -319,9 +322,17 @@ const main = async () => {
     const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
     let polls = 0;
     const snapshots = [];
+    const epoch = clock.nowNs();
     while (s.state !== "halted") {
       if (mode === "every") clock.advanceNs(NS_PER_TICK + 1n);
-      else clock.advanceNs(1n + BigInt(Math.floor(rnd() * 200 * 16_666_667)));
+      else {
+        // Keep the original 200-tick jitter. Also service a known public phase boundary,
+        // so the worker can answer a round end before the 60-tick release deadline.
+        const until = clock.nowNs() + 1n + BigInt(Math.floor(rnd() * 200 * 16_666_667));
+        const ends = s.snapshot().round?.phaseEndsAtTick;
+        const boundary = ends == null ? until : modules.tickInstantNs(epoch, ends);
+        clock.setNs(boundary > clock.nowNs() && boundary < until ? boundary : until);
+      }
       s.poll();
       polls += 1;
       if (polls % 97 === 0) snapshots.push(s.snapshot());

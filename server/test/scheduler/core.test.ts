@@ -75,6 +75,19 @@ const LONGEST: RoundSpec = {
   goldfish: [301, 1590],
 };
 
+// Service each reveal at its reference end, retaining the original irregular poll schedule.
+function timedPolls(
+  polls: Iterable<bigint>,
+  epoch: bigint,
+  model: { opens: number[]; end: number },
+) {
+  const times = new Set(polls);
+  for (const end of [...model.opens.slice(1), model.end]) {
+    for (const offset of [0, 59, 60]) times.add(instantOf(epoch, end + offset));
+  }
+  return [...times].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /** Runs `specs` as a whole chain (chain length = specs.length) with timely scripts. */
 const runChain = (
   specs: readonly RoundSpec[],
@@ -85,7 +98,9 @@ const runChain = (
   const r = runHarness({
     chainLength: specs.length,
     specOf: (n) => specs[n - 1]!,
-    polls: (polls ?? everyTick)(epoch, model.end + 5),
+    polls: polls
+      ? timedPolls(polls(epoch, model.end + 5), epoch, model)
+      : everyTick(epoch, model.end + 60),
     epochNs: epoch,
     eventCapacity: 65_536,
   });
@@ -563,13 +578,25 @@ describe("determinism, drift and lateness over many rounds", () => {
     const epoch = 999_999_937n;
     let maxResidency = 0;
     let polls = 0;
+    let released = 0;
     const { core, requested, delivered } = runHarness({
       chainLength: N,
       specOf: (n) => specs[n - 1]!,
-      polls: jittered(epoch, model.end + 3, 200, 7),
+      polls: timedPolls(jittered(epoch, model.end + 3, 200, 7), epoch, model),
       latencyNs: (n) => BigInt(1 + (n % 30)) * NS_PER_TICK + 123n,
       epochNs: epoch,
       eventCapacity: 1024,
+      onClock: (c, tick) => {
+        if (released === N) return;
+        const end = model.opens[released + 1] ?? model.end;
+        const r = c.reveal(released + 1);
+        if (tick === end + 59)
+          expect(r).toEqual({ round: released + 1, status: "pending", record: null });
+        if (tick === end + 60) {
+          expect(r.status).toBe("revealed");
+          expect(r.record?.chainIndex).toBe(++released);
+        }
+      },
       onPoll: (c) => {
         polls += 1;
         maxResidency = Math.max(maxResidency, c.residency().total);
@@ -588,6 +615,10 @@ describe("determinism, drift and lateness over many rounds", () => {
     // Every round requested and delivered exactly once, in order; never more than 2 held.
     expect(requested).toEqual(Array.from({ length: N }, (_, i) => i + 1));
     expect(delivered).toEqual(requested);
+    expect(released).toBe(N);
+    expect(core.reveal(N).status).toBe("revealed");
+    expect(core.reveal(N - 1023).status).toBe("revealed");
+    expect(core.reveal(N - 1024)).toEqual({ round: N - 1024, status: "expired", record: null });
     expect(maxResidency).toBe(2);
     expect(polls).toBeGreaterThan(N);
     // Exact boundaries: opening n + 1 = opening n + duration n (independent sum, integers).
@@ -705,6 +736,9 @@ describe("admission, failures and halts", () => {
     const end2 = open2 + 300 + 400 + 576;
     expect(t.slice(-2)).toEqual([`${end2}:round.ended:2`, `${end2}:scheduler.halted:null`]);
     expect(r.requested).toEqual([1, 2, 3]); // no retry
+    r.core.advanceTo(end2 + 60);
+    expect(r.core.reveal(2).status).toBe("revealed");
+    expect(r.core.reveal(3)).toEqual({ round: 3, status: "unavailable", record: null });
   });
 
   it("a preparation failure halts after the active round; nothing is retried", () => {
@@ -737,6 +771,66 @@ describe("admission, failures and halts", () => {
     });
     // Round 3 had been admitted (held) before the loss: it is discarded, never opened.
     expect(r.core.discarded).toBe(1);
+  });
+
+  it("F-1: one loss reported by both worker lanes is logged exactly once", () => {
+    // Round 1 has ended (its reveal and round 3's preparation are outstanding), round 2 plays.
+    const lose = (reports: number) => {
+      const core = new SchedulerCore({ chain: { chainId: CHAIN_ID, chainLength: 3, fv: 1 }, hash });
+      core.start();
+      core.deliver(sealRoundScript(makeScript(1, ONE)));
+      core.advanceTo(240);
+      core.deliver(sealRoundScript(makeScript(2, ONE)));
+      core.advanceTo(685);
+      for (let i = 0; i < reports; i++) expect(core.sourceFailed("lost")).toEqual([]);
+      core.advanceTo(5000);
+      return core;
+    };
+    const once = lose(1);
+    const twice = lose(2);
+    expect(twice.events().filter((e) => e.type === "source.failed")).toEqual([
+      expect.objectContaining({ tick: 685, failure: "lost" }),
+    ]);
+    expect(twice.events()).toEqual(once.events());
+    expect(twice.digest).toBe(once.digest);
+    expect(twice.snapshot()).toEqual(once.snapshot());
+    expect(twice.snapshot().halted).toMatchObject({
+      reason: "source-lost",
+      interruptedRound: null,
+    });
+    for (const round of [1, 2]) expect(twice.reveal(round).status).toBe("unavailable");
+  });
+
+  it("F-1: only a repeated loss is dropped; other failures around a loss still apply", () => {
+    const halting = (first: "lost" | "preparation-failed") => {
+      const core = new SchedulerCore({ chain: { chainId: CHAIN_ID, chainLength: 3, fv: 1 }, hash });
+      core.start();
+      core.deliver(sealRoundScript(makeScript(1, ONE)));
+      core.advanceTo(300);
+      core.sourceFailed(first);
+      expect(core.state).toBe("halting");
+      return core;
+    };
+    const failures = (core: SchedulerCore) =>
+      core
+        .events()
+        .flatMap((e) => (e.type === "source.failed" ? [(e as { failure?: string }).failure] : []));
+    // A real loss after a preparation failure is a new incident: logged, and nothing is revealed.
+    const lost = halting("preparation-failed");
+    lost.sourceFailed("lost");
+    lost.sourceFailed("lost");
+    expect(failures(lost)).toEqual(["preparation-failed", "lost"]);
+    lost.advanceTo(2000);
+    expect(lost.reveal(1).status).toBe("unavailable");
+    // A contract violation after a loss still halts at once and interrupts the active round.
+    const violated = halting("lost");
+    violated.sourceFailed("contract-violation");
+    expect(failures(violated)).toEqual(["lost", "contract-violation"]);
+    expect(violated.snapshot().halted).toEqual({
+      reason: "source-contract-violation",
+      tick: 300,
+      interruptedRound: 1,
+    });
   });
 
   it("worker loss before the first round halts at once", () => {
@@ -795,6 +889,76 @@ describe("admission, failures and halts", () => {
     expect(r.core.events()).toEqual(
       ref.referenceLog(CHAIN_ID, 3, [CRASH, ONE, FLOOR].map(factsOf)).events,
     );
+  });
+
+  it.each(["timeout", "loss", "stop", "invalid", "duplicate"] as const)(
+    "pending reveal fails closed on %s",
+    (mode) => {
+      const core = new SchedulerCore({ chain: { chainId: CHAIN_ID, chainLength: 3, fv: 1 }, hash });
+      core.start();
+      core.deliver(sealRoundScript(makeScript(1, ONE)));
+      core.advanceTo(240);
+      core.deliver(sealRoundScript(makeScript(2, ONE)));
+      expect(core.advanceTo(685)).toEqual([
+        { type: "reveal", roundNumber: 1 },
+        { type: "prepare", roundNumber: 3 },
+      ]);
+      const input = {
+        chainIndex: 1,
+        seed: "cd".repeat(32),
+        previousLink: CHAIN_ID,
+        salt: "ab".repeat(32),
+      };
+      if (mode !== "timeout") core.revealed(input);
+      core.advanceTo(744);
+      expect(core.reveal(1)).toEqual({ round: 1, status: "pending", record: null });
+      if (mode === "loss") core.sourceFailed("lost");
+      if (mode === "stop") core.stop();
+      if (mode === "invalid") core.revealFailed();
+      if (mode === "duplicate") core.revealed(input);
+      core.advanceTo(745);
+      if (mode === "timeout") {
+        core.revealed(input);
+        expect(core.snapshot().halting?.reason).toBe("reveal-deadline-missed");
+      }
+      core.advanceTo(2000);
+      if (mode === "timeout") {
+        expect(core.snapshot().halted).toMatchObject({
+          reason: "reveal-deadline-missed",
+          interruptedRound: null,
+        });
+        expect(
+          core
+            .events()
+            .filter((event) => event.type === "round.ended")
+            .map((event) => event.round),
+        ).toEqual([1, 2]);
+      }
+      for (const round of [1, 2, 3])
+        expect(core.reveal(round)).toEqual({ round, status: "unavailable", record: null });
+    },
+  );
+
+  it("releases the same first record at E+60 for a short and a long second dive", () => {
+    for (const next of [ONE, LONGEST]) {
+      const core = new SchedulerCore({ chain: { chainId: CHAIN_ID, chainLength: 3, fv: 1 }, hash });
+      core.start();
+      core.deliver(sealRoundScript(makeScript(1, ONE)));
+      core.advanceTo(240);
+      core.deliver(sealRoundScript(makeScript(2, next)));
+      core.advanceTo(685);
+      const input = {
+        chainIndex: 1,
+        seed: "cd".repeat(32),
+        previousLink: CHAIN_ID,
+        salt: "ab".repeat(32),
+      };
+      core.revealed(input);
+      core.advanceTo(744);
+      expect(core.reveal(1)).toEqual({ round: 1, status: "pending", record: null });
+      core.advanceTo(745);
+      expect(core.reveal(1)).toMatchObject({ round: 1, status: "revealed", record: input });
+    }
   });
 
   it("owner stop is an immediate halt; later deliveries are discarded; nothing restarts", () => {
@@ -950,7 +1114,7 @@ describe("events, ids and retention", () => {
     const { core } = runHarness({
       chainLength: 3000,
       specOf: (n) => specs[n - 1]!,
-      polls: jittered(epoch, model.end + 1, 120, 3),
+      polls: timedPolls(jittered(epoch, model.end + 1, 120, 3), epoch, model),
       epochNs: epoch,
       eventCapacity: 256,
       onPoll: (c) => {

@@ -10,6 +10,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import * as facade from "../../src/scheduler/scheduler";
+import { PrepWorkerController } from "../../src/prep/controller";
 import { SchedulerError } from "../../src/scheduler/events";
 import { GlobalRoundScheduler } from "../../src/scheduler/scheduler";
 import { claimSealedRoundOpener, claimSourceSealing } from "../../src/scheduler/sealed";
@@ -170,12 +171,20 @@ describe("src/scheduler/ contents and imports", () => {
       ["length", "name", "prototype", "start"].sort(),
     );
     for (const target of [
+      PrepWorkerController,
+      PrepWorkerController.prototype,
       PrepWorkerRoundSource,
       PrepWorkerRoundSource.prototype,
       GlobalRoundScheduler,
       GlobalRoundScheduler.prototype,
     ]) {
       expect(Object.isFrozen(target)).toBe(true);
+    }
+    // R-1b: even changing only the descriptor flags of the new reveal entry points is refused.
+    for (const key of ["revealNext", "revealProtocolFailed"]) {
+      expect(
+        Reflect.defineProperty(PrepWorkerController.prototype, key, { configurable: true }),
+      ).toBe(false);
     }
     // The approval check is a private-field brand: look-alikes and Proxies are not sources.
     const fake = Object.create(PrepWorkerRoundSource.prototype);
@@ -194,6 +203,9 @@ describe("src/scheduler/ contents and imports", () => {
         "events",
         "poll",
         "residency",
+        "releasePending",
+        "reveal",
+        "revealResidency",
         "snapshot",
         "start",
         "state",

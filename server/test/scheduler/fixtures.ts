@@ -181,6 +181,7 @@ export interface HarnessOptions {
   readonly epochNs?: bigint;
   /** Called after every poll with the core (invariant checks). */
   readonly onPoll?: (core: SchedulerCore) => void;
+  readonly onClock?: (core: SchedulerCore, tick: number) => void;
 }
 
 export interface HarnessResult {
@@ -210,6 +211,13 @@ export function runHarness(o: HarnessOptions): HarnessResult {
   const failures = [...(o.failures ?? [])];
   const apply = (effects: readonly CoreEffect[]) => {
     for (const e of effects) {
+      if (e.type === "reveal")
+        core.revealed({
+          chainIndex: e.roundNumber,
+          seed: e.roundNumber.toString(16).padStart(64, "0"),
+          previousLink: CHAIN_ID,
+          salt: SALT,
+        });
       if (e.type !== "prepare") continue;
       requested.push(e.roundNumber);
       const l = latency(e.roundNumber);
@@ -227,7 +235,7 @@ export function runHarness(o: HarnessOptions): HarnessResult {
     if (arrivals.length > 0) candidates.push(arrivals[0]!.at);
     if (failures.length > 0) candidates.push(failures[0]!.atNs);
     if (!nextPoll.done) candidates.push(nextPoll.value);
-    if (candidates.length === 0 || core.state === "halted") break;
+    if (candidates.length === 0 || (core.state === "halted" && !core.revealOutstanding)) break;
     const at = candidates.reduce((a, b) => (b < a ? b : a));
     if (at > clock.nowNs()) clock.setNs(at);
     if (arrivals.length > 0 && arrivals[0]!.at === at) {
@@ -242,8 +250,10 @@ export function runHarness(o: HarnessOptions): HarnessResult {
       apply(core.sourceFailed(f.failure));
     } else {
       nextPoll = polls.next();
+      const alreadyHalted = core.state === "halted";
       apply(core.advanceTo(tick()));
-      o.onPoll?.(core);
+      if (!alreadyHalted) o.onPoll?.(core);
+      o.onClock?.(core, tick());
     }
   }
   return { core, requested, delivered };

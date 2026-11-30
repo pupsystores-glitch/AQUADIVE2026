@@ -58,6 +58,93 @@ const code = (file: string) =>
     .replace(/^\s*\/\/.*$/gm, "");
 const rel = (f: string) => relative(SERVER, f).split(sep).join("/");
 
+// R-1b requires each new immutable handoff to remain protected independently, even when a
+// later parser also copies or freezes the same data. Exercise the runtime values in the
+// protocol and lookup tests, and check these individual sites for the removal matrix.
+const revealFreezes: Record<string, string[]> = {
+  "authority/launcher": [
+    "VECTOR_SALTS = Object.freeze(",
+    "this.#chain = Object.freeze({ ...chain })",
+    "Object.freeze(record);",
+    "return Object.freeze(lookup);",
+  ],
+  "authority/protocol": [
+    'reveal: Object.freeze(["round"])',
+    'reveal: Object.freeze(["round", "status", "record"])',
+    "command: Object.freeze({ id, op, round: o.round })",
+    "REVEAL_STATUSES: readonly string[] = Object.freeze(",
+    "REVEAL_RECORD_KEYS: readonly string[] = Object.freeze(",
+  ],
+  "prep/controller": ["pending.resolve( Object.freeze({ chainIndex: message.chainIndex,"],
+  "prep/protocol": [
+    "REVEAL_FAILURE_CODES = Object.freeze(",
+    'Object.freeze({ type: "reveal-next" })',
+    "Object.freeze({ ...v }) as unknown as RevealedMessage",
+    "Object.freeze({ ...v }) as unknown as RevealFailedMessage",
+  ],
+  "scheduler/core": [
+    "REVEAL_LOOKUP_STATUSES: readonly RevealLookupStatus[] = Object.freeze(",
+    "return Object.freeze({ round, status, record })",
+    "p.record = Object.freeze(",
+    'Object.freeze({ type: "reveal", roundNumber: n })',
+  ],
+  "scheduler/source": ["const input: RevealInput = Object.freeze("],
+};
+
+it.each(Object.entries(revealFreezes))("preserves the reveal freezes in %s", (file, sites) => {
+  const src = code(join(SRC, file + ".ts")).replace(/\s+/g, " ");
+  for (const site of sites) expect(src, file).toContain(site);
+});
+
+it("uses the controller reveal method and fault getter captured at module load", () => {
+  const src = code(join(SRC, "scheduler", "source.ts"));
+  expect(src).toContain("const controllerRevealNext = Controller.prototype.revealNext;");
+  expect(src).toContain("Reflect.apply(controllerRevealNext, this.#controller, [])");
+  expect(src).toMatch(
+    /const controllerRevealFault = Object\.getOwnPropertyDescriptor\(\s*Controller\.prototype,\s*"revealProtocolFailed",?\s*\)!\.get!/,
+  );
+  expect(src).toContain("Reflect.apply(controllerRevealFault, source.#controller, [])");
+});
+
+// These checks inspect the protected source as data. They cover individual guard removals
+// that a second independent guard could otherwise mask in a black-box disclosure test.
+it("the core requests disclosure only at a deferred end, before opening the next round", () => {
+  const core = code(join(SRC, "scheduler", "core.ts"));
+  expect(core.match(/this\.#scheduleReveal\(/g)).toHaveLength(1);
+  expect(core).toMatch(
+    /case "ended":[^}]+\{ outcome: fact\.outcome, reveal: a\.reveal \}\);\s*this\.#lastEnded = n;\s*if \(a\.reveal === "deferred"\) this\.#scheduleReveal\(n, g\);/,
+  );
+  const end = core.indexOf("this.#emitFact(a, g, fact)");
+  expect(end).toBeGreaterThan(0);
+  expect(core.indexOf("this.#open(g)")).toBeGreaterThan(end);
+});
+
+it("release requires the public tick gate and the source verifies both sides of the chain link", () => {
+  const core = code(join(SRC, "scheduler", "core.ts"));
+  expect(core).toMatch(/if \(p === null \|\| g < p\.releaseTick\) return;/);
+  expect(core).toContain("releaseTick: g + REVEAL_RELEASE_TICKS");
+  const source = code(join(SRC, "scheduler", "source.ts"));
+  expect(source).toMatch(
+    /record\.previousLink === this\.#lastLink &&\s*bytesToHex\(sha256\(this\.#hash, hexToBytes\(record\.seed\)\)\) === record\.previousLink/,
+  );
+});
+
+// The lookup command can call the public reader and send its result or an argument rejection.
+// Check every call in its branch so moving scheduler work into IPC fails even if logs still match.
+it("the reveal command can only look up public state and reply", () => {
+  const host = code(own("host"));
+  const branch = host.match(/if \(c\.op === "reveal"\) \{([\s\S]*?)\n\s*\}/)?.[1];
+  expect(branch).toBeDefined();
+  expect([...branch!.matchAll(/(?:this\.#|\bs\.)(\w+)\(/g)].map((m) => m[1])).toEqual([
+    "reject",
+    "reveal",
+    "result",
+  ]);
+  expect(host.indexOf('if (c.op === "reveal")')).toBeLessThan(
+    host.indexOf('if (this.#clockMode === "monotonic") this.#poll()'),
+  );
+});
+
 describe("src/authority/ contents and imports", () => {
   it("holds exactly the four modules", () => {
     expect(readdirSync(DIR).sort()).toEqual([

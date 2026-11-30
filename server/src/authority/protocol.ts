@@ -16,25 +16,40 @@
 // are refused; every object has exactly its fixed keys, in a fixed order (absent values are
 // `null`, never a missing key).
 //
-// Commands (application → Authority): { v: 1, id, op, …arguments of op, in ARGUMENT_KEYS order }
+// Commands (application → Authority): { v: 2, id, op, …arguments of op, in ARGUMENT_KEYS order }
 //
 //   start     mode, chain, clock, chainLength, vectorSalt, eventCapacity   (once per Authority)
 //   snapshot  —                                  the public snapshot at the current tick
 //   events    after, limit                       events with seq > after, oldest first (≤ limit)
+//   reveal    round                              P8-4b-3: round's reveal status (read-only)
 //   stop      —                                  owner stop (immediate halt)
 //   shutdown  —                                  stop, close the worker, exit
 //
 // `id` is a safe integer 1 … MAX_COMMAND_ID and must increase with every command. There is no
 // command that carries a script, a seal, a seed, a salt, an outcome, a clock reading, a path or
 // code, and no command that returns anything the scheduler's public API does not already expose
-// at the current tick (snapshot, events, digest, the chain's public id).
+// at the current tick (snapshot, events, digest, the chain's public id, released reveals).
 //
 // Replies (Authority → application), keys in this order:
 //
-//   { v: 1, type: "ready" }                                    once, after the Authority's checks
-//   { v: 1, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
-//   { v: 1, type: "rejected", re: id, code, reason }           a refused command (no state change)
-//   { v: 1, type: "fatal", code }                              the Authority fails closed and exits
+//   { v: 2, type: "ready" }                                    once, after the Authority's checks
+//   { v: 2, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
+//   { v: 2, type: "rejected", re: id, code, reason }           a refused command (no state change)
+//   { v: 2, type: "fatal", code }                              the Authority fails closed and exits
+//
+// Version 2 (P8-4b-3, owner decisions RV-1 … RV-16; offline development only) adds the `reveal`
+// op; relay and Authority move in lockstep (one manifest), and any version-1 frame is a malformed
+// frame (`frame-invalid-version`, fatal) in both directions. `reveal` is a READ: it never makes
+// the worker do anything (the Authority itself asks the worker after a round's end; core.ts). Its
+// result { round, status, record } carries a record only once released (status `revealed`):
+//
+//   { schema: "aquadive.authority.reveal", version: 1, chainId, chainLength, fv, round,
+//     chainIndex, seed, previousLink, salt }
+//
+// `status` is one of not-ended / pending / revealed / expired / unavailable, computed from public
+// tick state only (a held and a merely requested round both read `not-ended`). A round outside
+// 1 … chainLength is rejected (`invalid-round`). A record is validated strictly here, separately
+// from the event and snapshot schemas (whose fields admit any 64-hex value).
 //
 // Failure classes. A malformed FRAME (length 0 or over the bound, invalid UTF-8, not canonical
 // JSON, wrong envelope, version or id) is fatal: the Authority halts the scheduler, terminates the
@@ -43,7 +58,8 @@
 // changes nothing; more than MAX_REJECTED_COMMANDS rejections, or more than MAX_QUEUED_COMMANDS
 // commands waiting, are fatal.
 
-export const AUTHORITY_PROTOCOL_VERSION = 1;
+/** 2 since P8-4b-3 (the `reveal` op); a version-1 frame is fatal. */
+export const AUTHORITY_PROTOCOL_VERSION = 2;
 /** Largest command frame body (bytes). The largest valid command is far below it. */
 export const MAX_COMMAND_BYTES = 1024;
 /** Largest reply frame body (bytes). */
@@ -289,16 +305,20 @@ const isInt = (v: unknown, min: number, max: number): v is number =>
 const isPlain = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const HEX64 = /^[0-9a-f]{64}$/;
+const SALT_HEX = /^(?:[0-9a-f]{2}){16,64}$/;
 const WORD = /^[a-z][a-z0-9.-]{0,63}$/;
+/** The largest chain (MAX_PREP_CHAIN_LENGTH), stated here so this contract stays pure. */
+const MAX_CHAIN_LENGTH = 65_536;
 
 // ---- Commands ---------------------------------------------------------------------------------
 
-export type AuthorityOp = "start" | "snapshot" | "events" | "stop" | "shutdown";
+export type AuthorityOp = "start" | "snapshot" | "events" | "reveal" | "stop" | "shutdown";
 
 export const ARGUMENT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = Object.freeze({
   start: Object.freeze(["mode", "chain", "clock", "chainLength", "vectorSalt", "eventCapacity"]),
   snapshot: Object.freeze([]),
   events: Object.freeze(["after", "limit"]),
+  reveal: Object.freeze(["round"]),
   stop: Object.freeze([]),
   shutdown: Object.freeze([]),
 });
@@ -316,7 +336,8 @@ export interface StartArguments {
 export type AuthorityCommand =
   | ({ readonly id: number; readonly op: "start" } & StartArguments)
   | { readonly id: number; readonly op: "snapshot" | "stop" | "shutdown" }
-  | { readonly id: number; readonly op: "events"; readonly after: number; readonly limit: number };
+  | { readonly id: number; readonly op: "events"; readonly after: number; readonly limit: number }
+  | { readonly id: number; readonly op: "reveal"; readonly round: number };
 
 /** A parsed frame: a command, or a well-formed frame whose command is refused (`code`). */
 export type ParsedCommand =
@@ -384,6 +405,9 @@ export function parseCommand(body: Uint8Array): ParsedCommand {
       if (!isInt(o.after, 0, Number.MAX_SAFE_INTEGER)) return bad;
       if (!isInt(o.limit, 1, MAX_EVENTS_PER_BATCH)) return bad;
       return { ok: true, command: Object.freeze({ id, op, after: o.after, limit: o.limit }) };
+    case "reveal":
+      if (!isInt(o.round, 1, MAX_CHAIN_LENGTH)) return bad;
+      return { ok: true, command: Object.freeze({ id, op, round: o.round }) };
     default:
       return { ok: true, command: Object.freeze({ id, op }) };
   }
@@ -400,7 +424,9 @@ export type RejectionCode =
   | "refused"
   | "start-failed"
   | "invalid-cursor"
-  | "events-unavailable";
+  | "events-unavailable"
+  /** P8-4b-3: a reveal round beyond the chain's length. */
+  | "invalid-round";
 
 export const REJECTION_CODES: readonly RejectionCode[] = Object.freeze([
   "unknown-op",
@@ -412,6 +438,7 @@ export const REJECTION_CODES: readonly RejectionCode[] = Object.freeze([
   "start-failed",
   "invalid-cursor",
   "events-unavailable",
+  "invalid-round",
 ]);
 
 export type FatalCode =
@@ -438,9 +465,49 @@ export const RESULT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = Obj
   start: Object.freeze(["state", "chain"]),
   snapshot: Object.freeze(["snapshot", "digest"]),
   events: Object.freeze(["tick", "lastSeq", "events", "more"]),
+  reveal: Object.freeze(["round", "status", "record"]),
   stop: Object.freeze(["state"]),
   shutdown: Object.freeze(["state"]),
 });
+
+/** P8-4b-3: the reveal statuses (= the scheduler core's; a test keeps them equal). */
+export interface ReleasedRecord {
+  readonly schema: typeof REVEAL_RECORD_SCHEMA;
+  readonly version: 1;
+  readonly chainId: string;
+  readonly chainLength: number;
+  readonly fv: 1;
+  readonly round: number;
+  readonly chainIndex: number;
+  readonly seed: string;
+  readonly previousLink: string;
+  readonly salt: string;
+}
+export type AuthorityReveal = { readonly round: number } & (
+  | { readonly status: "revealed"; readonly record: ReleasedRecord }
+  | { readonly status: "not-ended" | "pending" | "expired" | "unavailable"; readonly record: null }
+);
+export const REVEAL_STATUSES: readonly string[] = Object.freeze([
+  "not-ended",
+  "pending",
+  "revealed",
+  "expired",
+  "unavailable",
+]);
+/** P8-4b-3: a released reveal record's schema name and exact keys, in order. */
+export const REVEAL_RECORD_SCHEMA = "aquadive.authority.reveal";
+export const REVEAL_RECORD_KEYS: readonly string[] = Object.freeze([
+  "schema",
+  "version",
+  "chainId",
+  "chainLength",
+  "fv",
+  "round",
+  "chainIndex",
+  "seed",
+  "previousLink",
+  "salt",
+]);
 
 const reply = (o: Record<string, unknown>): Uint8Array =>
   encodeFrame(encoder.encode(JSON.stringify(o)), MAX_REPLY_BYTES);
@@ -552,11 +619,45 @@ function validResult(op: AuthorityOp, r: Record<string, unknown>): boolean {
         r.events.length <= MAX_EVENTS_PER_BATCH &&
         r.events.every(isEvent)
       );
+    case "reveal":
+      return (
+        isInt(r.round, 1, MAX_CHAIN_LENGTH) &&
+        REVEAL_STATUSES.includes(r.status as string) &&
+        (r.status === "revealed"
+          ? isRevealRecord(r.record) && (r.record as Record<string, unknown>).round === r.round
+          : r.record === null)
+      );
     case "stop":
       return STATES.includes(r.state as string);
     case "shutdown":
       return r.state === "closed";
   }
+}
+
+/**
+ * P8-4b-3: a released reveal record of exactly its shape (REVEAL_RECORD_KEYS, in order): the
+ * schema, version 1, 64-hex chain id / seed / previous link, a 16 … 64-byte hex salt, and
+ * round = chainIndex within the chain. Its chain link is checked by the relay (launcher.ts).
+ */
+export function isRevealRecord(r: unknown): boolean {
+  return (
+    isPlain(r) &&
+    keysAre(r, REVEAL_RECORD_KEYS) &&
+    r.schema === REVEAL_RECORD_SCHEMA &&
+    r.version === 1 &&
+    typeof r.chainId === "string" &&
+    HEX64.test(r.chainId) &&
+    isInt(r.chainLength, 1, MAX_CHAIN_LENGTH) &&
+    r.fv === 1 &&
+    isInt(r.round, 1, r.chainLength as number) &&
+    r.chainIndex === r.round &&
+    typeof r.seed === "string" &&
+    HEX64.test(r.seed) &&
+    typeof r.previousLink === "string" &&
+    HEX64.test(r.previousLink) &&
+    typeof r.salt === "string" &&
+    SALT_HEX.test(r.salt)
+  );
 }
 
 // ---- Public event and snapshot shapes (a copy of the scheduler's; a test keeps them equal) ----

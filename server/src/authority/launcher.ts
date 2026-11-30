@@ -1,7 +1,7 @@
 // Development launcher and relay of the offline Isolated Authority Host (Stage 1). PLAY MONEY
 // ONLY; OFFLINE DEVELOPMENT ONLY. This module runs in the UNTRUSTED application process: it holds
-// no scheduler, source, worker, RoundScript, seal, seed or salt and imports nothing of them (a
-// boundary test checks it). Nothing in the server's startup, HTTP routes or WebSocket gateway
+// only public data, including released records. It imports the IPC protocol and Node built-ins.
+// Nothing in the server's startup, HTTP routes or WebSocket gateway
 // imports it; it is not connected to live gameplay.
 //
 // `AuthorityRelay.launch()`:
@@ -56,10 +56,16 @@ export const START_TIMEOUT_MS = 60_000;
 export const REQUEST_TIMEOUT_MS = 10_000;
 const EXIT_WAIT_MS = 5_000;
 const PROCESS_MARK = Symbol.for("aquadive.offline-authority-relay.v1");
+const VECTOR_SALTS = Object.freeze({
+  A: "ce42ce61a55967eb18db394940853f7bf2e95390dd890ea17e3232a0cde0210e",
+  B: "561979b9eb0c88a20e97501a8ea93fbf85380845ce0300eb77dbd4cc6788116b",
+});
 const LOG_DOMAIN = "AQUADIVE|scheduler|event-log|v1";
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 const CONSTRUCT: object = Object.freeze(Object.create(null));
 const ENTRY = "authority-main.js";
+// RV-7 / RV-11: bound local verification anchors to the Authority's released-record window.
+const REVEAL_RETENTION = 1024;
 
 /** The fixed launch of the Authority (also used by tests that drive the pipe directly). */
 export interface AuthorityLaunch {
@@ -112,6 +118,10 @@ export class AuthorityRelay {
   #pending: Pending | null = null;
   #ready: { resolve: () => void; reject: (e: AuthorityError) => void } | null = null;
   #busy: Promise<unknown> = Promise.resolve();
+  #chain: { chainId: string; chainLength: number; fv: number } | null = null;
+  #fixedSalt: string | null = null;
+  #latestVerified = 0;
+  readonly #verifiedSeeds = new Map<number, string>();
   #cursor = 0;
   #lastTick = 0;
   #digest: Buffer = createHash("sha256").update(LOG_DOMAIN, "utf8").digest();
@@ -200,7 +210,19 @@ export class AuthorityRelay {
 
   /** Starts the Authority's scheduler (once). Returns the chain's public facts. */
   async start(options: StartArguments): Promise<Record<string, unknown>> {
-    return this.#call({ op: "start", ...options }, START_TIMEOUT_MS);
+    const args = { ...options, op: "start" as const };
+    const result = await this.#call(args, START_TIMEOUT_MS);
+    const chain = result.chain as { chainId: string; chainLength: number; fv: number };
+    if (
+      this.#chain !== null ||
+      (args.chainLength !== null && chain.chainLength !== args.chainLength)
+    ) {
+      throw this.#fail(new AuthorityError("protocol-violation", "unexpected-chain"));
+    }
+    this.#chain = Object.freeze({ ...chain });
+    this.#fixedSalt =
+      args.chain === "public-test-vectors" ? VECTOR_SALTS[args.vectorSalt ?? "A"] : null;
+    return result;
   }
 
   /** The public snapshot at the Authority's current tick, and its event-log digest. */
@@ -248,6 +270,75 @@ export class AuthorityRelay {
     this.#cursor = seq;
     this.#lastTick = last;
     return Object.freeze({ tick, lastSeq, events: Object.freeze(events), more: r.more as boolean });
+  }
+
+  /** Read one round, authenticating even a first lookup in the middle of the chain. */
+  async reveal(round: number): Promise<protocol.AuthorityReveal> {
+    const result = await this.#call({ op: "reveal", round });
+    const chain = this.#chain;
+    if (!chain || result.round !== round || round > chain.chainLength) {
+      throw this.#fail(new AuthorityError("protocol-violation", "wrong-round"));
+    }
+    // parseReply checked the exact ordered schema and the status/record relationship.
+    const lookup = result as unknown as protocol.AuthorityReveal;
+    const record = lookup.record;
+    if (record !== null) {
+      const index = Buffer.alloc(8);
+      index.writeBigUInt64BE(BigInt(round));
+      const salt =
+        this.#fixedSalt ??
+        createHash("sha256")
+          .update("AQUADIVE|scheduler|salt|v1\0")
+          .update(Buffer.from(chain.chainId, "hex"))
+          .update(index)
+          .digest("hex");
+      let link = createHash("sha256").update(record.seed, "hex").digest();
+      if (
+        record.chainId !== chain.chainId ||
+        record.chainLength !== chain.chainLength ||
+        record.fv !== chain.fv ||
+        record.salt !== salt ||
+        link.toString("hex") !== record.previousLink
+      ) {
+        throw this.#fail(new AuthorityError("protocol-violation", "invalid-reveal"));
+      }
+      if (round <= this.#latestVerified - REVEAL_RETENTION) {
+        throw this.#fail(new AuthorityError("protocol-violation", "expired-record"));
+      }
+      const known = this.#verifiedSeeds.get(round);
+      if (known !== undefined) {
+        if (record.seed !== known)
+          throw this.#fail(new AuthorityError("protocol-violation", "invalid-link"));
+      } else {
+        // Only locally authenticated seeds can shorten the proof back to the start commitment.
+        let anchor = this.#latestVerified;
+        if (anchor > round) {
+          anchor = 0;
+          for (const n of this.#verifiedSeeds.keys()) {
+            if (n < round && n > anchor) anchor = n;
+          }
+        }
+        for (let i = round - 1; i > anchor; i--) link = createHash("sha256").update(link).digest();
+        if (
+          link.toString("hex") !== (anchor === 0 ? chain.chainId : this.#verifiedSeeds.get(anchor))
+        ) {
+          throw this.#fail(new AuthorityError("protocol-violation", "invalid-link"));
+        }
+        if (round > this.#latestVerified) {
+          const oldest = round - REVEAL_RETENTION;
+          // For consecutive reads there is at most one expired anchor. A sparse read may drop more.
+          if (round === this.#latestVerified + 1) this.#verifiedSeeds.delete(oldest);
+          else if (oldest > 0) {
+            for (const n of this.#verifiedSeeds.keys())
+              if (n <= oldest) this.#verifiedSeeds.delete(n);
+          }
+          this.#latestVerified = round;
+        }
+        this.#verifiedSeeds.set(round, record.seed);
+      }
+      Object.freeze(record);
+    }
+    return Object.freeze(lookup);
   }
 
   /** Owner stop: the Authority halts its scheduler at once. */
