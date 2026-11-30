@@ -115,11 +115,12 @@ function referenceLog(chainId, chainLength, facts) {
 }
 
 /**
- * The public snapshot reduced from the events with tick ≤ `tick` (the core's `snapshot()` after
- * processing `tick`). While diving, `multiplier` is the live sample of that tick: the model
- * marks it "live" (the caller checks it against the script).
+ * An incremental form of `reduceSnapshot` (P8-4c-2: the live-record gate checks every tick of
+ * long runs). Feed it the model's events in order with `apply(event)`; `at(tick)` is the
+ * snapshot after processing `tick`, given that every event with tick ≤ `tick` was applied and no
+ * later one. While diving, `multiplier` is "live" (the caller checks it against the script).
  */
-function reduceSnapshot(events, tick) {
+function snapshotReducer() {
   let state = "created";
   let round = null;
   let lastRound = 0;
@@ -127,8 +128,7 @@ function reduceSnapshot(events, tick) {
   let halted = null;
   let lost = false;
   let lastSeq = 0;
-  for (const e of events) {
-    if (e.tick > tick) break;
+  const apply = (e) => {
     lastSeq = e.seq;
     switch (e.type) {
       case "scheduler.started":
@@ -218,8 +218,8 @@ function reduceSnapshot(events, tick) {
       default:
         break;
     }
-  }
-  return {
+  };
+  const at = (tick) => ({
     schema: "aquadive.scheduler.snapshot",
     version: 1,
     state,
@@ -229,7 +229,31 @@ function reduceSnapshot(events, tick) {
     round: round === null ? null : { ...round },
     halting,
     halted,
-  };
+  });
+  return { apply, at };
 }
 
-module.exports = { T, roundId, schedulerSalt, logDigest, referenceLog, reduceSnapshot, endOf };
+/**
+ * The public snapshot reduced from the events with tick ≤ `tick` (the core's `snapshot()` after
+ * processing `tick`). While diving, `multiplier` is the live sample of that tick: the model
+ * marks it "live" (the caller checks it against the script).
+ */
+function reduceSnapshot(events, tick) {
+  const r = snapshotReducer();
+  for (const e of events) {
+    if (e.tick > tick) break;
+    r.apply(e);
+  }
+  return r.at(tick);
+}
+
+module.exports = {
+  T,
+  roundId,
+  schedulerSalt,
+  logDigest,
+  referenceLog,
+  reduceSnapshot,
+  snapshotReducer,
+  endOf,
+};

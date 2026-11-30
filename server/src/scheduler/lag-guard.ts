@@ -21,6 +21,23 @@
 // Bounded: the last LAG_SAMPLE_CAPACITY samples (ring), counters, and at most
 // MAX_SUSPENDED_ROUNDS suspended round numbers (older ones are pruned once a later round is
 // active; a suspension past the bound fails closed by keeping the newest rounds suspended).
+//
+// Lag alerts (P8-4c-2 Stage A; docs/09 §10.3 "… and alerts"). DIAGNOSTIC AUDIT RECORDS ONLY: the
+// driver records one `lag-alert` per breach, AFTER the breach's suspension is in place. An alert
+// is not a public scheduler event: it is never appended to the event log, never part of the log
+// digest, never broadcast, routed, logged or persisted, and nothing reads it back (no outcome,
+// RNG, fairness, bet, cashout or suspension depends on it). It carries only public tick and round
+// numbers and the lag rounded UP to whole milliseconds (never a sub-millisecond processing time):
+//
+//   { seq, kind: "lag-alert", lateTick, toTick, lagMs, thresholdMs, suspendedFrom, suspendedTo }
+//
+// `lateTick` is the first due tick of the late catch-up (cursor + 1), `toTick` the tick it caught
+// up to, and rounds suspendedFrom … suspendedTo are the LG-1 range it suspended. Delivery is pull
+// only (`alerts(afterSeq)`, read by offline diagnostics). Bounded: the last LAG_ALERT_CAPACITY
+// alerts (ring; `seq` continues, so a reader sees a gap as a seq jump, and `alertsDropped` counts
+// the dropped). Failure handling is explicit: `alert` never throws; a record that is not a valid
+// breach (a driver defect) is refused, counted in `alertFailures` and changes nothing else, so an
+// alert failure can never halt the scheduler or undo a suspension (LG-1 stays fail closed).
 
 import { SchedulerError } from "./events";
 
@@ -32,8 +49,30 @@ export const MAX_LAG_THRESHOLD_MS = 60_000;
 export const LAG_SAMPLE_CAPACITY = 4096;
 /** Suspended round numbers retained (a catch-up opens at most a few rounds). */
 export const MAX_SUSPENDED_ROUNDS = 64;
+/** P8-4c-2: lag alerts retained (older ones are dropped and counted). */
+export const LAG_ALERT_CAPACITY = 256;
 
 const NS_PER_MS = 1_000_000;
+
+/** P8-4c-2 (docs/09 §10.3): one diagnostic audit record of an LG-1 breach. NOT a public event. */
+export interface LagAlert {
+  /** 1, 2, 3, … for every alert ever recorded (continues after drops). */
+  readonly seq: number;
+  readonly kind: "lag-alert";
+  /** The first due tick of the late catch-up (cursor + 1). */
+  readonly lateTick: number;
+  /** The tick that catch-up processed up to. */
+  readonly toTick: number;
+  /** The tick lag, rounded UP to whole milliseconds (always > thresholdMs). */
+  readonly lagMs: number;
+  readonly thresholdMs: number;
+  /** The LG-1 suspension range of this breach (bet.place refused in these rounds). */
+  readonly suspendedFrom: number;
+  readonly suspendedTo: number;
+}
+
+const isCount = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** Lag observations (ns, whole numbers). Percentiles use the retained samples (nearest rank). */
 export interface LagStats {
@@ -47,6 +86,12 @@ export interface LagStats {
   readonly breaches: number;
   /** Rounds whose bet admission is suspended (ascending). */
   readonly suspendedRounds: readonly number[];
+  /** P8-4c-2: lag alerts recorded (the last `seq`). */
+  readonly alerts: number;
+  /** P8-4c-2: alerts no longer retained (LAG_ALERT_CAPACITY). */
+  readonly alertsDropped: number;
+  /** P8-4c-2: alert records refused as invalid (never thrown; nothing else changed). */
+  readonly alertFailures: number;
 }
 
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
@@ -58,6 +103,14 @@ export class LagGuard {
   #max = -1;
   #breaches = 0;
   readonly #suspended = new Set<number>();
+  /** P8-4c-2: the alert ring (oldest at #alertHead). */
+  readonly #alertRing: (LagAlert | undefined)[] = new Array<LagAlert | undefined>(
+    LAG_ALERT_CAPACITY,
+  );
+  #alertHead = 0;
+  #alertSize = 0;
+  #alertSeq = 0;
+  #alertFailures = 0;
 
   /** `thresholdMs`: whole milliseconds, 1 … 60,000 (default 250). */
   constructor(thresholdMs: unknown = DEFAULT_LAG_THRESHOLD_MS) {
@@ -120,6 +173,71 @@ export class LagGuard {
     for (const n of this.#suspended) if (n < round) this.#suspended.delete(n);
   }
 
+  /**
+   * P8-4c-2: records the diagnostic alert of one breach (see the file comment): the catch-up from
+   * `lateTick` to `toTick` lagged `lagNs` (> the threshold) and moved the public `lastRound` from
+   * `before` to `after`. Returns whether it was recorded. NEVER throws: anything that is not a
+   * valid breach is refused and counted in `alertFailures`, and nothing else changes.
+   */
+  alert(
+    lateTick: unknown,
+    toTick: unknown,
+    lagNs: unknown,
+    before: unknown,
+    after: unknown,
+  ): boolean {
+    try {
+      if (
+        !isCount(lateTick) ||
+        lateTick < 1 ||
+        !isCount(toTick) ||
+        toTick < lateTick ||
+        !isCount(before) ||
+        !isCount(after) ||
+        after < before ||
+        after === Number.MAX_SAFE_INTEGER ||
+        typeof lagNs !== "bigint" ||
+        lagNs <= BigInt(this.thresholdNs)
+      ) {
+        this.#alertFailures += 1;
+        return false;
+      }
+      const ms = (lagNs + BigInt(NS_PER_MS - 1)) / BigInt(NS_PER_MS);
+      const record: LagAlert = Object.freeze({
+        seq: this.#alertSeq + 1,
+        kind: "lag-alert",
+        lateTick,
+        toTick,
+        lagMs: ms > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(ms),
+        thresholdMs: this.thresholdNs / NS_PER_MS,
+        suspendedFrom: before + 1,
+        suspendedTo: after + 1,
+      });
+      this.#alertRing[(this.#alertHead + this.#alertSize) % LAG_ALERT_CAPACITY] = record;
+      if (this.#alertSize < LAG_ALERT_CAPACITY) this.#alertSize += 1;
+      else this.#alertHead = (this.#alertHead + 1) % LAG_ALERT_CAPACITY;
+      this.#alertSeq = record.seq;
+      return true;
+    } catch {
+      this.#alertFailures += 1;
+      return false;
+    }
+  }
+
+  /**
+   * P8-4c-2: the retained alerts with seq > `afterSeq` (a whole number ≥ 0), oldest first, frozen;
+   * at most LAG_ALERT_CAPACITY. A read changes nothing.
+   */
+  alerts(afterSeq: unknown = 0): readonly LagAlert[] {
+    if (!isCount(afterSeq)) throw new SchedulerError("invalid-argument", "invalid-seq");
+    const out: LagAlert[] = [];
+    for (let i = 0; i < this.#alertSize; i++) {
+      const a = this.#alertRing[(this.#alertHead + i) % LAG_ALERT_CAPACITY]!;
+      if (a.seq > afterSeq) out.push(a);
+    }
+    return Object.freeze(out);
+  }
+
   stats(): LagStats {
     const retained = Math.min(this.#total, LAG_SAMPLE_CAPACITY);
     const sorted = Array.from(this.#ring.subarray(0, retained)).sort((a, b) => a - b);
@@ -134,6 +252,9 @@ export class LagGuard {
       maxNs: this.#total === 0 ? null : this.#max,
       breaches: this.#breaches,
       suspendedRounds: Object.freeze([...this.#suspended].sort((a, b) => a - b)),
+      alerts: this.#alertSeq,
+      alertsDropped: this.#alertSeq - this.#alertSize,
+      alertFailures: this.#alertFailures,
     });
   }
 

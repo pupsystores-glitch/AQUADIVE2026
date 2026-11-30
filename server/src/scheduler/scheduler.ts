@@ -98,6 +98,12 @@
 // re-reads the clock, so a catch-up is bounded by the ticks due at the reading. The bet book
 // follows the public event log after every step. `bets` / `betStats` / `lagStats` are INTERNAL
 // diagnostics (offline tests), never public state.
+//
+// Lag alerts (P8-4c-2 Stage A; docs/09 §10.3): after a breach's suspension is in place, the
+// catch-up records one diagnostic `lag-alert` in the guard (lag-guard.ts `alert`, which never
+// throws). `lagAlerts(afterSeq)` is an INTERNAL, read-only, bounded diagnostic pull (offline
+// tests): not public state, not an event, not in the event log or its digest, and not connected
+// to the Authority protocol, the gateway or any client. No decision reads an alert.
 
 import { isProxy as isProxyExport } from "node:util/types";
 import { createNodeFairnessCrypto as createNodeFairnessCryptoExport } from "../fairness/crypto-node";
@@ -119,7 +125,7 @@ import {
   type BetDecision,
   type RoundBets,
 } from "./bet-book";
-import { LagGuard, type LagStats } from "./lag-guard";
+import { LagGuard, type LagAlert, type LagStats } from "./lag-guard";
 import {
   SCHEDULER_DRIVER_LOCATION,
   claimSourceBinder,
@@ -381,6 +387,15 @@ export class GlobalRoundScheduler {
     return this.#lag.stats();
   }
 
+  /**
+   * INTERNAL diagnostics (offline tests; P8-4c-2): the retained lag alerts with seq > `afterSeq`
+   * (lag-guard.ts `alerts`; bounded, read-only). Throws `invalid-argument: invalid-seq` for an
+   * `afterSeq` that is not a whole number ≥ 0.
+   */
+  lagAlerts(afterSeq: number = 0): readonly LagAlert[] {
+    return this.#lag.alerts(afterSeq);
+  }
+
   /** Owner stop: immediate halt (the active round is interrupted). The source stays open. */
   stop(): void {
     if (!this.#broken && this.#core.state === "created") {
@@ -504,13 +519,16 @@ export class GlobalRoundScheduler {
       this.#apply(this.#core.advanceTo(target));
       return;
     }
-    const breach = this.#lag.sample(now - tickInstantNs(epoch, cursor + 1));
+    const lagNs = now - tickInstantNs(epoch, cursor + 1);
+    const breach = this.#lag.sample(lagNs);
     const before = this.#core.snapshot().lastRound;
     this.#apply(this.#core.advanceTo(target - 1));
     this.#prevView = this.#core.snapshot();
     this.#apply(this.#core.advanceTo(target));
     const after = this.#core.snapshot().lastRound;
     if (breach) this.#lag.suspend(before, after);
+    // P8-4c-2: the diagnostic alert, after the suspension (never throws; changes nothing else).
+    if (breach) this.#lag.alert(cursor + 1, target, lagNs, before, after);
     this.#lag.prune(after);
   }
 

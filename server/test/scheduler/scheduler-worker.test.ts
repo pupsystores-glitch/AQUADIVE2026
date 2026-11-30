@@ -14,6 +14,7 @@
 // - integrity: tampered, missing, extra scheduler files and an unexpected dependency are
 //   refused; the scheduler's loaded closure is protected; the compiled startup never loads it.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -45,6 +46,52 @@ type Report = any;
 const PINNED_DIGEST: Record<string, string> = {
   A: "0218d4a2d6fb756bf6ed6083961e8d889b0cefa3f7f1fa0810f212c50180dc38",
   B: "816b34082f68ba57bdd5c4440961c1b9b7a996e00d1b718e2978f9c4d9d6305d",
+};
+
+/**
+ * P8-4c-2 Stage A.1 (C-2): TEST-ONLY golden anchor of the per-tick dive multiplier series of the
+ * two public vector chains. The event digest above does not contain those multipliers, and the
+ * gate's two sides take them from the same preparation code, so without this pin a defect shared
+ * by both sides would pass. It is NOT a production format and changes no event or protocol.
+ *
+ * Encoding "AQDV-MS1" (big-endian): ASCII "AQDV-MS1" (8 bytes); uint32 R (rounds, 8); then for
+ * each round n = 1 … R in chain order: uint32 n, uint32 D_n (dive ticks), and D_n IEEE-754
+ * binary64 values multiplier[k − 1], k = 1 … D_n (dive tick diveStartTick + k − 1). Digest =
+ * SHA-256, lowercase hex. A: 8 rounds / 3,698 dive ticks / 29,660 bytes; B: 3,901 / 31,284.
+ *
+ * Provenance (not self-pinned): the same two digests are obtained (a) from the compiled build of
+ * HEAD 0442835 + Stage A (engine bundle 2d1e5bf8…, candidate manifest 02e0be24…) through the
+ * `samples` probe, and (b) WITHOUT production code, from the independent reference round
+ * (test/independent/reference-round.mjs, whose 16 vector A / B records also match their committed
+ * recordDigest in vectors-v1.json), each encoded by a separate DataView encoder and hashed by
+ * coreutils sha256sum and .NET SHA256 (evidence p8-4c-2-stageA1). Checked below against BOTH the
+ * in-process `samples` series and the live series read from the real worker + compiled driver's
+ * snapshots. Related anchors: E0 (engine bundle) and the P8-4a-1 independent known-answer vectors
+ * (round-runtime.test.ts: the runner's whole output for all 16 vector A / B rounds). A change
+ * here means the engine output, or the path from it to the RoundScript / live snapshot, changed.
+ */
+const PINNED_MULTIPLIER_SERIES: Record<string, string> = {
+  A: "845da1112bd3ec3aa8015d0ecc87966d1bcf076b8723c3fe71a59488406248e3",
+  B: "72f2a4240463fbde18a0abd6237f05dba9d0abd41d5550d88c3eadb25db1d810",
+};
+const multiplierSeriesDigest = (rounds: readonly (readonly number[])[]): string => {
+  const parts: Buffer[] = [Buffer.from("AQDV-MS1", "ascii")];
+  const u32 = (v: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(v);
+    return b;
+  };
+  parts.push(u32(rounds.length));
+  rounds.forEach((series, i) => {
+    parts.push(u32(i + 1), u32(series.length));
+    const b = Buffer.alloc(8 * series.length);
+    series.forEach((m, k) => {
+      if (typeof m !== "number") throw new TypeError(`round ${i + 1} tick ${k + 1}: ${String(m)}`);
+      b.writeDoubleBE(m, 8 * k);
+    });
+    parts.push(b);
+  });
+  return createHash("sha256").update(Buffer.concat(parts)).digest("hex");
 };
 
 let tmp = "";
@@ -819,6 +866,7 @@ describe("P8-4c-1 synthetic betting through the compiled driver (no money; OD-8 
       expect(r.notStarted.error).toMatchObject({ code: "invalid-state", reason: "not-started" });
       expect(r.readsPerSubmit).toEqual([1]); // the receipt is the one clock reading of a submit
       expect(r.lagStats.breaches).toBe(0);
+      expect(r.lagAlerts).toEqual([]); // P8-4c-2: no breach, no alert
       expect(r.betStats.failed).toBe(false);
       expect(r.rounds).toHaveLength(8);
       let floorRounds = 0;
@@ -874,6 +922,26 @@ describe("P8-4c-1 synthetic betting through the compiled driver (no money; OD-8 
       expect(d[`cash${n}`]).toMatchObject({ accepted: true, diveBoundary: 1, multiplier: 1 });
     }
     expect(r.lagStats).toMatchObject({ breaches: 1, maxNs: 300_000_000, thresholdNs: 250_000_000 });
+    // P8-4c-2: exactly one diagnostic alert (round 1's 300 ms stall at its dive tick 301, caught
+    // up 18 ticks); the 250 ms stall is not a breach and raises none.
+    expect(r.lagAlerts).toEqual([
+      {
+        seq: 1,
+        kind: "lag-alert",
+        lateTick: 240 + 301,
+        toTick: 240 + 301 + 18,
+        lagMs: 300,
+        thresholdMs: 250,
+        suspendedFrom: 2,
+        suspendedTo: 2,
+      },
+    ]);
+    expect(r.lagAlertsAfter1).toEqual([]);
+    expect(r.lagAlertsBadSeq.error).toMatchObject({
+      code: "invalid-argument",
+      reason: "invalid-seq",
+    });
+    expect(r.lagStats).toMatchObject({ alerts: 1, alertsDropped: 0, alertFailures: 0 });
     // Stalls change no outcome: the events so far are a prefix of the unstalled vector A run.
     const full = probe(dist, "run", "A", "every");
     expect(full.digest).toBe(PINNED_DIGEST.A);
@@ -930,6 +998,31 @@ describe("P8-4c-1 synthetic betting through the compiled driver (no money; OD-8 
     expect(d.place5).toMatchObject({ accepted: false, code: "betting-suspended", round: 5 });
     expect(d.place6).toMatchObject({ accepted: true, round: 6 });
     expect(r.lagStats).toMatchObject({ breaches: 2, maxNs: 300_000_000, thresholdNs: 250_000_000 });
+    // P8-4c-2: one diagnostic alert per breach, naming exactly the LG-1 ranges above.
+    expect(r.lagAlerts).toEqual([
+      {
+        seq: 1,
+        kind: "lag-alert",
+        lateTick: 240,
+        toTick: 258,
+        lagMs: 300,
+        thresholdMs: 250,
+        suspendedFrom: 1,
+        suspendedTo: 2,
+      },
+      {
+        seq: 2,
+        kind: "lag-alert",
+        lateTick: open4,
+        toTick: open4 + 18,
+        lagMs: 300,
+        thresholdMs: 250,
+        suspendedFrom: 4,
+        suspendedTo: 5,
+      },
+    ]);
+    expect(r.lagAlertsAfter1.map((a: Report) => a.seq)).toEqual([2]);
+    expect(r.lagStats).toMatchObject({ alerts: 2, alertsDropped: 0, alertFailures: 0 });
     expect(r.state).toBe("running");
     // Stalls change no outcome: the events so far are a prefix of the unstalled vector A run.
     const full = probe(dist, "run", "A", "every");
@@ -949,5 +1042,156 @@ describe("P8-4c-1 synthetic betting through the compiled driver (no money; OD-8 
     expect(r.stats.diveTicksChecked).toBeGreaterThan(100_000);
     expect(r.stats.decisions).toBeGreaterThan(8_000);
     console.info(`P8-4c-1 live: ${JSON.stringify({ prepareMs: r.prepareMs, stats: r.stats })}`);
+  }, 300_000);
+});
+
+// ---- P8-4c-2 Stage A: the explicit live record = precompute regression gate ------------------
+//
+// docs/09 §29 P8-4 acceptance "live record equals precompute". The live record (the public event
+// log and the public snapshot after EVERY processed tick) must equal what the precomputed
+// RoundScripts determine, through the independent reference model (reference-model.cjs). Two
+// complementary runs:
+//
+// - `record`: the fixed public vector chains A / B (8 rounds each; fully deterministic, pinned
+//   digests) through the COMPILED driver and the REAL preparation worker; the expected record
+//   comes from scripts prepared in OTHER processes (`facts`, `samples`). The same run submits
+//   synthetic bets and cashouts at k = 1, D − 1, D, D + 1 (terminal decisions);
+// - `record-dev`: 1,000 REAL engine rounds of a fresh development chain on the COMPILED core
+//   (the chain is random per run, so this run checks breadth; vectors A / B are the
+//   reproducible part).
+//
+// Not compared here by design (no public record exists): creature / world data (OD-5), boost and
+// worldY samples (never disclosed), bonus picks (OD-9 deferred). Halt and failure paths have their
+// own tests above.
+//
+// Stage A.1 — what this gate does NOT cover (stated so it is not over-read):
+// - Multiplier anchor (C-2): the event digest does not contain the per-tick dive multipliers, and
+//   both sides take them from the same preparation code, so tick-by-tick equality alone cannot
+//   detect a defect shared by both. For vectors A / B the series is pinned test-only
+//   (PINNED_MULTIPLIER_SERIES, checked on the in-process AND the live series; derived
+//   independently from test/independent/reference-round.mjs). For `record-dev` there is no such
+//   pin (random chain). The engine-wide anchor remains E0 (engine bundle 2d1e5bf8… + the E0
+//   golden fixtures); the runner's output for the 16 vector rounds is also anchored by the
+//   P8-4a-1 independent known-answer vectors (round-runtime.test.ts).
+// - Catch-ups (C-3): the clock is set to every tick instant and polled once per tick, so no
+//   multi-tick catch-up is compared tick by tick; a catch-up's intermediate snapshots are never
+//   observed by any test. Stall equivalence is covered only by the pre-existing event-prefix /
+//   LG-1 tests above (final state and event log after the catch-up).
+// - Decisions (C-3): taken only on the submit-before-poll path (cursor = g − 1). The exact-instant
+//   receipt-tie path (cursor = g, the previous view) is NOT exercised here; it is covered by the
+//   pre-existing P8-4c-1 tests: betting.test.ts "the exact-instant tie" and the ties of the
+//   receipt-tick test (driver-mirroring rig), and the compiled `betting` A / B probe above
+//   (variant 2: receipt at T(g) after the poll of g, through the real driver and worker).
+// - Driver + real worker (C-3): only on the two accepted 8-round vector chains A / B.
+// - `record-dev` (C-1): compiled core only (no driver, no worker, no decisions); the chain is NOT
+//   replayable (its seeds are random and never disclosed). A failure is reported with the public
+//   chain id, the round count, the mismatch total, the first mismatching tick and up to 20 whole
+//   live / expected snapshots, and must be diagnosed from those alone.
+describe("P8-4c-2 live record = precompute (explicit regression gate)", () => {
+  /** Failure context for the zero-mismatch assertions (public data only). */
+  const diag = (r: Report) =>
+    JSON.stringify({
+      chainId: r.chainId ?? r.chain?.chainId,
+      chainLength: r.chainLength ?? r.chain?.chainLength,
+      mismatchTotal: r.mismatchTotal,
+      firstMismatchTick: r.firstMismatchTick,
+      first: r.mismatches?.[0],
+    }).slice(0, 4000);
+  /** Expected phase-tick counts of a chain from its per-round census (timeline durations). */
+  const phaseTicksOf = (census: Report[]) => {
+    const out: Record<string, number> = { betting: 0, diving: 0 };
+    const add = (k: string, v: number) => (out[k] = (out[k] ?? 0) + v);
+    for (const c of census) {
+      add("betting", ref.T.betting);
+      add("diving", c.D);
+      if (c.outcome === "crash") add("crashed", ref.T.crashBanner);
+      else {
+        add("impact", ref.T.impactToBonus);
+        add("bonus", ref.T.bonusPick);
+        add("chests", ref.T.chestResult);
+      }
+    }
+    return out;
+  };
+
+  it.each(["A", "B"])(
+    "salt %s: every tick's snapshot, every event and the terminal decisions equal the scripts",
+    (salt) => {
+      const facts = probe(dist, "facts", salt);
+      const samples = probe(dist, "samples", salt);
+      expect(samples.chainId).toBe(facts.chainId);
+      const file = join(tmp, `record-expected-${salt}.json`);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          chainId: facts.chainId,
+          facts: facts.facts,
+          multipliers: samples.rounds.map((r: Report) => r.multipliers),
+        }),
+      );
+      const r = probe(dist, "record", salt, file);
+      expect(r.mismatches, diag(r)).toEqual([]);
+      expect(r.mismatchTotal, diag(r)).toBe(0);
+      expect(r.firstMismatchTick).toBeNull();
+      // Multiplier series (C-2): the in-process series AND the live series (read from the real
+      // worker + compiled driver's snapshots) both equal the test-only golden anchor.
+      const pinned = PINNED_MULTIPLIER_SERIES[salt];
+      expect(multiplierSeriesDigest(samples.rounds.map((x: Report) => x.multipliers))).toBe(pinned);
+      expect(multiplierSeriesDigest(r.liveMultipliers)).toBe(pinned);
+      // Events: the whole log equals the model; digests: live = model = the pinned golden value.
+      expect(r.eventsEqual).toBe(true);
+      expect(r.digest).toBe(r.modelDigest);
+      expect(r.digest).toBe(PINNED_DIGEST[salt]);
+      expect(r.chain).toEqual({ chainId: facts.chainId, chainLength: 8, fv: 1 });
+      // Coverage: every tick 0 … the chain-exhaustion halt, every dive tick of every round.
+      expect(r.finalTick).toBe(r.modelEnd);
+      expect(r.stats.ticksChecked).toBe(r.modelEnd + 1);
+      const census: Report[] = r.census;
+      expect(census).toHaveLength(8);
+      census.forEach((c, i) => {
+        expect(c.D).toBe(samples.rounds[i].D);
+        expect(samples.rounds[i].multipliers).toHaveLength(c.D);
+      });
+      expect(r.stats.diveTicksChecked).toBe(census.reduce((a, c) => a + c.D, 0));
+      expect(r.stats.phaseTicks).toEqual(phaseTicksOf(census));
+      expect(census.some((c) => c.outcome === "floor")).toBe(true);
+      expect(census.some((c) => c.outcome === "crash")).toBe(true);
+      // Terminal decisions: k = D + 1 refused (not-diving) once per round, the rest accepted.
+      expect(r.decisions.notDiving).toBe(8);
+      expect(r.decisions.accepted).toBe(r.decisions.checked - 8);
+      expect(r.decisions.checked).toBeGreaterThanOrEqual(8 * 4);
+      expect(r.lagAlerts).toEqual([]);
+    },
+    240_000,
+  );
+
+  it("1,000 real engine rounds: every tick's snapshot and every event equal the scripts", () => {
+    const r = probe(dist, "record-dev", "1000");
+    // C-1: the run names its chain (public commitment) and round count; NOT replayable.
+    expect(r.chainId).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.chainLength).toBe(1000);
+    expect(r.replayable).toBe(false);
+    expect(r.mismatches, diag(r)).toEqual([]);
+    expect(r.mismatchTotal, diag(r)).toBe(0);
+    expect(r.firstMismatchTick).toBeNull();
+    expect(r.eventTotal).toBeLessThan(65_536); // the whole log is retained and compared
+    expect(r.eventsEqual, diag(r)).toBe(true);
+    expect(r.digestEqual, diag(r)).toBe(true);
+    expect(r.finalTick).toBe(r.modelEnd);
+    expect(r.stats.ticksChecked).toBe(r.modelEnd + 1);
+    expect(r.summary.crash + r.summary.floor).toBe(1000);
+    expect(r.summary.floor).toBeGreaterThan(0);
+    expect(r.summary.boosts).toBeGreaterThan(0);
+    expect(r.stats.diveTicksChecked).toBeGreaterThan(100_000);
+    expect(r.stats.phaseTicks.betting).toBe(1000 * ref.T.betting);
+    console.info(
+      `P8-4c-2 record-dev: ${JSON.stringify({
+        chainId: r.chainId,
+        chainLength: r.chainLength,
+        replayable: r.replayable,
+        stats: r.stats,
+        summary: r.summary,
+      })}`,
+    );
   }, 300_000);
 });

@@ -22,6 +22,7 @@ import {
 import { SchedulerError, type SchedulerEvent } from "../../src/scheduler/events";
 import {
   DEFAULT_LAG_THRESHOLD_MS,
+  LAG_ALERT_CAPACITY,
   LAG_SAMPLE_CAPACITY,
   LagGuard,
   MAX_SUSPENDED_ROUNDS,
@@ -130,6 +131,9 @@ class Rig {
     this.#apply(this.core.advanceTo(target));
     const after = this.core.snapshot().lastRound;
     if (breach) this.lag.suspend(before, after);
+    // P8-4c-2: the diagnostic alert, after the suspension (scheduler.ts #advance).
+    if (breach)
+      this.lag.alert(cursor + 1, target, now - tickInstantNs(EPOCH, cursor + 1), before, after);
     this.lag.prune(after);
   }
 
@@ -757,6 +761,174 @@ describe("lag guard (LG-1; default 250 ms)", () => {
     expect(rig.lag.stats().maxNs).toBe(2_000 * 1e6);
     expect(rig.core.snapshot().lastRound).toBe(4);
     expect(rig.lag.stats().breaches).toBe(1);
+  });
+
+  // ---- P8-4c-2 Stage A: §10.3 lag alerts (diagnostic audit records only) ----------------------
+
+  const ALERT_KEYS = [
+    "seq",
+    "kind",
+    "lateTick",
+    "toTick",
+    "lagMs",
+    "thresholdMs",
+    "suspendedFrom",
+    "suspendedTo",
+  ];
+
+  it("P8-4c-2: one alert per breach; public numbers only; whole ms rounded up; frozen", () => {
+    const g = new LagGuard(250);
+    expect(g.alerts()).toEqual([]);
+    expect(g.stats()).toMatchObject({ alerts: 0, alertsDropped: 0, alertFailures: 0 });
+    // 250 ms + 1 ns is a breach: its alert reads 251 ms (rounded UP, never below the lag).
+    expect(g.sample(250n * MS + 1n)).toBe(true);
+    g.suspend(1, 1);
+    expect(g.alert(560, 578, 250n * MS + 1n, 1, 1)).toBe(true);
+    expect(g.alert(900, 918, 300n * MS, 1, 2)).toBe(true);
+    const all = g.alerts();
+    expect(all).toEqual([
+      {
+        seq: 1,
+        kind: "lag-alert",
+        lateTick: 560,
+        toTick: 578,
+        lagMs: 251,
+        thresholdMs: 250,
+        suspendedFrom: 2,
+        suspendedTo: 2,
+      },
+      {
+        seq: 2,
+        kind: "lag-alert",
+        lateTick: 900,
+        toTick: 918,
+        lagMs: 300,
+        thresholdMs: 250,
+        suspendedFrom: 2,
+        suspendedTo: 3,
+      },
+    ]);
+    for (const a of all) {
+      expect(Object.keys(a)).toEqual(ALERT_KEYS);
+      expect(Object.isFrozen(a)).toBe(true);
+      for (const [k, v] of Object.entries(a)) {
+        if (k !== "kind") expect(Number.isSafeInteger(v), k).toBe(true);
+      }
+    }
+    expect(Object.isFrozen(all)).toBe(true);
+    expect(g.alerts(1).map((a) => a.seq)).toEqual([2]);
+    expect(g.alerts(2)).toEqual([]);
+    // Reading changes nothing; the guard's renderings carry no alert content.
+    expect(g.alerts()).toEqual(all);
+    expect(JSON.stringify(g)).toBe('{"lagGuard":"LagGuard","samples":1,"breaches":1}');
+    expect(inspect(g)).toBe("LagGuard(1 samples, 1 breaches)");
+    expect(g.stats()).toMatchObject({ alerts: 2, alertsDropped: 0, alertFailures: 0 });
+    // A huge lag is clamped like a sample.
+    expect(g.alert(1, 1, 2n ** 80n, 0, 0)).toBe(true);
+    expect(g.alerts(2)[0]!.lagMs).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it("P8-4c-2: an invalid alert never throws, is counted and changes nothing else", () => {
+    const g = new LagGuard(250);
+    g.sample(400n * MS);
+    g.suspend(4, 5);
+    const before = g.stats();
+    const bad: unknown[][] = [
+      [0, 10, 300n * MS, 1, 1], // lateTick 0 (cursor + 1 ≥ 1)
+      [10, 9, 300n * MS, 1, 1], // toTick < lateTick
+      [10, 10, 250n * MS, 1, 1], // exactly the threshold: not a breach
+      [10, 10, 100n * MS, 1, 1], // below the threshold
+      [10, 10, 300, 1, 1], // lag not a bigint
+      [10, 10, 300n * MS, 2, 1], // after < before
+      [10, 10, 300n * MS, -1, 1],
+      [10, 10, 300n * MS, 1, Number.MAX_SAFE_INTEGER],
+      [1.5, 2, 300n * MS, 1, 1],
+      ["10", 10, 300n * MS, 1, 1],
+      [null, undefined, undefined, undefined, undefined],
+      [Number.NaN, 10, 300n * MS, 1, 1],
+    ];
+    for (const args of bad) {
+      expect(() => (g.alert as (...a: unknown[]) => boolean)(...args)).not.toThrow();
+      expect((g.alert as (...a: unknown[]) => boolean)(...args), String(args)).toBe(false);
+    }
+    const after = g.stats();
+    expect(after.alertFailures).toBe(bad.length * 2);
+    expect(after.alerts).toBe(0);
+    expect(g.alerts()).toEqual([]);
+    // LG-1 state is untouched by failed alerts (suspension and samples as before).
+    expect({ ...after, alertFailures: 0 }).toEqual({ ...before, alertFailures: 0 });
+    expect(g.suspends(5) && g.suspends(6)).toBe(true);
+    // A bad read cursor is a caller error with a fixed code; it changes nothing.
+    for (const v of [-1, 1.5, "0", null, Number.NaN, 2 ** 53]) {
+      expect(() => g.alerts(v)).toThrow(/invalid-argument: invalid-seq/);
+    }
+  });
+
+  it("P8-4c-2: storage is bounded; seq continues so a reader can see dropped alerts", () => {
+    const g = new LagGuard(1);
+    const n = LAG_ALERT_CAPACITY * 2 + 3;
+    for (let i = 1; i <= n; i++) expect(g.alert(i, i, 2n * MS, i, i)).toBe(true);
+    const kept = g.alerts();
+    expect(kept).toHaveLength(LAG_ALERT_CAPACITY);
+    expect(kept[0]!.seq).toBe(n - LAG_ALERT_CAPACITY + 1);
+    expect(kept.at(-1)!.seq).toBe(n);
+    expect(kept.every((a, i) => i === 0 || a.seq === kept[i - 1]!.seq + 1)).toBe(true);
+    expect(g.stats()).toMatchObject({
+      alerts: n,
+      alertsDropped: n - LAG_ALERT_CAPACITY,
+      alertFailures: 0,
+    });
+    // A reader whose cursor fell behind sees the gap: the first retained seq > cursor + 1.
+    expect(g.alerts(5)[0]!.seq).toBeGreaterThan(6);
+    expect(g.alerts(n - 1).map((a) => a.seq)).toEqual([n]);
+  });
+
+  it("P8-4c-2 through the rig: alerts match LG-1 exactly and never change events or decisions", () => {
+    const base = lagRun(null, 0);
+    const opens = base.opens;
+    expect(base.rig.lag.alerts()).toEqual([]);
+    // 300 ms in round 1's dive: one alert, suspending round 2 only.
+    const at = opens[0]! + 300 + 60;
+    const lagged = lagRun(300n, at);
+    expect(lagged.rig.lag.alerts()).toEqual([
+      {
+        seq: 1,
+        kind: "lag-alert",
+        lateTick: at,
+        toTick: at + 18,
+        lagMs: 300,
+        thresholdMs: 250,
+        suspendedFrom: 2,
+        suspendedTo: 2,
+      },
+    ]);
+    expect(lagged.rig.lag.stats().suspendedRounds).toEqual([]); // pruned after round 2 ended
+    expect(lagged.decisions.place2!.code).toBe("betting-suspended");
+    // Exactly at the threshold: no breach, no alert.
+    expect(lagRun(250n, at).rig.lag.alerts()).toEqual([]);
+    // 400 ms across round 2's opening: the alert names both suspended rounds (2 and 3).
+    const across = lagRun(400n, opens[1]! - 5);
+    expect(across.rig.lag.alerts()).toEqual([
+      {
+        seq: 1,
+        kind: "lag-alert",
+        lateTick: opens[1]! - 5,
+        toTick: opens[1]! - 5 + 24,
+        lagMs: 400,
+        thresholdMs: 250,
+        suspendedFrom: 2,
+        suspendedTo: 3,
+      },
+    ]);
+    // Alerts change nothing public: identical event logs and the same decisions as LG-1 alone.
+    for (const r of [lagged, across]) expect(r.rig.core.digest).toBe(base.rig.core.digest);
+    expect(across.decisions.place2!.code).toBe("betting-suspended");
+    expect(across.decisions.place3!.code).toBe("betting-suspended");
+    expect(across.decisions.place4!.accepted).toBe(true);
+    for (const r of [base, lagged, across]) {
+      expect(r.rig.core.events().some((e) => e.type.includes("lag"))).toBe(false);
+      expect(r.rig.lag.stats().alertFailures).toBe(0);
+    }
   });
 });
 

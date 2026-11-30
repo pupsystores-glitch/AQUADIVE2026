@@ -211,6 +211,7 @@ describe("src/scheduler/ contents and imports", () => {
         "constructor",
         "digest",
         "events",
+        "lagAlerts",
         "lagStats",
         "poll",
         "residency",

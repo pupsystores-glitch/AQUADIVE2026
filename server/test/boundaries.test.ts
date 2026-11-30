@@ -166,12 +166,32 @@ describe("engine build integration (P8-4-0, P8-4a)", () => {
       "tsconfig.json",
     ]);
     // P8-4a-1: plus the build integrity tool (verify / candidate) and its types.
+    // P8-4c-2 Stage A (owner-named file): plus the P8-4 closeout benchmark harness.
     expect(readdirSync(SCRIPTS_DIR).sort()).toEqual([
+      "bench-p8-4.mjs",
       "build-engine.d.mts",
       "build-engine.mjs",
       "engine-integrity.d.mts",
       "engine-integrity.mjs",
     ]);
+  });
+
+  it("P8-4c-2: the benchmark imports only Node built-ins, no network module; nothing imports it", () => {
+    const bench = join(SCRIPTS_DIR, "bench-p8-4.mjs");
+    const specs = specifiers(bench);
+    expect(specs.length).toBeGreaterThan(0);
+    for (const spec of specs) {
+      expect(spec).toMatch(/^node:/);
+      expect(spec).not.toMatch(/^node:(net|http|https|http2|tls|dgram|dns|inspector)(\/|$)/);
+    }
+    const source = readFileSync(bench, "utf8");
+    // The build is loaded only through createRequire at run time (no static or dynamic import of
+    // it); no fetch, no WebSocket, and the trusted manifest is read, never written.
+    expect(source).not.toMatch(/\bimport\s*\(|\bfetch\s*\(|\bWebSocket\b/);
+    expect(source).not.toMatch(/writeFileSync\([^)]*manifest/i);
+    for (const file of walk(SERVER_SRC)) {
+      expect(readFileSync(file, "utf8"), relative(SERVER_DIR, file)).not.toMatch(/bench-p8-4/);
+    }
   });
 
   it("the integrity tool imports only Node built-ins and nothing of the build it checks", () => {

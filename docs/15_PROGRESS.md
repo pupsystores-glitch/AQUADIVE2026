@@ -20,6 +20,20 @@
 - **Verification (Stage B, AC power):** server Vitest 1,084 passed + 5 todo, 0 failed; root Vitest 2,693 passed, 0 failed with `--maxWorkers=6`; driver mutants D1 – D6 killed. Not run: Linux, Node 22, full-project ESLint, client production build, physical devices.
 - **Risks:** docs/09 §49 "Open after acceptance", including the unmet P8-4 exit criteria (D7 **NOT VERIFIED**). P8-4 is not complete. Not production-ready; play money only. Phase 7 stays In Progress under D-1; Endless V2 stays deferred under D-0. At acceptance the work was uncommitted on `31a5fcd`.
 
+**2026-11-30 · Git checkpoints and Lovable cleanup (recorded 2026-12-01).**
+
+- **Task ID:** checkpoint reconciliation (documentation only). **Date:** recorded 2026-12-01.
+- **Summary:** P8-4b-3 was committed as `31a5fcd` and P8-4c-1 as `c19b3da`, each excluding the nine I-07 / Q14 files; both are pushed to `origin/develop`. The Lovable cleanup (owner labels "L-1": explicit `vite.config.ts`, Lovable error reporter and meta tags removed; "L-2": `bun.lock`, `bunfig.toml`, `.lovable/`, `AGENTS.md` deleted) was committed and pushed as `0442835`; no engine or server change, manifest `884e102b…` unchanged at that commit. The owner labels are not the steps of docs/09 §26.3 (mapping in docs/09 §51.2).
+- **Verification:** repository code independence from Lovable verified (no Lovable dependency, registry, hook or build plugin). **Not verified:** frontend host, Nitro target and CI (docs/09 §26.3 L-4, open); the Lovable disconnection and GitHub App revocation are owner-reported only; GitHub App permissions and webhooks are not independently checked.
+
+**2026-12-01 · P8-4c-2 accepted (Stage A, Stage A.1 audited and accepted; Stage B installed and owner-accepted; offline local development only; not committed).**
+
+- **Task ID:** P8-4c-2. **Date:** 2026-11-30 to 2026-12-01.
+- **Summary:** bounded (256-entry) pull-only `lag-alert` diagnostics recorded after the LG-1 suspension; an explicit live-record = precompute gate (`record` A / B through the real driver and worker, `record-dev` over 1,000 real rounds) with test-only multiplier-series pins A `845da111…` / B `72f2a424…`; the benchmark harness `server/scripts/bench-p8-4.mjs`. Stage A was accepted with conditions by an independent audit; Stage A.1 met C-1 … C-5 (tests and documentation only). Stage B installed the trusted manifest `02e0be24d93fca52aa9a4d8815083311aca4ff9bd5e229fc210dcae68bfa959b` (46 files, replacing `884e102b…`; bundle `2d1e5bf8…` unchanged) and updated the E0 pin, with the two-line E0 header comment as an owner-accepted documentation-only deviation. No public event or protocol change; Classic engine unchanged.
+- **Files modified:** eleven Stage B paths (`server/src/scheduler/{lag-guard,scheduler}.ts`, six server test files and probes, `server/scripts/bench-p8-4.mjs`, `server/integrity/engine-manifest.json`, the E0 pin); documentation `server/README.md` §20 – §22, docs 04 / 09 (§6.1, §26.3, §48 – §51) / 14 / 15 / 16.
+- **Verification (Stage B, battery):** all 16 gates passed; server Vitest 1,092 passed, 0 failed, 5 todo; root Vitest 2,693 passed, 0 failed (`--maxWorkers=6`); 149 SHA-256 evidence entries outside the repository. Not run: Linux, Node 22, full-project ESLint, client production build, physical devices, the benchmark.
+- **Risks:** **D7 NOT VERIFIED**; precompute PROVISIONAL; **P8-4 INCOMPLETE**; Authority Stage 2 OPEN; P8-5 BLOCKED; D10 / OD-11, network idempotency, wallet / ledger, Linux / Node 22 and operational monitoring open (docs/09 §50). Not production-ready; play money only. Stage B is uncommitted and not pushed on `0442835`.
+
 This document tracks the evolution of the AQUADIVE project.
 
 Rules:

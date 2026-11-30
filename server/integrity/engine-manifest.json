@@ -165,13 +165,13 @@
     },
     {
       "path": "server/src/scheduler/lag-guard.js",
-      "bytes": 6343,
-      "sha256": "17818e6e50c4cbbd441e06146fc9a4fdcf8007faa15c6a80c7c10380fd861448"
+      "bytes": 10827,
+      "sha256": "50d575d74725256f617825ecf14872b2d41febef50438a60ed504fc7d1123a79"
     },
     {
       "path": "server/src/scheduler/scheduler.js",
-      "bytes": 28742,
-      "sha256": "7ac7abb998c6c88525aff98ac612b5afe63151c7a38005e1b3b11ab0d0de9e77"
+      "bytes": 29776,
+      "sha256": "72d10d241147346b8b28ab1ab08c6fd7988b6224d108a4024155484472352659"
     },
     {
       "path": "server/src/scheduler/sealed.js",

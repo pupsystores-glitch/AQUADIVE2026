@@ -45,6 +45,13 @@
 //   live <rounds>              P8-4c-1: real engine rounds (in process) on the compiled core and
 //                              bet book, every tick and decision checked against the RoundScript
 //   samples <A|B>              P8-4c-1: the vector chain's multiplier series, prepared in process
+//   record <A|B> <file>        P8-4c-2: live record = precompute through the compiled driver and
+//                              the real worker: every tick's snapshot and every event against the
+//                              expected record in <file> (from `facts` + `samples`), with
+//                              terminal decisions k = 1, D − 1, D, D + 1 in the same run
+//   record-dev <rounds>        P8-4c-2: the same per-tick / per-event check for real engine rounds
+//                              of a fresh development chain on the compiled core (reports the
+//                              public chain id; the chain is NOT replayable: seeds never leave)
 "use strict";
 const path = require("node:path");
 const { inspect } = require("node:util");
@@ -1368,6 +1375,10 @@ const main = async () => {
     report.readsPerSubmit = [...readsPerSubmit];
     report.betStats = s.betStats();
     report.lagStats = s.lagStats();
+    // P8-4c-2: the diagnostic lag alerts (bounded pull; never part of the event log).
+    report.lagAlerts = s.lagAlerts();
+    report.lagAlertsAfter1 = s.lagAlerts(1);
+    report.lagAlertsBadSeq = attempt(() => s.lagAlerts(-1));
     report.afterHalt = s.submit(placeCmd("ab".repeat(32), 0, "late"));
     await s.close();
     return emit(report);
@@ -1416,6 +1427,10 @@ const main = async () => {
       if (stalls[n] !== undefined) await pollTo(r.openedAtTick + 302, stalls[n]);
     }
     report.lagStats = s.lagStats();
+    // P8-4c-2: the diagnostic lag alerts (bounded pull; never part of the event log).
+    report.lagAlerts = s.lagAlerts();
+    report.lagAlertsAfter1 = s.lagAlerts(1);
+    report.lagAlertsBadSeq = attempt(() => s.lagAlerts(-1));
     report.events = s.events();
     s.stop();
     report.afterStop = s.submit(placeCmd("ab".repeat(32), 0, "x"));
@@ -1505,6 +1520,10 @@ const main = async () => {
     report.midRun = await crossing(s.snapshot().round.phaseEndsAtTick);
     for (const n of [4, 5, 6]) report.decisions[`place${n}`] = await placeIn(n);
     report.lagStats = s.lagStats();
+    // P8-4c-2: the diagnostic lag alerts (bounded pull; never part of the event log).
+    report.lagAlerts = s.lagAlerts();
+    report.lagAlertsAfter1 = s.lagAlerts(1);
+    report.lagAlertsBadSeq = attempt(() => s.lagAlerts(-1));
     report.events = s.events();
     report.state = s.state;
     s.stop();
@@ -1696,6 +1715,272 @@ const main = async () => {
       lastRound: core.snapshot().lastRound,
       bookFailed: book.failed,
       digest: core.digest,
+    });
+  }
+
+  // ---- P8-4c-2 Stage A: live record = precomputed RoundScript (regression gate) -----------------
+  //
+  // The LIVE RECORD of a run is the scheduler's public event log and its public snapshot after
+  // EVERY processed tick. The PRECOMPUTED record is each round's RoundScript, prepared
+  // independently in another process (`record`) or in process (`record-dev`), turned into the
+  // expected events by the independent reference model (reference-model.cjs: fixed timeline
+  // durations, node:crypto ids and digest) and into the expected snapshot of every tick (the
+  // model's reduction; while diving, the multiplier of that exact tick is the script's sample).
+  // Each scenario compares tick by tick and reports counts, a coverage census, the total number of
+  // mismatches, the first mismatching tick and at most 20 mismatches (each with the whole live and
+  // expected snapshot or decision); the test asserts zero mismatches and the coverage.
+  //
+  // Stage A.1 (C-2): the per-tick dive multipliers on BOTH sides come from the same preparation
+  // code (worker vs in-process probe), and the event digest does not contain them, so equality here
+  // cannot detect a defect shared by both sides. `record` therefore also returns the LIVE dive
+  // multiplier series (`liveMultipliers`, per round, from the live snapshots) so the test can check
+  // it against a test-only golden digest of the vector A / B series ("AQDV-MS1"). The engine-wide
+  // anchor remains E0 (engine bundle 2d1e5bf8… + the E0 golden fixtures).
+  const ref = require(path.join(__dirname, "reference-model.cjs"));
+  const { isDeepStrictEqual } = require("node:util");
+  /** Bounded mismatch collector: total count, first tick, first 20 entries. */
+  const newMismatches = () => {
+    const m = { list: [], total: 0, firstTick: null };
+    m.bad = (x) => {
+      m.total += 1;
+      if (m.firstTick === null && typeof x.tick === "number") m.firstTick = x.tick;
+      if (m.list.length < 20) m.list.push(x);
+    };
+    return m;
+  };
+  /**
+   * Compares one live snapshot with the model's; returns the expected snapshot used. `series`
+   * (optional, one array per round) receives the LIVE multiplier of every dive tick in order.
+   */
+  const recordChecker = (model, multipliersOf, stats, bad, series = null) => {
+    const red = ref.snapshotReducer();
+    let mi = 0;
+    return (t, got) => {
+      while (mi < model.events.length && model.events[mi].tick <= t) red.apply(model.events[mi++]);
+      const want = red.at(t);
+      const r = want.round;
+      if (r !== null && r.multiplier === "live") {
+        r.multiplier = multipliersOf(r.number)[t - r.openedAtTick - 300];
+        stats.diveTicksChecked += 1;
+        if (series !== null) {
+          const live = got !== null && typeof got === "object" ? got.round : null;
+          series[r.number - 1].push(
+            live !== null && typeof live === "object" ? live.multiplier : null,
+          );
+        }
+      }
+      stats.ticksChecked += 1;
+      if (r !== null) stats.phaseTicks[r.phase] = (stats.phaseTicks[r.phase] ?? 0) + 1;
+      if (!isDeepStrictEqual(got, want)) bad({ tick: t, got, want });
+      return want;
+    };
+  };
+  const newRecordStats = () => ({ ticksChecked: 0, diveTicksChecked: 0, phaseTicks: {} });
+  /** Per-round census of what the precomputed record covers (public facts + counts only). */
+  const censusOf = (facts) =>
+    facts.map((f, i) => ({
+      n: i + 1,
+      outcome: f.outcome,
+      D: f.exitDiveTick - 300,
+      boosts: f.boostTicks.length,
+    }));
+
+  if (scenario === "record") {
+    // The public vector chain through the REAL worker and the COMPILED driver on a SimulatedClock
+    // polled at every tick instant. `arg2`: the expected-record file written by the test from the
+    // `facts` and `samples` probes (other processes): { chainId, facts, multipliers }. Synthetic
+    // bets and cashouts at k = 1, D − 1, D, D + 1 are submitted at their exact boundary instants
+    // (before that tick's poll) so the same run also checks the terminal decisions.
+    const expected = JSON.parse(require("node:fs").readFileSync(arg2, "utf8"));
+    const model = ref.referenceLog(expected.chainId, expected.facts.length, expected.facts);
+    const source = await PrepWorkerRoundSource.start({
+      mode: "test",
+      chain: "public-test-vectors",
+      vectorSalt: arg,
+    });
+    const clock = new SimulatedClock(5_000_000_000n);
+    const s = GlobalRoundScheduler.create({ clock, source, eventCapacity: 4096 });
+    const epoch = clock.nowNs();
+    const stats = newRecordStats();
+    const mm = newMismatches();
+    const bad = mm.bad;
+    const liveMultipliers = expected.facts.map(() => []);
+    const check = recordChecker(
+      model,
+      (n) => expected.multipliers[n - 1],
+      stats,
+      bad,
+      liveMultipliers,
+    );
+    // The command plan, from the expected record (public opening ticks; D from the script).
+    const plan = new Map();
+    const at = (g, c) => plan.set(g, [...(plan.get(g) ?? []), c]);
+    expected.facts.forEach((f, i) => {
+      const n = i + 1;
+      const open = model.opens[i];
+      const D = f.exitDiveTick - 300;
+      const ks = [1, D - 1, D, D + 1].filter((k, j, a) => k >= 1 && a.indexOf(k) === j);
+      ks.forEach((k, j) => {
+        at(open + 10 + j, { n, place: true, j });
+        at(open + 300 + k, { n, place: false, j, k, D });
+      });
+    });
+    const decisions = { checked: 0, accepted: 0, notDiving: 0 };
+    s.start();
+    await awaitDelivery(s);
+    check(0, s.snapshot());
+    let tick = 0;
+    while (s.state !== "halted") {
+      tick += 1;
+      clock.setNs(T(epoch, tick));
+      for (const c of plan.get(tick) ?? []) {
+        const roundId = ref.roundId(expected.chainId, c.n, c.n);
+        const d = s.submit(
+          c.place
+            ? placeCmd(roundId, c.j, `rp${c.n}-${c.j}`)
+            : cashCmd(roundId, c.j, `rc${c.n}-${c.j}`),
+        );
+        decisions.checked += 1;
+        if (d.accepted) decisions.accepted += 1;
+        if (c.place) {
+          if (!d.accepted) bad({ n: c.n, place: c.j, code: d.code });
+          continue;
+        }
+        const want =
+          c.k <= c.D
+            ? {
+                accepted: true,
+                multiplier: expected.multipliers[c.n - 1][c.k - 1],
+                diveBoundary: c.k,
+                boundaryTick: tick,
+              }
+            : { accepted: false, code: "not-diving", boundaryTick: tick };
+        if (!want.accepted) decisions.notDiving += 1;
+        for (const [key, value] of Object.entries(want)) {
+          if (d[key] !== value) bad({ n: c.n, k: c.k, D: c.D, key, got: d[key], want: value });
+        }
+      }
+      s.poll();
+      await awaitDelivery(s);
+      check(tick, s.snapshot());
+      if (tick > model.end + 10) throw new Error("no halt");
+    }
+    const report = {
+      chain: source.chain,
+      modelEnd: model.end,
+      finalTick: tick,
+      eventsEqual: isDeepStrictEqual(s.events(), model.events),
+      eventCount: s.events().length,
+      digest: s.digest,
+      modelDigest: model.digest,
+      stats,
+      decisions,
+      census: censusOf(expected.facts),
+      mismatchTotal: mm.total,
+      firstMismatchTick: mm.firstTick,
+      mismatches: mm.list,
+      liveMultipliers,
+      lagAlerts: s.lagAlerts(),
+    };
+    await s.close();
+    return emit(report);
+  }
+
+  if (scenario === "record-dev") {
+    // `arg` REAL engine rounds of a fresh development chain, prepared in process, played by the
+    // COMPILED pure core through test seals (exactly as the `live` scenario) and checked at EVERY
+    // tick and event against the reference model built from the scripts' own content.
+    //
+    // Stage A.1 (C-1): NOT REPLAYABLE. The development chain's seeds are generated at random in
+    // this process and are never disclosed (no seed, salt-derived key or secret is emitted), so a
+    // failing chain cannot be re-created. The report names it by its PUBLIC chain id (the chain
+    // commitment, already public in every round id) and round count, and carries the mismatch
+    // diagnostics (total, first tick, first 20 with the whole live and expected snapshot); a failure
+    // is diagnosed from those alone. Vectors A / B (`record`) are the reproducible part.
+    const rounds = Number(arg ?? 1000);
+    const { createOfflineRoundEnvironment } = load("server/src/round/prepare.js");
+    const { createNodeFairnessCrypto } = load("server/src/fairness/crypto-node.js");
+    const { SchedulerCore } = load("server/src/scheduler/core.js");
+    const { sealRoundScript } = load("server/src/scheduler/sealed.js");
+    const crypto = createNodeFairnessCrypto();
+    const env = createOfflineRoundEnvironment({ mode: "development", crypto });
+    const chain = await env.createChain({ length: rounds });
+    const salt = new Uint8Array(32).fill(0x6b);
+    const scripts = [null];
+    const facts = [];
+    const multipliers = [];
+    for (let i = 1; i <= rounds; i++) {
+      const script = await env.prepareScript(chain.chainId, `record-${i}`, salt);
+      scripts.push(script);
+      const sc = script.secretContent();
+      facts.push({
+        outcome: sc.outcome,
+        exitDiveTick: sc.exitDiveTick,
+        crashAt: sc.crashAt,
+        jackpot: sc.jackpot,
+        chests: sc.chests,
+        boostTicks: sc.creatures
+          .filter((c) => c.kind === "goldfish" && c.consumedTick !== null)
+          .map((c) => c.consumedTick),
+      });
+      multipliers.push(sc.samples.multiplier);
+    }
+    env.close();
+    const model = ref.referenceLog(chain.chainId, rounds, facts);
+    const core = new SchedulerCore({
+      chain: { chainId: chain.chainId, chainLength: rounds, fv: 1 },
+      hash: crypto.hash,
+      eventCapacity: 65_536,
+    });
+    const apply = (effects) => {
+      for (const e of effects) {
+        if (e.type === "prepare") apply(core.deliver(sealRoundScript(scripts[e.roundNumber])));
+        else if (e.type === "reveal") {
+          apply(
+            core.revealed({
+              chainIndex: e.roundNumber,
+              seed: e.roundNumber.toString(16).padStart(64, "0"),
+              previousLink: chain.chainId,
+              salt: "6b".repeat(32),
+            }),
+          );
+        }
+      }
+    };
+    const stats = newRecordStats();
+    const mm = newMismatches();
+    const check = recordChecker(model, (n) => multipliers[n - 1], stats, mm.bad);
+    apply(core.start());
+    check(0, core.snapshot());
+    let tick = 0;
+    while (core.state !== "halted") {
+      tick += 1;
+      apply(core.advanceTo(tick));
+      check(tick, core.snapshot());
+      if (tick > model.end + 10) throw new Error("no halt");
+    }
+    const census = censusOf(facts);
+    return emit({
+      chainId: chain.chainId,
+      chainLength: rounds,
+      replayable: false,
+      modelEnd: model.end,
+      finalTick: tick,
+      eventTotal: core.eventTotal,
+      eventsEqual: isDeepStrictEqual(core.events(), model.events),
+      digestEqual: core.digest === model.digest,
+      stats,
+      summary: {
+        crash: census.filter((c) => c.outcome === "crash").length,
+        floor: census.filter((c) => c.outcome === "floor").length,
+        instant: census.filter((c) => c.D === 1).length,
+        boosted: census.filter((c) => c.boosts > 0).length,
+        boosts: census.reduce((a, c) => a + c.boosts, 0),
+        maxDive: Math.max(...census.map((c) => c.D)),
+      },
+      mismatchTotal: mm.total,
+      firstMismatchTick: mm.firstTick,
+      mismatches: mm.list,
     });
   }
 
