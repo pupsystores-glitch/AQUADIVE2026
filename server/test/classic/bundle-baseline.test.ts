@@ -3,8 +3,9 @@
 //
 // Pins the Classic V1 engine as built at HEAD 5c972d4 and approved in P8-4a-1 / Stage 1:
 //   bundle  engine/engine.cjs  sha256 2d1e5bf8…741d, 38,938 bytes, 21 modules
-//   trusted server/integrity/engine-manifest.json  sha256 02e0be24…959b (46 protected files;
-//           installed in P8-4c-2 Stage B, the bundle above unchanged)
+//   trusted server/integrity/engine-manifest.json  sha256 7dca2e58…ba5a (46 protected files;
+//           P8-4 PERF closure CANDIDATE (not installed); before: 02e0be24…959b, P8-4c-2 Stage B;
+//           the bundle above unchanged)
 // Builds run ONLY in a fresh temporary directory (test/helpers/engine-build.ts: `tsc -p
 // tsconfig.build.json --outDir <tmp>/dist`, then `scripts/build-engine.mjs <tmp>/dist`). The
 // checks are read-only: the trusted manifest and the repository's own server/dist are never
@@ -24,7 +25,7 @@ import { SERVER, buildServer } from "../helpers/engine-build";
 
 const BUNDLE_SHA256 = "2d1e5bf8bc808ac10743feb8ad9b5ed438ee71da18f257bb29b7409a62f5741d";
 const BUNDLE_BYTES = 38_938;
-const MANIFEST_SHA256 = "02e0be24d93fca52aa9a4d8815083311aca4ff9bd5e229fc210dcae68bfa959b";
+const MANIFEST_SHA256 = "7dca2e58d3874e9d0066d900702e52d6395e708b228f357fd212087253e6ba5a";
 const MANIFEST_FILES = 46;
 
 /** The Classic bundle's 21 modules (repository-relative), as approved since P8-4a. */

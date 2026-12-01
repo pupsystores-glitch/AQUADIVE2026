@@ -32,8 +32,17 @@
 // died), a bound exceeded or an unexpected error halts the scheduler at once (owner stop: the
 // active round is interrupted), terminates the worker — its in-memory chain is gone — and exits
 // the process with a fixed code. Nothing is retried, restarted or resumed.
+//
+// P8-4 PERF closure (IPC v3; PERF-2: tick lag measured inside the Authority process): the
+// read-only `diagnostics` op answers ONLY once the scheduler is halted with no release pending
+// (otherwise `not-halted`; SD-9), with the scheduler's post-halt figures (scheduler.ts
+// `perfDiagnostics`), the lateness of this host's own poll timer (the event-loop delay seen by
+// the real-clock loop), and the Authority process's CPU time, memory (current, peak RSS from the
+// OS, peak RSS / heap sampled every PEAK_SAMPLE_POLLS polls) and event-loop utilization. Nothing
+// here changes what the scheduler does or when; the bookkeeping never throws into the loop.
 
 import { GlobalRoundScheduler as SchedulerExport } from "../scheduler/scheduler";
+import { LatencyHistogram as LatencyHistogramExport } from "../scheduler/lag-guard";
 import { PrepWorkerRoundSource as SourceExport } from "../scheduler/source";
 import {
   SimulatedClock as SimulatedClockExport,
@@ -52,6 +61,7 @@ type PrepWorkerRoundSource = SourceExport;
 const SimulatedClock = SimulatedClockExport;
 const createMonotonicClock = createMonotonicClockExport;
 const SchedulerError = SchedulerErrorExport;
+const LatencyHistogram = LatencyHistogramExport;
 const {
   AUTHORITY_EXIT,
   FrameDecoder,
@@ -67,12 +77,20 @@ const {
   parseCommand,
 } = protocol;
 const hrtime = process.hrtime.bigint;
+const cpuUsage = process.cpuUsage;
+const memoryUsage = process.memoryUsage;
+const resourceUsage = process.resourceUsage;
+const uptime = process.uptime;
+const eventLoopUtilization = performance.eventLoopUtilization.bind(performance);
 const setTimeoutBound = setTimeout;
 const clearTimeoutBound = clearTimeout;
 const setImmediateBound = setImmediate;
 
 /** Real-clock poll interval of the host's loop (ms; timer granularity varies by platform). */
 export const POLL_INTERVAL_MS = 4;
+const POLL_INTERVAL_NS = BigInt(POLL_INTERVAL_MS) * 1_000_000n;
+/** P8-4 PERF closure: real-clock polls between two peak memory samples. */
+const PEAK_SAMPLE_POLLS = 256;
 /** Replay: ticks processed per macrotask before commands are served again. */
 const REPLAY_SLICE_TICKS = 600;
 /** Replay: real time a requested script may take before the pacing moves on (ns). */
@@ -112,6 +130,11 @@ export class AuthorityHost {
   #replayClock: SimulatedClockExport | null = null;
   #loop: ReturnType<typeof setTimeout> | null = null;
   #ended = false;
+  /** P8-4 PERF closure: lateness of the real-clock poll timer, polls, sampled peaks. */
+  readonly #loopLateness = new LatencyHistogram();
+  #polls = 0;
+  #peakRss = 0;
+  #peakHeapUsed = 0;
 
   constructor(channel: HostChannel, exit: HostExit) {
     this.#channel = channel;
@@ -210,6 +233,14 @@ export class AuthorityHost {
     if (c.op === "shutdown") return this.#shutdown(c.id);
     const s = this.#scheduler;
     if (s === null) return this.#reject(c.id, "not-started");
+    // P8-4 PERF closure: read-only, never polls; answered only after the halt (SD-9).
+    if (c.op === "diagnostics") {
+      if (s.state !== "halted" || s.releasePending) return this.#reject(c.id, "not-halted");
+      return this.#result(c.id, "diagnostics", {
+        section: c.section,
+        data: this.#diagnostics(s, c.section),
+      });
+    }
     // RV-11: lookup reads the last processed tick. Polling here could request worker work.
     if (c.op === "reveal") {
       if (c.round > s.chain.chainLength) return this.#reject(c.id, "invalid-round");
@@ -331,11 +362,80 @@ export class AuthorityHost {
 
   #schedule(): void {
     if (this.#ended) return;
+    const armed = hrtime();
     this.#loop = setTimeoutBound(() => {
       this.#loop = null;
+      this.#observeLoop(armed);
       this.#poll();
       if (this.#scheduler !== null && AuthorityHost.#driven(this.#scheduler)) this.#schedule();
     }, POLL_INTERVAL_MS);
+  }
+
+  /** P8-4 PERF closure: the timer's lateness past POLL_INTERVAL_MS; periodic peak sampling. */
+  #observeLoop(armed: bigint): void {
+    try {
+      const late = hrtime() - armed - POLL_INTERVAL_NS;
+      this.#loopLateness.record(late > 0n ? late : 0n);
+      this.#polls += 1;
+      if (this.#polls % PEAK_SAMPLE_POLLS === 1) this.#samplePeaks();
+    } catch {
+      // diagnostic bookkeeping only
+    }
+  }
+
+  #samplePeaks(): {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    external: number;
+    arrayBuffers: number;
+  } {
+    const m = memoryUsage();
+    if (m.rss > this.#peakRss) this.#peakRss = m.rss;
+    if (m.heapUsed > this.#peakHeapUsed) this.#peakHeapUsed = m.heapUsed;
+    return m;
+  }
+
+  /** P8-4 PERF closure: one `diagnostics` section (aggregate numbers only; see protocol.ts). */
+  #diagnostics(s: GlobalRoundScheduler, section: protocol.DiagnosticsSection): unknown {
+    const d = s.perfDiagnostics();
+    const histogram = (buckets: unknown) => ({ layout: protocol.HISTOGRAM_LAYOUT, buckets });
+    if (section === "lag") return histogram(d.lagBuckets);
+    if (section === "prep") return histogram(d.prepBuckets);
+    if (section === "reveal") return histogram(d.revealBuckets);
+    if (section === "loop") return histogram(this.#loopLateness.buckets());
+    const m = this.#samplePeaks();
+    const cpu = cpuUsage();
+    const elu = eventLoopUtilization();
+    const whole = (v: number) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+    return {
+      state: s.state,
+      tick: s.snapshot().tick,
+      lag: d.lag,
+      prep: d.prep,
+      prepExcluded: d.prepExcluded,
+      reveal: d.reveal,
+      revealFailures: d.revealFailures,
+      loop: this.#loopLateness.summary(),
+      lagGuard: d.lagGuard,
+      process: {
+        uptimeMs: Math.max(0, uptime() * 1000),
+        cpuUserUs: whole(cpu.user),
+        cpuSystemUs: whole(cpu.system),
+        rssBytes: whole(m.rss),
+        heapTotalBytes: whole(m.heapTotal),
+        heapUsedBytes: whole(m.heapUsed),
+        externalBytes: whole(m.external),
+        arrayBuffersBytes: whole(m.arrayBuffers),
+        maxRssKiB: whole(resourceUsage().maxRSS),
+        peakRssBytes: whole(this.#peakRss),
+        peakHeapUsedBytes: whole(this.#peakHeapUsed),
+        eluIdleMs: Math.max(0, elu.idle),
+        eluActiveMs: Math.max(0, elu.active),
+        eluUtilization: Math.max(0, elu.utilization),
+        polls: this.#polls,
+      },
+    };
   }
 
   #stopLoop(): void {

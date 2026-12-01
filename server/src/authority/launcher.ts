@@ -341,6 +341,18 @@ export class AuthorityRelay {
     return Object.freeze(lookup);
   }
 
+  /**
+   * P8-4 PERF closure (IPC v3): one section of the Authority's post-halt performance diagnostics
+   * (aggregate numbers only; protocol.ts). Rejected (`rejected: not-halted`) before the halt.
+   */
+  async diagnostics(section: protocol.DiagnosticsSection): Promise<Record<string, unknown>> {
+    const result = await this.#call({ op: "diagnostics", section });
+    if (result.section !== section) {
+      throw this.#fail(new AuthorityError("protocol-violation", "wrong-section"));
+    }
+    return Object.freeze(result.data as Record<string, unknown>);
+  }
+
   /** Owner stop: the Authority halts its scheduler at once. */
   async stop(): Promise<string> {
     return (await this.#call({ op: "stop" })).state as string;

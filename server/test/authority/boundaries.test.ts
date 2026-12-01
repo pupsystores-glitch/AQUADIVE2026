@@ -164,6 +164,7 @@ describe("src/authority/ contents and imports", () => {
           join(SRC, "scheduler", "source.ts"),
           join(SRC, "scheduler", "clock.ts"),
           join(SRC, "scheduler", "events.ts"),
+          join(SRC, "scheduler", "lag-guard.ts"), // P8-4 PERF closure: the timer-lateness histogram
           own("protocol"),
         ],
         node: [],

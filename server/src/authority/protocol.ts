@@ -16,7 +16,7 @@
 // are refused; every object has exactly its fixed keys, in a fixed order (absent values are
 // `null`, never a missing key).
 //
-// Commands (application → Authority): { v: 2, id, op, …arguments of op, in ARGUMENT_KEYS order }
+// Commands (application → Authority): { v: 3, id, op, …arguments of op, in ARGUMENT_KEYS order }
 //
 //   start     mode, chain, clock, chainLength, vectorSalt, eventCapacity   (once per Authority)
 //   snapshot  —                                  the public snapshot at the current tick
@@ -24,6 +24,7 @@
 //   reveal    round                              P8-4b-3: round's reveal status (read-only)
 //   stop      —                                  owner stop (immediate halt)
 //   shutdown  —                                  stop, close the worker, exit
+//   diagnostics section                          P8-4 PERF: post-halt performance figures (read-only)
 //
 // `id` is a safe integer 1 … MAX_COMMAND_ID and must increase with every command. There is no
 // command that carries a script, a seal, a seed, a salt, an outcome, a clock reading, a path or
@@ -32,10 +33,10 @@
 //
 // Replies (Authority → application), keys in this order:
 //
-//   { v: 2, type: "ready" }                                    once, after the Authority's checks
-//   { v: 2, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
-//   { v: 2, type: "rejected", re: id, code, reason }           a refused command (no state change)
-//   { v: 2, type: "fatal", code }                              the Authority fails closed and exits
+//   { v: 3, type: "ready" }                                    once, after the Authority's checks
+//   { v: 3, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
+//   { v: 3, type: "rejected", re: id, code, reason }           a refused command (no state change)
+//   { v: 3, type: "fatal", code }                              the Authority fails closed and exits
 //
 // Version 2 (P8-4b-3, owner decisions RV-1 … RV-16; offline development only) adds the `reveal`
 // op; relay and Authority move in lockstep (one manifest), and any version-1 frame is a malformed
@@ -51,6 +52,22 @@
 // 1 … chainLength is rejected (`invalid-round`). A record is validated strictly here, separately
 // from the event and snapshot schemas (whose fields admit any 64-hex value).
 //
+// Version 3 (P8-4 PERF closure, PERF-2 / PERF-3; offline development only) adds the read-only
+// `diagnostics` op; any version-1 or version-2 frame is now fatal (`frame-invalid-version`).
+// `diagnostics` is answered ONLY once the scheduler is halted with no release pending (SD-9:
+// no timing figure leaves the Authority while a round's outcome could still be hidden); before
+// that it is rejected (`not-halted`). It carries only aggregate numbers — counts, exact min / max
+// / sum, conservative percentiles and histogram buckets of the full-run tick lag, the worker
+// end-to-end preparation latency of rounds that ENDED, the reveal latency and the host timer's
+// lateness, LG-1 counters and the Authority process's CPU, memory and event-loop utilization;
+// never a round number, an outcome, a seed, a script or a per-round time. `section` selects one
+// part, so every reply stays below MAX_REPLY_BYTES (≤ 2,801 buckets per histogram):
+//
+//   summary   { state, tick, lag, prep, prepExcluded, reveal, revealFailures, loop, lagGuard,
+//               process }                 (lag / prep / reveal / loop: LATENCY_SUMMARY_KEYS)
+//   lag | prep | reveal | loop   { layout: "aquadive.latency-histogram.v1", buckets:
+//               [[lowerUs, upperUs | null, count], …] }   (non-empty buckets, ascending)
+//
 // Failure classes. A malformed FRAME (length 0 or over the bound, invalid UTF-8, not canonical
 // JSON, wrong envelope, version or id) is fatal: the Authority halts the scheduler, terminates the
 // worker and exits — framing can no longer be trusted. A well-formed but invalid COMMAND (unknown
@@ -58,8 +75,8 @@
 // changes nothing; more than MAX_REJECTED_COMMANDS rejections, or more than MAX_QUEUED_COMMANDS
 // commands waiting, are fatal.
 
-/** 2 since P8-4b-3 (the `reveal` op); a version-1 frame is fatal. */
-export const AUTHORITY_PROTOCOL_VERSION = 2;
+/** 3 since the P8-4 PERF closure (the `diagnostics` op); a version-1 or -2 frame is fatal. */
+export const AUTHORITY_PROTOCOL_VERSION = 3;
 /** Largest command frame body (bytes). The largest valid command is far below it. */
 export const MAX_COMMAND_BYTES = 1024;
 /** Largest reply frame body (bytes). */
@@ -312,7 +329,18 @@ const MAX_CHAIN_LENGTH = 65_536;
 
 // ---- Commands ---------------------------------------------------------------------------------
 
-export type AuthorityOp = "start" | "snapshot" | "events" | "reveal" | "stop" | "shutdown";
+export type AuthorityOp =
+  "start" | "snapshot" | "events" | "reveal" | "stop" | "shutdown" | "diagnostics";
+
+/** P8-4 PERF closure: the parts of a `diagnostics` answer. */
+export type DiagnosticsSection = "summary" | "lag" | "prep" | "reveal" | "loop";
+export const DIAGNOSTICS_SECTIONS: readonly DiagnosticsSection[] = Object.freeze([
+  "summary",
+  "lag",
+  "prep",
+  "reveal",
+  "loop",
+]);
 
 export const ARGUMENT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = Object.freeze({
   start: Object.freeze(["mode", "chain", "clock", "chainLength", "vectorSalt", "eventCapacity"]),
@@ -321,6 +349,7 @@ export const ARGUMENT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = O
   reveal: Object.freeze(["round"]),
   stop: Object.freeze([]),
   shutdown: Object.freeze([]),
+  diagnostics: Object.freeze(["section"]),
 });
 
 export interface StartArguments {
@@ -337,7 +366,8 @@ export type AuthorityCommand =
   | ({ readonly id: number; readonly op: "start" } & StartArguments)
   | { readonly id: number; readonly op: "snapshot" | "stop" | "shutdown" }
   | { readonly id: number; readonly op: "events"; readonly after: number; readonly limit: number }
-  | { readonly id: number; readonly op: "reveal"; readonly round: number };
+  | { readonly id: number; readonly op: "reveal"; readonly round: number }
+  | { readonly id: number; readonly op: "diagnostics"; readonly section: DiagnosticsSection };
 
 /** A parsed frame: a command, or a well-formed frame whose command is refused (`code`). */
 export type ParsedCommand =
@@ -408,6 +438,12 @@ export function parseCommand(body: Uint8Array): ParsedCommand {
     case "reveal":
       if (!isInt(o.round, 1, MAX_CHAIN_LENGTH)) return bad;
       return { ok: true, command: Object.freeze({ id, op, round: o.round }) };
+    case "diagnostics":
+      if (!DIAGNOSTICS_SECTIONS.includes(o.section as DiagnosticsSection)) return bad;
+      return {
+        ok: true,
+        command: Object.freeze({ id, op, section: o.section as DiagnosticsSection }),
+      };
     default:
       return { ok: true, command: Object.freeze({ id, op }) };
   }
@@ -426,7 +462,9 @@ export type RejectionCode =
   | "invalid-cursor"
   | "events-unavailable"
   /** P8-4b-3: a reveal round beyond the chain's length. */
-  | "invalid-round";
+  | "invalid-round"
+  /** P8-4 PERF closure: `diagnostics` before the scheduler halted (or with a release pending). */
+  | "not-halted";
 
 export const REJECTION_CODES: readonly RejectionCode[] = Object.freeze([
   "unknown-op",
@@ -439,6 +477,7 @@ export const REJECTION_CODES: readonly RejectionCode[] = Object.freeze([
   "invalid-cursor",
   "events-unavailable",
   "invalid-round",
+  "not-halted",
 ]);
 
 export type FatalCode =
@@ -468,7 +507,59 @@ export const RESULT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = Obj
   reveal: Object.freeze(["round", "status", "record"]),
   stop: Object.freeze(["state"]),
   shutdown: Object.freeze(["state"]),
+  diagnostics: Object.freeze(["section", "data"]),
 });
+
+/** P8-4 PERF closure: the `diagnostics` shapes (see the file comment), keys in order. */
+export const HISTOGRAM_LAYOUT = "aquadive.latency-histogram.v1";
+export const HISTOGRAM_MAX_BUCKETS = 2801;
+export const LATENCY_SUMMARY_KEYS: readonly string[] = Object.freeze([
+  "count",
+  "minNs",
+  "maxNs",
+  "sumNs",
+  "p50Us",
+  "p95Us",
+  "p99Us",
+  "p999Us",
+  "invalid",
+]);
+export const DIAGNOSTICS_SUMMARY_KEYS: readonly string[] = Object.freeze([
+  "state",
+  "tick",
+  "lag",
+  "prep",
+  "prepExcluded",
+  "reveal",
+  "revealFailures",
+  "loop",
+  "lagGuard",
+  "process",
+]);
+export const LAG_GUARD_KEYS: readonly string[] = Object.freeze([
+  "thresholdMs",
+  "breaches",
+  "alerts",
+  "alertsDropped",
+  "alertFailures",
+]);
+export const PROCESS_KEYS: readonly string[] = Object.freeze([
+  "uptimeMs",
+  "cpuUserUs",
+  "cpuSystemUs",
+  "rssBytes",
+  "heapTotalBytes",
+  "heapUsedBytes",
+  "externalBytes",
+  "arrayBuffersBytes",
+  "maxRssKiB",
+  "peakRssBytes",
+  "peakHeapUsedBytes",
+  "eluIdleMs",
+  "eluActiveMs",
+  "eluUtilization",
+  "polls",
+]);
 
 /** P8-4b-3: the reveal statuses (= the scheduler core's; a test keeps them equal). */
 export interface ReleasedRecord {
@@ -631,7 +722,56 @@ function validResult(op: AuthorityOp, r: Record<string, unknown>): boolean {
       return STATES.includes(r.state as string);
     case "shutdown":
       return r.state === "closed";
+    case "diagnostics":
+      return isDiagnostics(r.section, r.data);
   }
+}
+
+const isCount = (v: unknown): boolean => isInt(v, 0, Number.MAX_SAFE_INTEGER);
+const FLOAT_KEYS: readonly string[] = ["uptimeMs", "eluIdleMs", "eluActiveMs", "eluUtilization"];
+
+/** P8-4 PERF closure: one latency summary of exactly its shape (LATENCY_SUMMARY_KEYS). */
+function isLatencySummary(s: unknown): boolean {
+  if (!isPlain(s) || !keysAre(s, LATENCY_SUMMARY_KEYS)) return false;
+  if (!isCount(s.count) || !isCount(s.sumNs) || !isCount(s.invalid)) return false;
+  const rest = [s.minNs, s.maxNs, s.p50Us, s.p95Us, s.p99Us, s.p999Us];
+  return s.count === 0 ? rest.every((v) => v === null) : rest.every(isCount);
+}
+
+/** P8-4 PERF closure: a `diagnostics` result of exactly its section's shape. */
+export function isDiagnostics(section: unknown, d: unknown): boolean {
+  if (!DIAGNOSTICS_SECTIONS.includes(section as DiagnosticsSection) || !isPlain(d)) return false;
+  if (section !== "summary") {
+    if (!keysAre(d, ["layout", "buckets"]) || d.layout !== HISTOGRAM_LAYOUT) return false;
+    const b = d.buckets;
+    if (!Array.isArray(b) || b.length > HISTOGRAM_MAX_BUCKETS) return false;
+    let last = -1;
+    for (const x of b) {
+      if (!Array.isArray(x) || x.length !== 3) return false;
+      const [lo, hi, n] = x as unknown[];
+      if (!isCount(lo) || (lo as number) <= last || !isInt(n, 1, Number.MAX_SAFE_INTEGER)) {
+        return false;
+      }
+      if (!(hi === null || (isCount(hi) && (hi as number) > (lo as number)))) return false;
+      last = lo as number;
+    }
+    return true;
+  }
+  if (!keysAre(d, DIAGNOSTICS_SUMMARY_KEYS) || d.state !== "halted") return false;
+  if (!isInt(d.tick, -1, Number.MAX_SAFE_INTEGER)) return false;
+  if (!isCount(d.prepExcluded) || !isCount(d.revealFailures)) return false;
+  if (![d.lag, d.prep, d.reveal, d.loop].every(isLatencySummary)) return false;
+  const g = d.lagGuard;
+  if (!isPlain(g) || !keysAre(g, LAG_GUARD_KEYS) || !LAG_GUARD_KEYS.every((k) => isCount(g[k]))) {
+    return false;
+  }
+  const p = d.process;
+  if (!isPlain(p) || !keysAre(p, PROCESS_KEYS)) return false;
+  return PROCESS_KEYS.every((k) =>
+    FLOAT_KEYS.includes(k)
+      ? typeof p[k] === "number" && Number.isFinite(p[k]) && (p[k] as number) >= 0
+      : isCount(p[k]),
+  );
 }
 
 /**

@@ -104,6 +104,19 @@
 // throws). `lagAlerts(afterSeq)` is an INTERNAL, read-only, bounded diagnostic pull (offline
 // tests): not public state, not an event, not in the event log or its digest, and not connected
 // to the Authority protocol, the gateway or any client. No decision reads an alert.
+//
+// Performance diagnostics (P8-4 PERF closure; PERF-2 / PERF-3; offline development only). The
+// driver times, in REAL monotonic time (clock.ts diagnosticNowNs, never the injected clock, which it reads
+// no more often than before), (1) each preparation: from the moment it hands round n's request to
+// the source until the source delivers round n's VERIFIED sealed script to it (worker derivation,
+// transfer and the controller's verification included), and (2) each reveal: from the request of
+// round n's reveal until its verified record arrives. The lag guard keeps a full-run tick-lag
+// histogram (lag-guard.ts). SD-9 (outcome-latency channel): a preparation time is folded into its
+// histogram only once round n's `round.ended` is in the public log; a round that never ends
+// (interrupted, or prepared but never played) is only counted (`prepExcluded`), never timed; and
+// `perfDiagnostics()` answers only once the scheduler is halted with no release pending (it throws
+// `invalid-state: not-halted` before). Nothing reads these figures back: no outcome, event, digest,
+// decision, suspension or alert depends on them, and a failure in this bookkeeping is contained.
 
 import { isProxy as isProxyExport } from "node:util/types";
 import { createNodeFairnessCrypto as createNodeFairnessCryptoExport } from "../fairness/crypto-node";
@@ -116,7 +129,7 @@ import {
   type SchedulerChain,
   type SchedulerSnapshot,
 } from "./core";
-import { tickInstantNs, ticksElapsed, type MonotonicClock } from "./clock";
+import { diagnosticNowNs, tickInstantNs, ticksElapsed, type MonotonicClock } from "./clock";
 import { SchedulerError, type SchedulerEvent } from "./events";
 import {
   BetBook,
@@ -125,7 +138,14 @@ import {
   type BetDecision,
   type RoundBets,
 } from "./bet-book";
-import { LagGuard, type LagAlert, type LagStats } from "./lag-guard";
+import {
+  LagGuard,
+  LatencyHistogram,
+  type HistogramBuckets,
+  type LagAlert,
+  type LagStats,
+  type LatencySummary,
+} from "./lag-guard";
 import {
   SCHEDULER_DRIVER_LOCATION,
   claimSourceBinder,
@@ -143,6 +163,32 @@ const createNodeFairnessCrypto = createNodeFairnessCryptoExport;
 const bindSource = claimSourceBinder();
 /** R-1 / A-2: the process-wide record of THE scheduler (every module instance sees it). */
 const PROCESS_MARK = Symbol.for("aquadive.offline-global-round-scheduler.v1");
+/** P8-4 PERF closure: real monotonic time for the diagnostics only (clock.ts; bound once). */
+const hrtime = diagnosticNowNs;
+
+/** P8-4 PERF closure: INTERNAL post-halt performance diagnostics (see the file comment). */
+export interface PerfDiagnostics {
+  /** Full-run tick lag (every catch-up sample) and its non-empty buckets. */
+  readonly lag: LatencySummary;
+  readonly lagBuckets: HistogramBuckets;
+  /** Worker end-to-end preparation latency of every round that ENDED. */
+  readonly prep: LatencySummary;
+  readonly prepBuckets: HistogramBuckets;
+  /** Preparations requested for rounds that never ended (counted, never timed; SD-9). */
+  readonly prepExcluded: number;
+  /** Reveal latency (request → verified record) and failed reveals. */
+  readonly reveal: LatencySummary;
+  readonly revealBuckets: HistogramBuckets;
+  readonly revealFailures: number;
+  /** LG-1 counters (lag-guard.ts stats; no round numbers). */
+  readonly lagGuard: {
+    readonly thresholdMs: number;
+    readonly breaches: number;
+    readonly alerts: number;
+    readonly alertsDropped: number;
+    readonly alertFailures: number;
+  };
+}
 
 export interface GlobalRoundSchedulerOptions {
   readonly clock: MonotonicClock;
@@ -245,6 +291,17 @@ export class GlobalRoundScheduler {
   #prevView: SchedulerSnapshot | null = null;
   /** P8-4c-1: the last event `seq` handed to the bet book. */
   #observedSeq = 0;
+  /** P8-4 PERF closure (diagnostic only; see the file comment). */
+  readonly #prepLatency = new LatencyHistogram();
+  readonly #revealLatency = new LatencyHistogram();
+  /** The outstanding preparation / reveal request: round and real request instant. */
+  #prepAsked: { readonly round: number; readonly at: bigint } | null = null;
+  #revealAsked: { readonly round: number; readonly at: bigint } | null = null;
+  /** Delivered rounds not yet ended: round → preparation latency (ns); at most 2 (SD-4). */
+  readonly #prepUnended = new Map<number, bigint>();
+  #prepRequests = 0;
+  #prepTimed = 0;
+  #revealFailures = 0;
 
   private constructor(capability: unknown, verified: VerifiedOptions) {
     if (capability !== CONSTRUCT) throw new SchedulerError("invalid-state", "construction-refused");
@@ -394,6 +451,36 @@ export class GlobalRoundScheduler {
    */
   lagAlerts(afterSeq: number = 0): readonly LagAlert[] {
     return this.#lag.alerts(afterSeq);
+  }
+
+  /**
+   * INTERNAL diagnostics (P8-4 PERF closure; offline measurement): full-run tick lag, worker
+   * end-to-end preparation latency of the rounds that ended, reveal latency. Answers only once
+   * the scheduler is halted with no release pending (SD-9); throws `invalid-state: not-halted`
+   * before. Read-only.
+   */
+  perfDiagnostics(): PerfDiagnostics {
+    if (this.state !== "halted" || this.releasePending) {
+      throw new SchedulerError("invalid-state", "not-halted");
+    }
+    const g = this.#lag.stats();
+    return Object.freeze({
+      lag: this.#lag.histogramSummary(),
+      lagBuckets: this.#lag.histogramBuckets(),
+      prep: this.#prepLatency.summary(),
+      prepBuckets: this.#prepLatency.buckets(),
+      prepExcluded: this.#prepRequests - this.#prepTimed,
+      reveal: this.#revealLatency.summary(),
+      revealBuckets: this.#revealLatency.buckets(),
+      revealFailures: this.#revealFailures,
+      lagGuard: Object.freeze({
+        thresholdMs: g.thresholdNs / 1_000_000,
+        breaches: g.breaches,
+        alerts: g.alerts,
+        alertsDropped: g.alertsDropped,
+        alertFailures: g.alertFailures,
+      }),
+    });
   }
 
   /** Owner stop: immediate halt (the active round is interrupted). The source stays open. */
@@ -553,10 +640,57 @@ export class GlobalRoundScheduler {
   #observe(): void {
     try {
       if (this.#core.eventTotal === this.#observedSeq) return;
-      this.#bets.observe(this.#core.events(this.#observedSeq));
+      const events = this.#core.events(this.#observedSeq);
+      this.#foldEnded(events);
+      this.#bets.observe(events);
       this.#observedSeq = this.#core.eventTotal;
     } catch {
       // the book is pure; a failure here leaves it as it was (never a scheduler fault)
+    }
+  }
+
+  /** P8-4 PERF closure (SD-9): a round's preparation time is timed once its end is public. */
+  #foldEnded(events: readonly SchedulerEvent[]): void {
+    try {
+      for (const e of events) {
+        if (e.type !== "round.ended" || e.round === null) continue;
+        const ns = this.#prepUnended.get(e.round);
+        if (ns === undefined) continue;
+        this.#prepUnended.delete(e.round);
+        this.#prepLatency.record(ns);
+        this.#prepTimed += 1;
+      }
+    } catch {
+      // diagnostic bookkeeping only: never a scheduler fault
+    }
+  }
+
+  /** P8-4 PERF closure: a source result arrived (real time; before anything else is done). */
+  #timeArrival(event: SourceEvent): void {
+    try {
+      const now = hrtime();
+      const p = this.#prepAsked;
+      if (p !== null && p.round === event.roundNumber) {
+        if (event.kind === "prepared") {
+          this.#prepAsked = null;
+          // Bounded: at most the active and the next round are ever delivered and unended.
+          if (this.#prepUnended.size < 4) this.#prepUnended.set(p.round, now - p.at);
+        } else if (event.kind === "failed") {
+          this.#prepAsked = null;
+        }
+      }
+      const r = this.#revealAsked;
+      if (r !== null && r.round === event.roundNumber) {
+        if (event.kind === "revealed") {
+          this.#revealAsked = null;
+          this.#revealLatency.record(now - r.at);
+        } else if (event.kind === "reveal-failed") {
+          this.#revealAsked = null;
+          this.#revealFailures += 1;
+        }
+      }
+    } catch {
+      // diagnostic bookkeeping only: never a scheduler fault
     }
   }
 
@@ -594,6 +728,7 @@ export class GlobalRoundScheduler {
   }
 
   #receive(event: SourceEvent): void {
+    this.#timeArrival(event); // P8-4 PERF closure: never throws
     try {
       if (!this.#accepts(event)) return discardEvent(event);
       this.#inbox.push(event);
@@ -645,9 +780,18 @@ export class GlobalRoundScheduler {
   #apply(effects: readonly CoreEffect[]): void {
     // In effect order: a `reveal` of the same step always precedes its `prepare` (core.ts).
     for (const effect of effects) {
-      if (effect.type === "prepare") this.#access!.request(effect.roundNumber);
-      else if (effect.type === "reveal") this.#access!.reveal(effect.roundNumber);
-      else if (effect.reason === "source-contract-violation" || effect.reason === "reveal-failed") {
+      if (effect.type === "prepare") {
+        // P8-4 PERF closure: the real instant the request is handed to the source.
+        this.#prepAsked = Object.freeze({ round: effect.roundNumber, at: hrtime() });
+        this.#prepRequests += 1;
+        this.#access!.request(effect.roundNumber);
+      } else if (effect.type === "reveal") {
+        this.#revealAsked = Object.freeze({ round: effect.roundNumber, at: hrtime() });
+        this.#access!.reveal(effect.roundNumber);
+      } else if (
+        effect.reason === "source-contract-violation" ||
+        effect.reason === "reveal-failed"
+      ) {
         void this.#source.terminate();
       }
     }

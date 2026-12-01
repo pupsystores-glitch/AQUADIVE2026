@@ -15,18 +15,18 @@
     },
     {
       "path": "server/src/authority/host.js",
-      "bytes": 18197,
-      "sha256": "a1188eba5ecd0e0a634430842c36c73a161196c1242163305bdb4d42483f1583"
+      "bytes": 22696,
+      "sha256": "a2405173c359b5d2db304e931b804814505115f5c57849f999e3f2ef229194e9"
     },
     {
       "path": "server/src/authority/launcher.js",
-      "bytes": 21255,
-      "sha256": "dc91dca26688025ddf731cabbee23566c9cb52112de31c9e4d01255d7dfbcad7"
+      "bytes": 21764,
+      "sha256": "10a461548c2d804878e5243af13a121e1b66d7d803940d181f280e4e6bff257c"
     },
     {
       "path": "server/src/authority/protocol.js",
-      "bytes": 28647,
-      "sha256": "3bcc6ad66e69599b48daa1bca19d80f6f494e3a7d936987931dd904fee6b5c2f"
+      "bytes": 34276,
+      "sha256": "61d189392c6ec9a2768cd1ac73295134e9c8fd3ac3b1c25ca5812276835fa77c"
     },
     {
       "path": "server/src/fairness.js",
@@ -145,8 +145,8 @@
     },
     {
       "path": "server/src/scheduler/clock.js",
-      "bytes": 4948,
-      "sha256": "e9a9c6148801f42121c269f05067f5bc635870697ee6ae0919abdf77bd257e21"
+      "bytes": 5308,
+      "sha256": "539ff02f4d72da4519fddeda72ed1f02b7e5934bdec2e676cd7a3cf5e93a0dfb"
     },
     {
       "path": "server/src/scheduler/core.js",
@@ -160,18 +160,18 @@
     },
     {
       "path": "server/src/scheduler/events.js",
-      "bytes": 8220,
-      "sha256": "4a2335872f1f3883e07f8bbab86eca1386cb9180fd92cc1019a099dd7939839b"
+      "bytes": 9048,
+      "sha256": "847eca576583091e4c05e13c7fe0f021abd59d4031f8c691533cf4355ec6f0aa"
     },
     {
       "path": "server/src/scheduler/lag-guard.js",
-      "bytes": 10827,
-      "sha256": "50d575d74725256f617825ecf14872b2d41febef50438a60ed504fc7d1123a79"
+      "bytes": 16148,
+      "sha256": "8490e03320599de1a7c4b2ec8e51612c8211dd4d85619d8e1c8f4a3bcc96c339"
     },
     {
       "path": "server/src/scheduler/scheduler.js",
-      "bytes": 29776,
-      "sha256": "72d10d241147346b8b28ab1ab08c6fd7988b6224d108a4024155484472352659"
+      "bytes": 35381,
+      "sha256": "ba70b6b9c63a0dc99bcb2065b9b44787970c39ceb3ba99bf20eb64167808d19b"
     },
     {
       "path": "server/src/scheduler/sealed.js",

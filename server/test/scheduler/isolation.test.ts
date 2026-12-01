@@ -213,6 +213,7 @@ describe("src/scheduler/ contents and imports", () => {
         "events",
         "lagAlerts",
         "lagStats",
+        "perfDiagnostics",
         "poll",
         "residency",
         "releasePending",

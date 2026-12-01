@@ -54,6 +54,141 @@ export const LAG_ALERT_CAPACITY = 256;
 
 const NS_PER_MS = 1_000_000;
 
+// ---- P8-4 PERF closure: full-run latency histograms ------------------------------------------
+//
+// A fixed-bucket histogram over EVERY sample of a run (the ring above keeps only the last 4,096,
+// so its p99 is not a full-run figure). DIAGNOSTIC ONLY: nothing reads it back (no outcome, RNG,
+// fairness, bet, cashout, suspension or alert depends on it); it is never an event, never in the
+// log or its digest. Layout `aquadive.latency-histogram.v1`, 2,801 buckets in microseconds, each
+// [lower, upper):
+//
+//   0 … 999      [10·i, 10·i + 10)                       0 – 10 ms at 10 µs
+//   1000 … 1899  [10,000 + 100·(i − 1000), … + 100)      10 – 100 ms at 100 µs
+//   1900 … 2799  [100,000 + 1000·(i − 1900), … + 1000)   100 ms – 1 s at 1 ms
+//   2800         [1,000,000, ∞)                          overflow
+//
+// A percentile is reported CONSERVATIVELY as the upper bound of the bucket holding the nearest-
+// rank sample (the true value is below it); in the overflow bucket it is the exact maximum rounded
+// up to whole µs. `count`, `minNs`, `maxNs` and `sumNs` are exact (sum saturates at 2^53 − 1).
+// Bounded memory (one Float64Array); `record` never throws (an invalid value is only counted).
+
+export const HISTOGRAM_LAYOUT = "aquadive.latency-histogram.v1";
+export const HISTOGRAM_BUCKETS = 2801;
+
+/** Bucket index of a whole-µs value (≥ 0). */
+const bucketOf = (us: number): number =>
+  us < 10_000
+    ? Math.floor(us / 10)
+    : us < 100_000
+      ? 1000 + Math.floor((us - 10_000) / 100)
+      : us < 1_000_000
+        ? 1900 + Math.floor((us - 100_000) / 1000)
+        : 2800;
+
+/** [lower, upper) of bucket `i` in µs (upper null for the overflow bucket). */
+export function histogramBucketBoundsUs(i: number): readonly [number, number | null] {
+  if (!Number.isSafeInteger(i) || i < 0 || i >= HISTOGRAM_BUCKETS) {
+    throw new SchedulerError("invalid-argument", "invalid-bucket");
+  }
+  if (i < 1000) return [10 * i, 10 * i + 10];
+  if (i < 1900) return [10_000 + 100 * (i - 1000), 10_000 + 100 * (i - 999)];
+  if (i < 2800) return [100_000 + 1000 * (i - 1900), 100_000 + 1000 * (i - 1899)];
+  return [1_000_000, null];
+}
+
+/** Exact counters and conservative percentiles of one full-run histogram. */
+export interface LatencySummary {
+  readonly count: number;
+  readonly minNs: number | null;
+  readonly maxNs: number | null;
+  readonly sumNs: number;
+  /** Upper bucket bounds (µs) of the nearest-rank samples; null when there is no sample. */
+  readonly p50Us: number | null;
+  readonly p95Us: number | null;
+  readonly p99Us: number | null;
+  readonly p999Us: number | null;
+  /** Values refused by `record` (not a whole ns ≥ 0); never thrown. */
+  readonly invalid: number;
+}
+
+/** Sparse buckets: [lowerUs, upperUs | null, count] for every non-empty bucket, ascending. */
+export type HistogramBuckets = readonly (readonly [number, number | null, number])[];
+
+export class LatencyHistogram {
+  readonly #counts = new Float64Array(HISTOGRAM_BUCKETS);
+  #count = 0;
+  #min = -1;
+  #max = -1;
+  #sum = 0;
+  #invalid = 0;
+
+  constructor() {
+    Object.freeze(this);
+  }
+
+  /** Records one latency in ns (bigint or whole number ≥ 0). Never throws. */
+  record(ns: unknown): void {
+    let v: number;
+    if (typeof ns === "bigint" && ns >= 0n) {
+      v = ns > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(ns);
+    } else if (typeof ns === "number" && Number.isSafeInteger(ns) && ns >= 0) {
+      v = ns;
+    } else {
+      this.#invalid += 1;
+      return;
+    }
+    this.#counts[bucketOf(Math.floor(v / 1000))]! += 1;
+    this.#count += 1;
+    if (this.#min < 0 || v < this.#min) this.#min = v;
+    if (v > this.#max) this.#max = v;
+    this.#sum = Math.min(Number.MAX_SAFE_INTEGER, this.#sum + v);
+  }
+
+  summary(): LatencySummary {
+    const n = this.#count;
+    const rank = (p: number): number | null => {
+      if (n === 0) return null;
+      const want = Math.min(n, Math.max(1, Math.ceil(p * n)));
+      let seen = 0;
+      for (let i = 0; i < HISTOGRAM_BUCKETS; i++) {
+        seen += this.#counts[i]!;
+        if (seen >= want) {
+          const upper = histogramBucketBoundsUs(i)[1];
+          return upper ?? Math.ceil(this.#max / 1000);
+        }
+      }
+      return Math.ceil(this.#max / 1000); // unreachable: the counts sum to n
+    };
+    return Object.freeze({
+      count: n,
+      minNs: n === 0 ? null : this.#min,
+      maxNs: n === 0 ? null : this.#max,
+      sumNs: this.#sum,
+      p50Us: rank(0.5),
+      p95Us: rank(0.95),
+      p99Us: rank(0.99),
+      p999Us: rank(0.999),
+      invalid: this.#invalid,
+    });
+  }
+
+  buckets(): HistogramBuckets {
+    const out: (readonly [number, number | null, number])[] = [];
+    for (let i = 0; i < HISTOGRAM_BUCKETS; i++) {
+      const c = this.#counts[i]!;
+      if (c > 0) {
+        const [lo, hi] = histogramBucketBoundsUs(i);
+        out.push(Object.freeze([lo, hi, c] as const));
+      }
+    }
+    return Object.freeze(out);
+  }
+
+  toJSON(): { histogram: string; count: number } {
+    return { histogram: HISTOGRAM_LAYOUT, count: this.#count };
+  }
+}
+
 /** P8-4c-2 (docs/09 §10.3): one diagnostic audit record of an LG-1 breach. NOT a public event. */
 export interface LagAlert {
   /** 1, 2, 3, … for every alert ever recorded (continues after drops). */
@@ -99,6 +234,8 @@ const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 export class LagGuard {
   readonly thresholdNs: number;
   readonly #ring = new Float64Array(LAG_SAMPLE_CAPACITY);
+  /** P8-4 PERF closure: every sample of the run (full-run percentiles; diagnostic only). */
+  readonly #histogram = new LatencyHistogram();
   #total = 0;
   #max = -1;
   #breaches = 0;
@@ -136,6 +273,7 @@ export class LagGuard {
     }
     const ns = lagNs > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(lagNs);
     this.#ring[this.#total % LAG_SAMPLE_CAPACITY] = ns;
+    this.#histogram.record(ns);
     this.#total += 1;
     if (ns > this.#max) this.#max = ns;
     const breach = ns > this.thresholdNs;
@@ -258,6 +396,16 @@ export class LagGuard {
     });
   }
 
+  /** P8-4 PERF closure: the full-run lag histogram's summary (every sample; read-only). */
+  histogramSummary(): LatencySummary {
+    return this.#histogram.summary();
+  }
+
+  /** P8-4 PERF closure: the full-run lag histogram's non-empty buckets (read-only). */
+  histogramBuckets(): HistogramBuckets {
+    return this.#histogram.buckets();
+  }
+
   toJSON(): { lagGuard: string; samples: number; breaches: number } {
     return { lagGuard: "LagGuard", samples: this.#total, breaches: this.#breaches };
   }
@@ -269,6 +417,8 @@ export class LagGuard {
 
 // R-1: nothing of this module can be replaced once it has loaded. The compiled build's CommonJS
 // exports object is frozen too (an ES module namespace, as under Vitest, is immutable already).
+Object.freeze(LatencyHistogram);
+Object.freeze(LatencyHistogram.prototype);
 Object.freeze(LagGuard);
 Object.freeze(LagGuard.prototype);
 if (typeof module === "object" && module !== null) Object.freeze(module.exports);

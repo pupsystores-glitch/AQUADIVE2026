@@ -113,6 +113,13 @@ export function createMonotonicClock(): MonotonicClock {
   });
 }
 
+/**
+ * P8-4 PERF closure: real monotonic time (ns) for the scheduler driver's DIAGNOSTIC latency
+ * figures only (scheduler.ts `perfDiagnostics`). It is never a scheduler clock: no tick, deadline,
+ * event, decision or outcome is derived from it. Bound once, as this module loads.
+ */
+export const diagnosticNowNs: () => bigint = process.hrtime.bigint;
+
 // R-1: nothing of this module can be replaced once it has loaded. The compiled build's CommonJS
 // exports object is frozen too (an ES module namespace, as under Vitest, is immutable already).
 Object.freeze(SimulatedClock);

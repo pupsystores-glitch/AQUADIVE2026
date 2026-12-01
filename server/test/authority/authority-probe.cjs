@@ -157,7 +157,7 @@ const rawAuthority = () => {
   return raw;
 };
 const START = (id, extra = {}) => ({
-  v: 2,
+  v: 3,
   id,
   op: "start",
   mode: "test",
@@ -174,10 +174,10 @@ const rawDrain = async (raw, firstId) => {
   let id = firstId;
   const events = [];
   for (;;) {
-    raw.send({ v: 2, id: id++, op: "snapshot" });
+    raw.send({ v: 3, id: id++, op: "snapshot" });
     const s = await raw.next();
     if (s.type !== "result") return { error: s, events };
-    raw.send({ v: 2, id: id++, op: "events", after: events.length, limit: 256 });
+    raw.send({ v: 3, id: id++, op: "events", after: events.length, limit: 256 });
     const e = await raw.next();
     if (e.type !== "result") return { error: e, events };
     events.push(...e.result.events);
@@ -558,14 +558,14 @@ const main = async () => {
       "not-json": frame(Buffer.from("{v:1}", "utf8")),
       array: frame(json([1, 2, 3])),
       whitespace: frame(Buffer.from('{"v": 2,"id":1,"op":"snapshot"}', "utf8")),
-      "duplicate-key": frame(Buffer.from('{"v":2,"id":1,"id":2,"op":"snapshot"}', "utf8")),
-      "escaped-key": frame(Buffer.from('{"v":2,"\\u0069d":1,"op":"snapshot"}', "utf8")),
+      "duplicate-key": frame(Buffer.from('{"v":3,"id":1,"id":2,"op":"snapshot"}', "utf8")),
+      "escaped-key": frame(Buffer.from('{"v":3,"\\u0069d":1,"op":"snapshot"}', "utf8")),
       version: frame(json({ v: 1, id: 1, op: "snapshot" })),
-      "id-zero": frame(json({ v: 2, id: 0, op: "snapshot" })),
-      "id-string": frame(json({ v: 2, id: "1", op: "snapshot" })),
-      "id-fraction": frame(json({ v: 2, id: 1.5, op: "snapshot" })),
-      "envelope-order": frame(json({ id: 1, v: 2, op: "snapshot" })),
-      "no-op": frame(json({ v: 2, id: 1 })),
+      "id-zero": frame(json({ v: 3, id: 0, op: "snapshot" })),
+      "id-string": frame(json({ v: 3, id: "1", op: "snapshot" })),
+      "id-fraction": frame(json({ v: 3, id: 1.5, op: "snapshot" })),
+      "envelope-order": frame(json({ id: 1, v: 3, op: "snapshot" })),
+      "no-op": frame(json({ v: 3, id: 1 })),
       "nul-bytes": frame(Buffer.alloc(16)),
     };
     const results = {};
@@ -603,18 +603,18 @@ const main = async () => {
       return f;
     };
     replies.push(await raw.next()); // ready
-    await ask({ v: 2, id: 1, op: "events", after: 0, limit: 10 }); // not-started
-    await ask({ v: 2, id: 2, op: "reveal", round: 1 }); // not-started
-    await ask({ v: 2, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
+    await ask({ v: 3, id: 1, op: "events", after: 0, limit: 10 }); // not-started
+    await ask({ v: 3, id: 2, op: "reveal", round: 1 }); // not-started
+    await ask({ v: 3, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
     await ask({ ...START(4), salt: "ab".repeat(32) }); // invalid-arguments (extra key)
     await ask(START(5, { clock: "replay", chain: "random" })); // refused: replay needs vectors
     await ask(START(5)); // id-not-increasing (duplicate id)
     const started = await ask(START(6));
     await ask(START(7)); // already-started
-    await ask({ v: 2, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
+    await ask({ v: 3, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
     const drained = await rawDrain(raw, 9);
     // The ninth rejection is fatal.
-    const fatalFrame = await ask({ v: 2, id: drained.nextId, op: "inspect" });
+    const fatalFrame = await ask({ v: 3, id: drained.nextId, op: "inspect" });
     const code = await raw.exited;
     return emit({
       replies,
@@ -631,7 +631,7 @@ const main = async () => {
     await raw.next();
     const frames = [
       START(1),
-      ...Array.from({ length: 9 }, (_, i) => ({ v: 2, id: i + 2, op: "snapshot" })),
+      ...Array.from({ length: 9 }, (_, i) => ({ v: 3, id: i + 2, op: "snapshot" })),
     ];
     const bufs = frames.map((o) => {
       const b = Buffer.from(JSON.stringify(o), "utf8");
@@ -728,6 +728,52 @@ const main = async () => {
       exit: relay.exit,
       later: await settle(relay.snapshot()),
     });
+  }
+
+  if (scenario === "diagnostics") {
+    // P8-4 PERF closure (IPC v3): `diagnostics` is refused before start and while the scheduler
+    // runs; after the halt (and the last release) every section parses and is consistent.
+    const relay = await AuthorityRelay.launch();
+    const r = { rejections: [] };
+    const reject = async (section) => {
+      const x = await settle(relay.diagnostics(section));
+      r.rejections.push(x.ok ? { ok: true } : x.error);
+    };
+    await reject("summary"); // not started
+    if (arg === "replay") {
+      await relay.start(replayOptions("A"));
+      r.drained = (await drain(relay)).snapshot.halted;
+      // The last round's reveal is released at its end + 60: wait for it (a read, no rejection).
+      const t0 = Date.now();
+      while ((await relay.reveal(8)).status !== "revealed") {
+        if (Date.now() - t0 > 60_000) throw new Error("no release");
+        await sleep(20);
+      }
+    } else {
+      await relay.start({
+        mode: "development",
+        chain: "random",
+        clock: "monotonic",
+        chainLength: 3,
+        vectorSalt: null,
+        eventCapacity: null,
+      });
+      await sleep(1500); // running: round 1 is in its betting window
+      await reject("summary"); // not halted
+      r.stopped = await relay.stop();
+    }
+    r.sections = {};
+    for (const section of ["summary", "lag", "prep", "reveal", "loop"]) {
+      const x = await settle(relay.diagnostics(section));
+      r.sections[section] = x.ok ? x.value : { error: x.error };
+    }
+    // A second summary after the first (read-only: the scheduler figures do not change).
+    const again = await settle(relay.diagnostics("summary"));
+    r.againLag = again.ok ? again.value.lag : again.error;
+    await relay.shutdown();
+    r.exit = relay.exit;
+    r.state = relay.state;
+    return emit(r);
   }
 
   if (scenario === "monotonic") {

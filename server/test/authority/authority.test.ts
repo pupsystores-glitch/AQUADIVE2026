@@ -393,7 +393,7 @@ describe("deterministic replay through the isolated Authority (vectors A / B unc
     expect(bytes.length).toBeGreaterThan(1000);
     expect(leaks(bytes)).toEqual([]);
     const frames = framesOf(r.captured);
-    expect(frames[0]).toEqual({ v: 2, type: "ready" });
+    expect(frames[0]).toEqual({ v: 3, type: "ready" });
     expect(new Set(frames.map((f) => f.type))).toEqual(new Set(["ready", "result"]));
     const roundIds = new Set(
       r.events.filter((e: Report) => e.roundId).map((e: Report) => e.roundId as string),
@@ -498,7 +498,7 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     expect(Object.keys(r.results)).toHaveLength(17);
     for (const [name, x] of Object.entries<Report>(r.results)) {
       expect(x.reply, name).toEqual({
-        v: 2,
+        v: 3,
         type: "fatal",
         code: expected[name] ?? "frame-invalid",
       });
@@ -528,13 +528,13 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     // The rejections changed nothing: the chain plays exactly the pinned vectors.
     expect(r.digest).toBe(PINNED_DIGEST.A);
     expect(outcomesOf(r.events)).toEqual(vectorOutcomes("A"));
-    expect(r.fatalFrame).toEqual({ v: 2, type: "fatal", code: "too-many-rejections" });
+    expect(r.fatalFrame).toEqual({ v: 3, type: "fatal", code: "too-many-rejections" });
     expect(r.code).toBe(68);
   });
 
   it("more commands queued than allowed is fatal (exit 68)", () => {
     const r = probe(dist, "overflow");
-    expect(r.replies).toEqual([{ v: 2, type: "fatal", code: "queue-overflow" }]);
+    expect(r.replies).toEqual([{ v: 3, type: "fatal", code: "queue-overflow" }]);
     expect(r.code).toBe(68);
   });
 });
@@ -652,7 +652,7 @@ describe("integrity (src/authority is protected: owner-approved Stage 1 expansio
         .map((f: Report) => f.path)
         .filter((p: string) => p.startsWith("server/src/authority/")),
     ).toEqual(AUTHORITY_FILES);
-    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 2, type: "ready" } });
+    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 3, type: "ready" } });
     expect(tool.verifyAgainstTrusted(dist)).toEqual([]);
   });
 
@@ -689,4 +689,78 @@ describe("integrity (src/authority is protected: owner-approved Stage 1 expansio
     expect(r.loaded).toBeGreaterThan(5);
     expect(r.authority).toEqual([]);
   });
+});
+
+// ---- P8-4 PERF closure: IPC v3 `diagnostics` through the real Authority process --------------
+
+describe("P8-4 PERF closure: post-halt diagnostics through the isolated Authority (IPC v3)", () => {
+  const summaryKeys = [
+    "state",
+    "tick",
+    "lag",
+    "prep",
+    "prepExcluded",
+    "reveal",
+    "revealFailures",
+    "loop",
+    "lagGuard",
+    "process",
+  ];
+  const bucketSum = (h: Report) => h.buckets.reduce((a: number, b: number[]) => a + b[2]!, 0);
+
+  it("replay (vector A): refused before start; after the halt and release every section parses", () => {
+    const r = probe(dist, "diagnostics", "replay");
+    expect(r.rejections).toEqual([
+      { name: "AuthorityError", code: "rejected", reason: "not-started" },
+    ]);
+    expect(r.drained).toMatchObject({ reason: "chain-exhausted", interruptedRound: null });
+    const s = r.sections.summary;
+    expect(Object.keys(s)).toEqual(summaryKeys);
+    expect(s.state).toBe("halted");
+    expect(s.prep.count).toBe(8); // every round ended; each preparation timed once
+    expect(s.prepExcluded).toBe(0);
+    expect(s.reveal.count).toBe(8);
+    expect(s.revealFailures).toBe(0);
+    expect(s.lag.count).toBeGreaterThan(7000); // one sample per replay tick
+    expect(s.loop.count).toBe(0); // replay drives no real-clock timer
+    expect(s.lagGuard).toMatchObject({ thresholdMs: 250, breaches: 0, alerts: 0 });
+    expect(s.process.rssBytes).toBeGreaterThan(0);
+    expect(s.process.maxRssKiB).toBeGreaterThan(0);
+    expect(s.process.cpuUserUs).toBeGreaterThan(0);
+    expect(s.process.eluUtilization).toBeLessThanOrEqual(1);
+    for (const [section, count] of [
+      ["lag", s.lag.count],
+      ["prep", 8],
+      ["reveal", 8],
+      ["loop", 0],
+    ] as const) {
+      expect(r.sections[section].layout).toBe("aquadive.latency-histogram.v1");
+      expect(bucketSum(r.sections[section])).toBe(count);
+    }
+    expect(r.againLag).toEqual(s.lag); // read-only
+    expect(r.exit).toEqual({ code: 0, signal: null });
+    // Nothing but aggregate numbers: no round number, id, seed, salt or script in any section.
+    const text = JSON.stringify(r.sections);
+    expect(text).not.toMatch(/[0-9a-f]{64}|roundId|seed|salt|script|round"/);
+  }, 240_000);
+
+  it("monotonic: refused while running; after an owner stop the interrupted round is not timed", () => {
+    const r = probe(dist, "diagnostics", "monotonic");
+    expect(r.rejections).toEqual([
+      { name: "AuthorityError", code: "rejected", reason: "not-started" },
+      { name: "AuthorityError", code: "rejected", reason: "not-halted" },
+    ]);
+    expect(r.stopped).toBe("halted");
+    const s = r.sections.summary;
+    expect(s.state).toBe("halted");
+    expect(s.prep.count).toBe(0); // round 1 was interrupted, round 2 prepared: neither ended
+    expect(s.prepExcluded).toBeGreaterThanOrEqual(1);
+    expect(s.lag.count).toBeGreaterThan(20);
+    expect(s.loop.count).toBeGreaterThan(20); // the real-clock poll timer ran
+    expect(s.process.polls).toBe(s.loop.count);
+    expect(bucketSum(r.sections.loop)).toBe(s.loop.count);
+    expect(bucketSum(r.sections.lag)).toBe(s.lag.count);
+    expect(r.sections.prep.buckets).toEqual([]);
+    expect(r.exit).toEqual({ code: 0, signal: null });
+  }, 240_000);
 });

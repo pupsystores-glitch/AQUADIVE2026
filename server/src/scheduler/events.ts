@@ -210,12 +210,24 @@ export class EventLog {
     return frozen;
   }
 
-  /** Retained events with seq > `afterSeq`, oldest first. */
+  /**
+   * Retained events with seq > `afterSeq`, oldest first.
+   *
+   * P8-4 PERF closure: O(returned events), not O(retained). The retained seqs are exactly the
+   * contiguous range total − size + 1 … total (append adds seq + 1; the ring drops the oldest),
+   * so the first slot to return is computed instead of scanned. Same result as the former filter
+   * `e.seq > afterSeq` for every numeric argument: NaN selects nothing, +Infinity nothing,
+   * −Infinity everything, a fraction x the seqs ≥ ⌊x⌋ + 1 (seqs are whole numbers).
+   */
   since(afterSeq: number = 0): readonly SchedulerEvent[] {
+    const after = Number(afterSeq);
     const out: SchedulerEvent[] = [];
-    for (let i = 0; i < this.#size; i++) {
-      const e = this.#ring[(this.#head + i) % this.capacity]!;
-      if (e.seq > afterSeq) out.push(e);
+    if (Number.isNaN(after)) return Object.freeze(out);
+    const first = this.#seq - this.#size + 1; // seq of the oldest retained event
+    // Offset of the first retained event with seq > after (clamped to 0 … size).
+    const skip = after < first ? 0 : Math.min(this.#size, Math.floor(after) - first + 1);
+    for (let i = skip; i < this.#size; i++) {
+      out.push(this.#ring[(this.#head + i) % this.capacity]!);
     }
     return Object.freeze(out);
   }
