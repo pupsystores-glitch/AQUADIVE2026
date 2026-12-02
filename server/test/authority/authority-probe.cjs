@@ -27,6 +27,8 @@
 //   monotonic               the real monotonic clock: round 1 opens and dives; owner stop
 //   integrity               start against a tampered build (exit 65, no ready)
 //   startup                 the compiled application loads no authority module
+//   start-refused           (OD-18.1 R2) a start the Authority rejects while staying alive; the
+//                           probe's fatal path must stop the Authority and exit (no 240 s hang)
 "use strict";
 const path = require("node:path");
 const fs = require("node:fs");
@@ -201,6 +203,24 @@ const main = async () => {
   }
 
   const { AuthorityRelay } = load("server/src/authority/launcher.js");
+
+  if (scenario === "start-refused") {
+    // The rejected-start path that hung the Linux run (runtime-known-answer-failed), reached
+    // without any engine change: the host refuses a replay clock outside the public test vectors
+    // and, by design, keeps the Authority alive. The rejection is NOT settled: it must reach the
+    // fatal path below, which has to stop the Authority child itself.
+    const relay = await AuthorityRelay.launch();
+    process.stderr.write(`${JSON.stringify({ authorityPid: relay.pid })}\n`);
+    await relay.start({
+      mode: "development",
+      chain: "random",
+      clock: "replay",
+      chainLength: 3,
+      vectorSalt: null,
+      eventCapacity: null,
+    });
+    throw new Error("start was not refused");
+  }
 
   if (scenario === "bad-worker-record") {
     const relay = await AuthorityRelay.launch();
@@ -823,6 +843,17 @@ const main = async () => {
 };
 
 main().catch((e) => {
-  process.stdout.write(JSON.stringify({ fatal: String((e && e.stack) || e), counters }));
+  // OD-18.1 R2: a failed scenario must not leave its Authority running (a rejected start keeps
+  // it alive by design, and its ref'd pipes would hold this process until the caller's timeout).
+  const reaped = spawned.filter(alive);
+  process.stdout.write(JSON.stringify({ fatal: String((e && e.stack) || e), counters, reaped }));
+  for (const pid of reaped) {
+    try {
+      process.kill(pid);
+    } catch {
+      // already gone
+    }
+  }
   process.exitCode = 1;
+  setTimeout(() => process.exit(1), 2_000).unref(); // bounded even if a pipe stays open
 });

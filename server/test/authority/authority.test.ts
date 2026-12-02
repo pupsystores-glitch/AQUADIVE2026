@@ -553,6 +553,30 @@ describe("fail closed on process loss or IPC failure; never restarted", () => {
     expect(r.spawnedLater).toBe(1);
   });
 
+  it("a probe failure stops its Authority and exits within a bounded time (OD-18.1 R2)", () => {
+    // Own spawnSync (not run(): that rejects `fatal`). Before R2 the fatal path left the
+    // rejected-but-alive Authority running and the probe lived until the outer timeout.
+    const t0 = Date.now();
+    const r = spawnSync(process.execPath, [PROBE, dist, "start-refused"], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    const elapsed = Date.now() - t0;
+    expect(r.error, "probe hung past its 30 s bound").toBeUndefined();
+    expect(r.status, r.stderr).toBe(1);
+    const report = JSON.parse(r.stdout);
+    expect(report.fatal).toMatch(/^AuthorityError: rejected: refused/);
+    const { authorityPid } = JSON.parse(r.stderr.split("\n")[0]!);
+    expect(Number.isInteger(authorityPid)).toBe(true);
+    expect(report.reaped).toEqual([authorityPid]);
+    const t1 = Date.now();
+    while (alive(authorityPid) && Date.now() - t1 < 2_000) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+    expect(alive(authorityPid)).toBe(false);
+    expect(elapsed).toBeLessThan(15_000);
+  }, 60_000);
+
   it("the command pipe closes (parent disconnect): the Authority exits 66", () => {
     const r = probe(dist, "close-pipe");
     expect(r).toMatchObject({ started: "result", code: 66, alive: false });
