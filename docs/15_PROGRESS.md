@@ -32,7 +32,19 @@
 - **Summary:** bounded (256-entry) pull-only `lag-alert` diagnostics recorded after the LG-1 suspension; an explicit live-record = precompute gate (`record` A / B through the real driver and worker, `record-dev` over 1,000 real rounds) with test-only multiplier-series pins A `845da111…` / B `72f2a424…`; the benchmark harness `server/scripts/bench-p8-4.mjs`. Stage A was accepted with conditions by an independent audit; Stage A.1 met C-1 … C-5 (tests and documentation only). Stage B installed the trusted manifest `02e0be24d93fca52aa9a4d8815083311aca4ff9bd5e229fc210dcae68bfa959b` (46 files, replacing `884e102b…`; bundle `2d1e5bf8…` unchanged) and updated the E0 pin, with the two-line E0 header comment as an owner-accepted documentation-only deviation. No public event or protocol change; Classic engine unchanged.
 - **Files modified:** eleven Stage B paths (`server/src/scheduler/{lag-guard,scheduler}.ts`, six server test files and probes, `server/scripts/bench-p8-4.mjs`, `server/integrity/engine-manifest.json`, the E0 pin); documentation `server/README.md` §20 – §22, docs 04 / 09 (§6.1, §26.3, §48 – §51) / 14 / 15 / 16.
 - **Verification (Stage B, battery):** all 16 gates passed; server Vitest 1,092 passed, 0 failed, 5 todo; root Vitest 2,693 passed, 0 failed (`--maxWorkers=6`); 149 SHA-256 evidence entries outside the repository. Not run: Linux, Node 22, full-project ESLint, client production build, physical devices, the benchmark.
-- **Risks:** **D7 NOT VERIFIED**; precompute PROVISIONAL; **P8-4 INCOMPLETE**; Authority Stage 2 OPEN; P8-5 BLOCKED; D10 / OD-11, network idempotency, wallet / ledger, Linux / Node 22 and operational monitoring open (docs/09 §50). Not production-ready; play money only. Stage B is uncommitted and not pushed on `0442835`.
+- **Risks:** **D7 NOT VERIFIED**; precompute PROVISIONAL; **P8-4 INCOMPLETE**; Authority Stage 2 OPEN; P8-5 BLOCKED; D10 / OD-11, network idempotency, wallet / ledger, Linux / Node 22 and operational monitoring open (docs/09 §50). Not production-ready; play money only. At acceptance Stage B was uncommitted and not pushed on `0442835` (committed later as `32c13b4`; next entry). _(Until 2026-12-01, P8-4d-0, the last sentence read: "Stage B is uncommitted and not pushed on `0442835`.")_
+
+**2026-12-01 · P8-4c-2 Git checkpoint (recorded by P8-4d-0).**
+
+- **Summary:** P8-4c-2 was committed as `32c13b4f3db0dc14e2a104480dd124aa4ff9a553` (parent `0442835`, 17 paths: the eleven Stage B paths and the six reconciliation documents; the nine I-07 / Q14 files excluded) and pushed to `origin/develop` as a fast-forward. Trusted manifest `02e0be24…` and the E0 pin unchanged by the commit; engine bundle `2d1e5bf8…` unchanged. A Git bundle of the repository is kept with the checkpoint evidence outside the repository.
+
+**2026-12-01 · P8-4d-0 P8-4 closeout decision record (documentation only; PROPOSED — OWNER APPROVAL PENDING).**
+
+- **Task ID:** P8-4d-0. **Date:** 2026-12-01.
+- **Summary:** after the read-only P8-4 closeout readiness audit (accepted by the owner as a planning basis), a decision record in docs/09 §52: the P8-4 exit-criteria matrix (§29), proposals PERF-1 … PERF-4, SCOPE-1, SCOPE-2, ALERT-1, LG-1, NAMING-1 and GATE-1 with the GATE-1 coverage criteria (a) – (f), an owner approval checklist, and the conditional packages P8-4d-1 / P8-4d-2 with entry criteria. **No proposal is ratified; neither package is authorized.**
+- **Files modified:** docs 04 / 09 (§48 – §51 notes, new §52) / 14 / 15 / 16; `server/README.md` (§20 – §22 notes, new §23). No source, test, manifest, E0 pin or dependency change.
+- **Verification:** baseline `32c13b4` = `origin/develop`, index empty, manifest `02e0be24…`, engine `2d1e5bf8…`, nine I-07 / Q14 files byte-identical to their sealed backups before and after; `git diff --check` clean. Evidence outside the repository.
+- **Risks:** P8-4 INCOMPLETE (tick lag p99 < 10 ms idle not verified; live record = precompute sign-off pending; precompute provisional); Authority Stage 2 OPEN; P8-5 BLOCKED. Phase 7 In Progress under D-1; Endless V2 deferred under D-0; play money only.
 
 This document tracks the evolution of the AQUADIVE project.
 

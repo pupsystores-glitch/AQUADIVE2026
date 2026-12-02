@@ -2303,7 +2303,7 @@ The worker's own closure check ignores modules outside the build root, so a prel
 
 ## 48. P8-4b-3 secure round reveal (offline development only, 2026-11-28 to 2026-11-30)
 
-_Historical record: this section describes P8-4b-3 as accepted on 2026-11-30. Since P8-4c-1 Stage B (2026-11-30), the installed trusted manifest is `884e102b…` (46 files), which replaced `072e17a6…` (§49)._ _Git checkpoint (recorded 2026-12-01): P8-4b-3 was committed as `31a5fcd` on 2026-11-30 and pushed to `origin/develop`. Since P8-4c-2 Stage B (2026-12-01, uncommitted) the installed trusted manifest is `02e0be24…` (§50)._
+_Historical record: this section describes P8-4b-3 as accepted on 2026-11-30. Since P8-4c-1 Stage B (2026-11-30), the installed trusted manifest is `884e102b…` (46 files), which replaced `072e17a6…` (§49)._ _Git checkpoint (recorded 2026-12-01): P8-4b-3 was committed as `31a5fcd` on 2026-11-30 and pushed to `origin/develop`. Since P8-4c-2 Stage B (2026-12-01; uncommitted at acceptance, then committed as `32c13b4` and pushed, §51.1) the installed trusted manifest is `02e0be24…` (§50)._
 
 The owner ratified RV-1 through RV-16 on baseline `9586441`. This Phase 8 exception covers local, play-money development and candidate verification. The isolated Authority owns the disclosure clock.
 
@@ -2336,7 +2336,7 @@ Operational details are in the server README §20. Phase 7 continues under TASK 
 
 ## 49. P8-4c-1 — offline synthetic betting, cashout timing and lag guard (Stage A, Stage A.1 and Stage B; 2026-11-30; offline development only)
 
-_Historical record: this section describes P8-4c-1 as accepted on 2026-11-30. Git checkpoint (recorded 2026-12-01): committed as `c19b3da` on 2026-11-30 and pushed to `origin/develop`. Since P8-4c-2 Stage B (2026-12-01, uncommitted) the installed trusted manifest is `02e0be24…` (46 files), which replaced `884e102b…` (§50). The "§10.3 lag alerts are not implemented" item under "Open after acceptance" is addressed in P8-4c-2 by pull-only diagnostic alerts only; alert routing, metrics and the §23 operational alerts remain open (§50)._
+_Historical record: this section describes P8-4c-1 as accepted on 2026-11-30. Git checkpoint (recorded 2026-12-01): committed as `c19b3da` on 2026-11-30 and pushed to `origin/develop`. Since P8-4c-2 Stage B (2026-12-01; uncommitted at acceptance, then committed as `32c13b4` and pushed, §51.1) the installed trusted manifest is `02e0be24…` (46 files), which replaced `884e102b…` (§50). The "§10.3 lag alerts are not implemented" item under "Open after acceptance" is addressed in P8-4c-2 by pull-only diagnostic alerts only; alert routing, metrics and the §23 operational alerts remain open (§50)._
 
 **Status (2026-11-30).** **Stage A, Stage A.1 and Stage B: ACCEPTED BY THE OWNER FOR OFFLINE LOCAL DEVELOPMENT ONLY.** Stage A was accepted with conditions after the independent acceptance audit; Stage A.1 (tests and documentation only) met those conditions; Stage B installed the trusted 46-file manifest `884e102bb51e0edef707cd07f6aa353fffba95905c1872561dc2865e6509e146`, which replaces `072e17a6…` (§48), and updated the E0 pin. The Classic engine is unchanged. Not production-ready; play money only; no wallet, ledger, persistence, settlement, networking or live player commands; not wired to the Authority protocol, the gateway or live gameplay. At acceptance the work was uncommitted on `31a5fcd`; a Git checkpoint needs separate owner authorization. **P8-4 is not complete** ("Open after acceptance", below). _(Until 2026-11-30 this read: "Stage A implemented on `31a5fcd` and accepted with conditions for offline local development (owner, 2026-11-30, after the independent acceptance audit); Stage A.1 remediation (tests and documentation only) awaiting owner review; uncommitted; candidate manifest not installed.")_
 
@@ -2366,6 +2366,8 @@ _Historical record: this section describes P8-4c-1 as accepted on 2026-11-30. Gi
 Operational details are in the server README §21. Phase 7 stays **IN PROGRESS** under D-1 (final QA deferred, not waived; docs/04); Endless V2 stays deferred under D-0; AQUADIVE stays **play-money only**.
 
 ## 50. P8-4c-2 — lag alerts, live-record verification and P8-4 benchmark harness (Stage A, Stage A.1 and Stage B; 2026-11-30 to 2026-12-01; offline development only)
+
+_Historical record: this section describes P8-4c-2 as accepted on 2026-12-01. Git checkpoint (recorded 2026-12-01, P8-4d-0): committed as `32c13b4f3db0dc14e2a104480dd124aa4ff9a553` on 2026-12-01 and pushed to `origin/develop` (§51.1). The "NOT committed and NOT pushed" wording below was true at acceptance and is kept. The P8-4 closeout decision record is §52._
 
 **Status (2026-12-01).** **Stage A and Stage A.1: completed, independently audited and accepted. Stage B: installed locally, acceptance-ready and ACCEPTED BY THE OWNER FOR OFFLINE LOCAL DEVELOPMENT ONLY (2026-12-01). Stage B is NOT committed and NOT pushed:** its eleven paths are uncommitted in the working tree on `0442835`, and a Git checkpoint needs separate owner authorization. Stage B installed the trusted 46-file manifest `02e0be24d93fca52aa9a4d8815083311aca4ff9bd5e229fc210dcae68bfa959b`, which replaces `884e102b…` (§49), and updated the E0 pin. The Classic engine is unchanged. Not production-ready; play money only; no network activation; nothing new is reachable from the Authority protocol, the gateway or live gameplay. **P8-4 is not complete** ("Open after acceptance", below).
 
@@ -2399,8 +2401,10 @@ Operational details are in the server README §22. Phase 7 stays **IN PROGRESS**
 |---|---|---|---|
 | P8-4b-3 (§48) | `31a5fcd` | Committed 2026-11-30; pushed to `origin/develop` | `072e17a6…` (44) |
 | P8-4c-1 (§49) | `c19b3da` | Committed and pushed 2026-11-30 | `884e102b…` (46) |
-| Lovable cleanup, owner labels "L-1" / "L-2" (§26.3) | `0442835` | Committed and pushed 2026-11-30 (current `HEAD` = `origin/develop`) | `884e102b…` (no server change) |
-| P8-4c-2 (§50) | — | Stage B installed in the working tree; **not committed, not pushed** | `02e0be24…` installed locally |
+| Lovable cleanup, owner labels "L-1" / "L-2" (§26.3) | `0442835` | Committed and pushed 2026-11-30 | `884e102b…` (no server change) |
+| P8-4c-2 (§50) | `32c13b4` | Committed and pushed 2026-12-01 (current `HEAD` = `origin/develop`); the nine I-07 / Q14 files were excluded | `02e0be24…` (46) |
+
+_Until 2026-12-01 (P8-4d-0) the last two rows read: "`0442835` … Committed and pushed 2026-11-30 (current `HEAD` = `origin/develop`)" and "P8-4c-2 (§50) | — | Stage B installed in the working tree; **not committed, not pushed** | `02e0be24…` installed locally". Full commit id of P8-4c-2: `32c13b4f3db0dc14e2a104480dd124aa4ff9a553` (parent `0442835`, tree `b69331bc…`)._
 
 ### 51.2 Colliding labels
 
@@ -2417,5 +2421,80 @@ Labels are kept as each record used them; none is redefined.
 ### 51.3 Lovable status: code independence versus hosting and GitHub verification
 
 **Verified (repository):** no Lovable dependency, registry, hook or build plugin remains; the build uses an explicit `vite.config.ts`; every lock entry resolves from `registry.npmjs.org`; `server/` never had Lovable references. **Not verified / open:** the frontend host, Nitro target and CI (§26.3 L-4; the preset is still `cloudflare-module`); the Lovable disconnection and the GitHub App revocation are **owner-reported only**, and GitHub App permissions and webhooks are not independently verified (§26.3 L-5); the runtime advisories and the LAN-exposed development server bindings recorded at L-1 must be resolved before any public deployment. No hosting or deployment is authorized.
+
+## 52. P8-4d-0 — P8-4 closeout decision record (documentation only, 2026-12-01; PROPOSED — OWNER APPROVAL PENDING)
+
+**Status.** The owner accepted the read-only P8-4 closeout readiness audit (2026-12-01, baseline `32c13b4`, verdict "blocked — owner decision") as a planning basis and authorized this documentation-only record. **The owner has not ratified any decision in this section.** Every ruling in §52.2 is **PROPOSED — OWNER APPROVAL PENDING** and binds nothing until the owner approves it explicitly. No source, test, manifest, E0 pin or dependency changed. **P8-4 = INCOMPLETE. Authority Stage 2 = OPEN (not authorized). P8-5 = BLOCKED.** Classic V1.0 stays **play-money only**; D-1 (Phase 7 final QA deferred, not waived) and D-0 (Endless V2 deferred) are unchanged.
+
+**Baseline (verified 2026-12-01).** `HEAD` = `origin/develop` = `32c13b4f3db0dc14e2a104480dd124aa4ff9a553`; trusted manifest `02e0be24d93fca52aa9a4d8815083311aca4ff9bd5e229fc210dcae68bfa959b` (46 files) with the matching E0 pin; Classic engine bundle `2d1e5bf8…741d` (38,938 B). Authority IPC v2 operations: `start`, `snapshot`, `events`, `reveal`, `stop`, `shutdown` (`server/src/authority/protocol.ts`); the Authority host has no lag measurement.
+
+### 52.1 P8-4 exit-criteria matrix (§29 P8-4)
+
+Categories: **ACC** = accepted offline implementation; **PROV** = provisional measurement; **UNV** = mandatory acceptance criterion not verified; **DEF** = explicitly deferred by an owner decision; **LATER** = belongs to a later milestone.
+
+| §29 P8-4 item | Requirement | Category | Evidence | Gap / proposal |
+|---|---|---|---|---|
+| 1 Goal | Global round loop runs continuously from seeds | ACC (offline) | §46 scheduler, §47 Authority host, §48 reveal | Not live, not networked |
+| 2 Dependencies | P8-2, P8-3 | ACC | §37, §38 – §40 | — |
+| 3 File scope | `server/src/round/…` | ACC | Realized as `server/src/{round,prep,scheduler,authority}` under the owner's split (§42 – §50) | Layout differs from the 2026-11-18 sketch; each section records its own scope |
+| 4 Contracts | §10, §11 receipt-tick rule with synthetic commands | ACC | §49 (OD-8 = L-0, C4 / F1 = ALLOW) | — |
+| 4 Contracts | Global bonus schedule (§15.3) | ACC timeline; DEF bonus-pick rules | SD-3 timeline ratified (§46); OD-9 deferred (§49) | SCOPE-1 |
+| 5a Acceptance | 10,000 consecutive rounds without drift | ACC (offline, synthetic core) | 10,000 synthetic rounds equal the reference model (§46); 1,000 real engine rounds, 1,072,762 ticks (`record-dev`, §50); 1,000 real rounds through the driver (§49) | Owner to confirm that synthetic 10,000 plus real 1,000 satisfies the item (§52.4) |
+| 5b Acceptance | Live record equals precompute | **UNV (sign-off)** | `record` A / B and `record-dev` (§50) | C-3 gaps; GATE-1 |
+| 5c Acceptance | Cashout timing at `terminalTick − 1`, `terminalTick`, `terminalTick + 1` | ACC | D − 1 / D / D + 1 tests (§49); boundary cashouts in the record gate (§50) | — |
+| 5d Acceptance | No engine file changed | ACC | Bundle `2d1e5bf8…` unchanged since E0; E0 pin | — |
+| 6 Security | Script never serialized or logged; no secret before disclosure | ACC (offline) | K6 (§42), sealed scripts and disclosure cursor (§46), reveal (§48) | SD-9 is not mitigated; it gates network activation (LATER), not offline P8-4 |
+| 7a Performance | Precompute < 50 ms | **PROV** | Worker end-to-end p95 ≈ 45 – 58 ms (battery, §44); main-thread `prepareScript` p95 8.72 ms (AC, §50) | No reference environment; main-thread figures are not the worker path; PERF-1, PERF-3, PERF-4 |
+| 7b Performance | Tick lag p99 < 10 ms idle | **UNV** | In-process model p99 15.69 ms, bounded by the ≈ 15.6 ms Windows timer quantum (§50) | Not observable in the Authority process without a protected change; PERF-1, PERF-2, PERF-4; P8-4d-1, P8-4d-2 |
+| 8 Rollback | Revert to skeleton | ACC | Each work package is an isolated commit | — |
+| 9 Owner decisions | OD-8 | ACC | L-0 (§49) | — |
+| 9 Owner decisions | OD-9 | **DEF** | Deferred (§49); the §31.3 register still reads "Blocks P8-4" | SCOPE-1 |
+| 9 Owner decisions | Timeline durations | ACC | SD-3 (§46) | — |
+| 10 Commit | One commit | ACC (split) | Replaced by the owner's work-package split; every package committed and pushed (§51.1) | — |
+
+**Not imported into P8-4 (no documented hard dependency).** Operational alert routing, metrics and the §23.5 "tick lag p99 > 50 ms" alert (P8-13); interrupted-round disposition D10 / OD-11 (P8-7, P8-11; §31.3); network / ledger idempotency §20.1 (P8-10); wallet, ledger and settlement (P8-7, P8-9, P8-10); Authority Stage 2, SD-9 mitigation, OD-5 and Zod S-1 (gates on network activation and P8-5; §46, §47); the §28 "max < 50 ms at target load" figure (load testing, P8-13); the P8-3a D7 HMAC gate (§38.1; see NAMING-1).
+
+### 52.2 Proposed rulings — PROPOSED — OWNER APPROVAL PENDING
+
+| ID | Proposed ruling | Basis | Effect if approved |
+|---|---|---|---|
+| **PERF-1** Reference environment | Linux x86-64, 2 vCPU, 4 GB RAM, Node.js 22.x at **≥ 22.18.0** (exact version recorded). Every run records: CPU model, kernel and distribution, the exact Node build (`process.versions`), power state or instance type, load level (idle or the PERF-3 load profile), measured timer resolution, iteration counts and the commit measured. Windows figures stay diagnostics | §28 (single node, 2 vCPU, 4 GB); §38.1 Node 22 floor 22.18.0; §47 `--permission` needs ≥ 22.13 | Turns §50's assertion "the formal test needs Linux" into a recorded decision. Chooses no provider; authorizes no installation or configuration. Whether the same environment serves the D7 HMAC gate is a separate decision |
+| **PERF-2** Measurement placement | Tick lag for P8-4 is measured **inside the actual Authority process** (§47) running the scheduler. The `bench-p8-4.mjs` in-process model is supplementary only | §50 C-5 (in-process model); IPC v2 has no lag operation | Requires a protected change (P8-4d-1): new manifest and E0 pin |
+| **PERF-3** Precompute criterion | Precompute = complete worker **end-to-end** preparation latency (scheduler request → verified, sealed script available to the scheduler, including worker derivation, transfer and verification) under a **production-representative scheduler load** profile written down and approved before the run. Main-thread `prepareScript` latency is not a substitute | §44 (worker p95 ≈ 45 – 58 ms); §50 C-5 | Defines what item 7a measures |
+| **PERF-4** Acceptance thresholds | Keep **precompute p95 < 50 ms** and **tick lag p99 < 10 ms idle** unchanged unless the owner explicitly changes them. Note: §28 and §29 state "< 50 ms" with no percentile; reading it as p95 is part of this proposal | §28, §29 item 7 | A failed reference run opens remediation; it does not relax the target |
+| **SCOPE-1** OD-9 | Defer the bonus-pick economic policy (hidden chest triple, default chest on expiry, per-player permutation) to **P8-10**, where §29 already lists OD-9. Condition: the chosen policy must fit the approved global scheduler (SD-3 timeline, global bonus phase on floor rounds, chests disclosed only when the pick window closes, §46) without changing RoundScript draws or chest derivation; otherwise P8-4 scope reopens | §15.3, §15.4; §29 P8-10; §31.3 OD-9 row; §49 | The §31.3 "Blocks P8-4" entry would read P8-10 (a later edit, not made here) |
+| **SCOPE-2** D10 / OD-11 | Keep the interrupted-round final disposition **open** for the persistence and recovery stages (P8-7, P8-11). No refund, void or settlement rule is invented; `interrupted` stays a bookkeeping state | §21.4, §31.3, §34.5, §49 | Not a P8-4 exit item |
+| **ALERT-1** Lag alerts | The pull-only internal diagnostics (`lagAlerts(afterSeq)`, `lagStats()`) are the P8-4 **offline** implementation of the §10.3 alert. Production monitoring (alert routing, metrics, the §23.5 alert, log redaction) is deferred to **P8-13** | §10.3, §23, §50 | Closes the §10.3 alert item for P8-4 scope only |
+| **LG-1** Threshold | Retain the configurable **250 ms** lag-suspension default (range 1 … 60,000 ms; exactly 250 ms is not a breach) as the P8-4 default, subject to explicit owner ratification of the value | §10.3 OD-default 250 ms; §49 | Behaviour unchanged; the value becomes owner-ratified |
+| **NAMING-1** Labels | "D7" means only the P8-3a HMAC performance decision (§38, §38.1: Class A p95 ≤ 5 ms, Class B p99 ≤ 20 ms). The §29 P8-4 item-7 gate (precompute and tick lag) is named **P8-4-PERF**. Neither requirement changes; earlier records that say "D7" for tick lag (§49, §50, docs/14, docs/16, server README §22) are kept as written and read as P8-4-PERF | §38, §51.2 | Removes the label conflation |
+| **GATE-1** Live record = precompute | **No sign-off now.** Existing evidence: `record` A / B (16 rounds, compiled driver and real worker, every-tick snapshot and full event log against an independent model, series pins A `845da111…` / B `72f2a424…`); `record-dev` 1,000 rounds (compiled core only); 10,000 synthetic rounds (§46); 308 Classic cashout checks (§49). C-3 gaps (§50) stand. Proposed minimum coverage in §52.3 | §29 item 5; §50 | Sign-off only after the §52.3 criteria pass, or after the owner records named exclusions |
+
+### 52.3 GATE-1 — proposed minimum coverage (PROPOSED — OWNER APPROVAL PENDING)
+
+Each criterion is independently testable; a pass means zero mismatches.
+
+- **(a) Real-worker scale.** The compiled driver with the real preparation worker runs at least 1,000 consecutive rounds of a development chain; after every tick the public snapshot, and at the end the event log, equal the independent reference model.
+- **(b) Catch-up equivalence.** Runs with forced stalls of several lengths (for example 2, 5, 60 and 239 ticks, including stalls that cross a round opening and a round end) produce the same event log as the every-tick run, and the snapshot after each catch-up equals the reference at its tick.
+- **(c) Receipt tie.** The same-instant receipt tie path (`#prevView`) is exercised inside the gate in crash and floor rounds; every decision equals the rule of §49.
+- **(d) Field scope.** The owner decides, field by field, whether creatures / world (OD-5), boost / worldY samples and bonus picks (OD-9) are in scope. In-scope fields get a per-tick comparison; excluded fields are named in the sign-off text.
+- **(e) Gate sensitivity.** Seeded single-field defects on the live path (one snapshot field, one event field, a one-ulp multiplier change as control S1) are each detected.
+- **(f) Reproducibility.** The gate passes on the PERF-1 environment and on the development machine with digests A / B and both series pins unchanged.
+
+Proposed sign-off text: "For every round and tick covered by (a) – (c), the live record equals the precomputed RoundScript in all in-scope fields, with zero mismatches; excluded fields: …".
+
+### 52.4 Owner approval checklist
+
+Approve, amend or reject each item separately: PERF-1, PERF-2, PERF-3 (including who approves the load profile), PERF-4 (including the p95 reading of "< 50 ms"), SCOPE-1, SCOPE-2, ALERT-1, LG-1 (the 250 ms value), NAMING-1, GATE-1 and criteria (a) – (f). Also decide: whether the 10,000 synthetic rounds plus 1,000 real rounds satisfy item 5a; whether the §31.3 OD-9 register line is updated after SCOPE-1; and whether P8-4 completion requires a P8-4d-2 pass (implied by PERF-4).
+
+### 52.5 Conditional future packages — NOT AUTHORIZED
+
+| Package | Purpose | Entry criteria (all required) | Exit criteria |
+|---|---|---|---|
+| **P8-4d-1** Authority-placement diagnostics and protected-manifest lifecycle | Make tick lag (and, under PERF-3, worker preparation latency) readable from the isolated Authority for offline measurement, for example through a read-only Authority IPC operation | PERF-2 and NAMING-1 approved; a design review showing the new data carries public numbers only and adds no timing channel beyond SD-9 as recorded; owner authorization for a protected change, an Authority IPC change (version impact stated) and a new manifest with the E0 pin; clean baseline with the nine I-07 / Q14 files preserved | Stage A candidate, independent audit and Stage B installation as in §48 – §50; no client protocol or public event change; vectors A / B unchanged; offline only |
+| **P8-4d-2** Reference-environment performance verification | Run the P8-4-PERF gate on the PERF-1 environment | PERF-1, PERF-3 and PERF-4 approved; P8-4d-1 accepted (or the owner records another placement under PERF-2); the environment provisioned under a separate authorization (the development machine has no Linux environment); the load profile and harness commit fixed in writing before the run | Precompute p95 (worker end-to-end) and idle tick-lag p99 with full environment metadata and raw data kept; pass or fail against PERF-4; owner acceptance. A failure opens remediation and changes no target |
+
+### 52.6 Unchanged by P8-4d-0
+
+No decision in §52.2 is ratified. P8-4 stays **INCOMPLETE**; Authority Stage 2 stays **OPEN**; P8-5 stays **BLOCKED** (OD-5, Stage 2, SD-9); D7 (§38.1) and P8-4-PERF stay **NOT VERIFIED**; precompute stays **PROVISIONAL**; OD-9 stays deferred and D10 / OD-11 open. Classic V1.0 stays play-money only; D-1 and D-0 are unchanged. Operational details: server README §23.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*
