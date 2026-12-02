@@ -88,9 +88,11 @@ import {
   LocalRoundAuthority,
   createMathRandomRng,
   type EngineCommand,
+  type EngineDriverSink,
   type Rng,
   type RoundAuthority,
 } from "@/engine";
+import { spectatorRuntime } from "@/ui/network-instance";
 import { DEFAULT_BET } from "@/game/constants";
 import { SceneRenderer, type RenderState, type RenderTime } from "@/rendering/scene-renderer";
 import { createAudioHost, type AudioHost, type AudioHostOptions } from "@/ui/audio-host";
@@ -285,6 +287,55 @@ export interface GameSession {
  */
 export function createGameSession(deps: GameSessionDeps): GameSession {
   const engine = new GameEngine({ authority: deps.authority, worldRng: deps.worldRng });
+  // The driver subscribes to nothing; constructing it before the stores changes no listener order.
+  const driver = new EngineDriver(engine);
+  const ui = assembleSession(
+    {
+      events: engine.events,
+      getPublicState: () => engine.getPublicState(),
+      attach: (sink) => driver.attach(sink),
+      detach: () => driver.detach(),
+      submit: (command) => engine.submit(command),
+    },
+    deps,
+    true,
+  );
+  return { ...ui, engine, driver };
+}
+
+/**
+ * OD-18.7: what drives a session — the local engine + EngineDriver, or the network spectator
+ * runtime (src/network/spectator-runtime.ts). Same event bus, public state and sink contract.
+ */
+export interface SessionRuntime {
+  readonly events: GameEngine["events"];
+  getPublicState(): ReturnType<GameEngine["getPublicState"]>;
+  attach(sink: EngineDriverSink): void;
+  detach(): void;
+  submit(command: EngineCommand): void;
+}
+
+/** The session deps that do not build an engine (renderer, stores, audio, diagnostics seams). */
+export type SessionUiDeps = Omit<GameSessionDeps, "authority" | "worldRng">;
+
+/** The session surface components use (everything but the engine and its driver). */
+export type UiSession = Omit<GameSession, "engine" | "driver">;
+
+/**
+ * OD-18.7: a Classic session driven by the network spectator runtime. The stores, renderer,
+ * audio and FX wiring are the local session's own (assembleSession); commands are dropped — the
+ * server is authoritative and spectator mode places no bet.
+ */
+export function createSpectatorSession(runtime: SessionRuntime, deps: SessionUiDeps): UiSession {
+  return assembleSession(runtime, deps, false);
+}
+
+function assembleSession(
+  runtime: SessionRuntime,
+  deps: SessionUiDeps,
+  acceptsCommands: boolean,
+): UiSession {
+  const engine = runtime;
   // Settlement subscribes first and for the session's lifetime (V1): its
   // listeners precede any component listener on every event, and nothing
   // ever unsubscribes them.
@@ -332,7 +383,10 @@ export function createGameSession(deps: GameSessionDeps): GameSession {
   /** The largest stake in flight for the other slot — what it may still debit. */
   const otherSlotReserve = (slot: PlaceBet["slot"]) =>
     inFlight.reduce((max, c) => (c.slot !== slot && c.amount > max ? c.amount : max), 0);
-  const driver = new EngineDriver(engine);
+  const driver = {
+    attach: (sink: EngineDriverSink) => runtime.attach(sink),
+    detach: () => runtime.detach(),
+  };
   const createRenderer =
     deps.createRenderer ?? ((canvas: HTMLCanvasElement) => new SceneRenderer(canvas));
   // A4b: sound settings (no storage read until restore) and the audio host,
@@ -370,12 +424,10 @@ export function createGameSession(deps: GameSessionDeps): GameSession {
   };
 
   return {
-    engine,
     wallet,
     notifications,
     round: round.store,
     betInputs,
-    driver,
     soundSettings,
     audio,
     dispose: () => audio.dispose(),
@@ -387,6 +439,7 @@ export function createGameSession(deps: GameSessionDeps): GameSession {
       };
     },
     submit: (command) => {
+      if (!acceptsCommands) return;
       if (command.type === "placeBet") {
         if (!BET_SLOTS.includes(command.slot)) return;
         // The other slot's stake in flight is already spent from this bet's point of view.
@@ -468,9 +521,18 @@ export function createGameSession(deps: GameSessionDeps): GameSession {
 // host runs through the diagnostics recorder's seams, which change no
 // behaviour (src/ui/audio-diagnostics.ts). Otherwise `audioDiagnostics` is
 // null and nothing changes.
-export const gameSession: GameSession = createGameSession({
-  authority: new LocalRoundAuthority(createMathRandomRng()),
-  worldRng: createMathRandomRng(),
+//
+// OD-18.7 (DEV only, off by default): with VITE_AQUADIVE_NET_DEV=1, `?net=spectate` and a loopback
+// page host, the same screen is driven by the loopback spectator runtime instead of the local
+// engine (src/ui/network-instance.ts). Otherwise nothing changes.
+const sessionUiDeps: SessionUiDeps = {
   diagnostics: import.meta.env.DEV,
   ...(audioDiagnostics ? { audio: audioDiagnostics.hostOptions } : {}),
-});
+};
+export const gameSession: UiSession = spectatorRuntime
+  ? createSpectatorSession(spectatorRuntime, sessionUiDeps)
+  : createGameSession({
+      authority: new LocalRoundAuthority(createMathRandomRng()),
+      worldRng: createMathRandomRng(),
+      ...sessionUiDeps,
+    });

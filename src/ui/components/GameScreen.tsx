@@ -41,6 +41,7 @@ import { CanvasStage } from "./CanvasStage";
 import { CrashBanner } from "./CrashBanner";
 import { ChestPicker } from "./ChestPicker";
 import { DevAudioDiagnostics } from "./DevAudioDiagnostics";
+import { DevNetworkBadge } from "./DevNetworkBadge";
 import { DevRejectionBanner } from "./DevRejectionBanner";
 import { HistoryStrip } from "./HistoryStrip";
 import { MultiplierOverlay } from "./MultiplierOverlay";
@@ -117,6 +118,9 @@ export default function GameScreen() {
 
         {/* IOS-AUDIO: temporary dev-only audio diagnostics (?audiodebug=1), portalled to <body> */}
         {import.meta.env.DEV && <DevAudioDiagnostics />}
+
+        {/* OD-18.7: dev-only loopback spectator badge (renders nothing unless the flag is on) */}
+        {import.meta.env.DEV && <DevNetworkBadge />}
       </div>
 
       {/* BOTTOM CONTROLS */}

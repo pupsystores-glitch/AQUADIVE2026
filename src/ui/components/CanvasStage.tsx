@@ -8,6 +8,7 @@
 // nothing re-renders it.
 
 import { useEffect, useRef } from "react";
+import { spectatorConfigError } from "@/ui/network-instance";
 import { gameSession } from "@/ui/session";
 
 export function CanvasStage() {
@@ -16,6 +17,9 @@ export function CanvasStage() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    // Malformed spectator URL (DEV only): show the error (DevNetworkBadge), never fall back to
+    // the local engine silently.
+    if (import.meta.env.DEV && spectatorConfigError !== null) return;
     return gameSession.attachCanvas(canvas);
   }, []);
 
