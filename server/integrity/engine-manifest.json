@@ -15,18 +15,18 @@
     },
     {
       "path": "server/src/authority/host.js",
-      "bytes": 22696,
-      "sha256": "a2405173c359b5d2db304e931b804814505115f5c57849f999e3f2ef229194e9"
+      "bytes": 23384,
+      "sha256": "ed5f66f6b05ef7b01808bb5e957a56dd9cd55ef92cf97bff5fdb80543d61a57d"
     },
     {
       "path": "server/src/authority/launcher.js",
-      "bytes": 21764,
-      "sha256": "10a461548c2d804878e5243af13a121e1b66d7d803940d181f280e4e6bff257c"
+      "bytes": 22112,
+      "sha256": "12845ef75af5ecf7822e6a5ae932e0e6a765d9fe989936a511867e95753b07a7"
     },
     {
       "path": "server/src/authority/protocol.js",
-      "bytes": 34276,
-      "sha256": "61d189392c6ec9a2768cd1ac73295134e9c8fd3ac3b1c25ca5812276835fa77c"
+      "bytes": 35113,
+      "sha256": "a98c3777077d1d88724f1bb98b2ec27c66de906592b5e45051d745a449db2a86"
     },
     {
       "path": "server/src/fairness.js",
@@ -150,8 +150,8 @@
     },
     {
       "path": "server/src/scheduler/core.js",
-      "bytes": 33861,
-      "sha256": "f658308d76ad86ffc587fce692d408909331ebe784c522e8d6217f5f60b179bc"
+      "bytes": 35307,
+      "sha256": "26cf7fee693005081224d17aae0813e5cb351e7816bb252497d2bc1f9bc42ae6"
     },
     {
       "path": "server/src/scheduler/disclosure.js",
@@ -170,8 +170,8 @@
     },
     {
       "path": "server/src/scheduler/scheduler.js",
-      "bytes": 35381,
-      "sha256": "ba70b6b9c63a0dc99bcb2065b9b44787970c39ceb3ba99bf20eb64167808d19b"
+      "bytes": 36342,
+      "sha256": "69f6cd7ade672ceae2fee491277e192af51e6fd6cad139ec1bd3ab75087387ed"
     },
     {
       "path": "server/src/scheduler/sealed.js",

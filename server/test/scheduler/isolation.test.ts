@@ -210,6 +210,7 @@ describe("src/scheduler/ contents and imports", () => {
         "close",
         "constructor",
         "digest",
+        "drain", // OD-18.10: planned drain; returns nothing
         "events",
         "lagAlerts",
         "lagStats",

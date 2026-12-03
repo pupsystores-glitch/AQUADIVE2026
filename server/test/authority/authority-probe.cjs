@@ -159,7 +159,7 @@ const rawAuthority = () => {
   return raw;
 };
 const START = (id, extra = {}) => ({
-  v: 3,
+  v: 4,
   id,
   op: "start",
   mode: "test",
@@ -176,10 +176,10 @@ const rawDrain = async (raw, firstId) => {
   let id = firstId;
   const events = [];
   for (;;) {
-    raw.send({ v: 3, id: id++, op: "snapshot" });
+    raw.send({ v: 4, id: id++, op: "snapshot" });
     const s = await raw.next();
     if (s.type !== "result") return { error: s, events };
-    raw.send({ v: 3, id: id++, op: "events", after: events.length, limit: 256 });
+    raw.send({ v: 4, id: id++, op: "events", after: events.length, limit: 256 });
     const e = await raw.next();
     if (e.type !== "result") return { error: e, events };
     events.push(...e.result.events);
@@ -578,14 +578,14 @@ const main = async () => {
       "not-json": frame(Buffer.from("{v:1}", "utf8")),
       array: frame(json([1, 2, 3])),
       whitespace: frame(Buffer.from('{"v": 2,"id":1,"op":"snapshot"}', "utf8")),
-      "duplicate-key": frame(Buffer.from('{"v":3,"id":1,"id":2,"op":"snapshot"}', "utf8")),
-      "escaped-key": frame(Buffer.from('{"v":3,"\\u0069d":1,"op":"snapshot"}', "utf8")),
+      "duplicate-key": frame(Buffer.from('{"v":4,"id":1,"id":2,"op":"snapshot"}', "utf8")),
+      "escaped-key": frame(Buffer.from('{"v":4,"\\u0069d":1,"op":"snapshot"}', "utf8")),
       version: frame(json({ v: 1, id: 1, op: "snapshot" })),
-      "id-zero": frame(json({ v: 3, id: 0, op: "snapshot" })),
-      "id-string": frame(json({ v: 3, id: "1", op: "snapshot" })),
-      "id-fraction": frame(json({ v: 3, id: 1.5, op: "snapshot" })),
-      "envelope-order": frame(json({ id: 1, v: 3, op: "snapshot" })),
-      "no-op": frame(json({ v: 3, id: 1 })),
+      "id-zero": frame(json({ v: 4, id: 0, op: "snapshot" })),
+      "id-string": frame(json({ v: 4, id: "1", op: "snapshot" })),
+      "id-fraction": frame(json({ v: 4, id: 1.5, op: "snapshot" })),
+      "envelope-order": frame(json({ id: 1, v: 4, op: "snapshot" })),
+      "no-op": frame(json({ v: 4, id: 1 })),
       "nul-bytes": frame(Buffer.alloc(16)),
     };
     const results = {};
@@ -623,18 +623,18 @@ const main = async () => {
       return f;
     };
     replies.push(await raw.next()); // ready
-    await ask({ v: 3, id: 1, op: "events", after: 0, limit: 10 }); // not-started
-    await ask({ v: 3, id: 2, op: "reveal", round: 1 }); // not-started
-    await ask({ v: 3, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
+    await ask({ v: 4, id: 1, op: "events", after: 0, limit: 10 }); // not-started
+    await ask({ v: 4, id: 2, op: "reveal", round: 1 }); // not-started
+    await ask({ v: 4, id: 3, op: "deliver", script: "00".repeat(64) }); // unknown-op
     await ask({ ...START(4), salt: "ab".repeat(32) }); // invalid-arguments (extra key)
     await ask(START(5, { clock: "replay", chain: "random" })); // refused: replay needs vectors
     await ask(START(5)); // id-not-increasing (duplicate id)
     const started = await ask(START(6));
     await ask(START(7)); // already-started
-    await ask({ v: 3, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
+    await ask({ v: 4, id: 8, op: "events", after: 1_000_000, limit: 10 }); // invalid-cursor
     const drained = await rawDrain(raw, 9);
     // The ninth rejection is fatal.
-    const fatalFrame = await ask({ v: 3, id: drained.nextId, op: "inspect" });
+    const fatalFrame = await ask({ v: 4, id: drained.nextId, op: "inspect" });
     const code = await raw.exited;
     return emit({
       replies,
@@ -651,7 +651,7 @@ const main = async () => {
     await raw.next();
     const frames = [
       START(1),
-      ...Array.from({ length: 9 }, (_, i) => ({ v: 3, id: i + 2, op: "snapshot" })),
+      ...Array.from({ length: 9 }, (_, i) => ({ v: 4, id: i + 2, op: "snapshot" })),
     ];
     const bufs = frames.map((o) => {
       const b = Buffer.from(JSON.stringify(o), "utf8");

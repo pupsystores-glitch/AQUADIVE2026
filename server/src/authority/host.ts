@@ -33,6 +33,10 @@
 // active round is interrupted), terminates the worker — its in-memory chain is gone — and exits
 // the process with a fixed code. Nothing is retried, restarted or resumed.
 //
+// OD-18.10 (IPC v4): `drain` hands the scheduler its planned drain at the tick just polled
+// (scheduler.ts `drain`); unlike `stop` the clock keeps driving the scheduler until the active
+// round has ended and its release tick has passed. Idempotent.
+//
 // P8-4 PERF closure (IPC v3; PERF-2: tick lag measured inside the Authority process): the
 // read-only `diagnostics` op answers ONLY once the scheduler is halted with no release pending
 // (otherwise `not-halted`; SD-9), with the scheduler's post-halt figures (scheduler.ts
@@ -259,6 +263,16 @@ export class AuthorityHost {
       }
       this.#stopLoop();
       return this.#result(c.id, "stop", { state: s.state });
+    }
+    // OD-18.10 (IPC v4): planned drain at the tick just polled. The clock loop keeps running (the
+    // active round must finish and its reveal be released: #driven). Idempotent.
+    if (c.op === "drain") {
+      try {
+        s.drain();
+      } catch {
+        // failed closed: halted
+      }
+      return this.#result(c.id, "drain", { state: s.state });
     }
     if (c.op !== "events") return this.#reject(c.id, "unknown-op");
     const snap = s.snapshot();

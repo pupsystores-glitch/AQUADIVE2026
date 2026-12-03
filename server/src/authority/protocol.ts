@@ -16,13 +16,14 @@
 // are refused; every object has exactly its fixed keys, in a fixed order (absent values are
 // `null`, never a missing key).
 //
-// Commands (application → Authority): { v: 3, id, op, …arguments of op, in ARGUMENT_KEYS order }
+// Commands (application → Authority): { v: 4, id, op, …arguments of op, in ARGUMENT_KEYS order }
 //
 //   start     mode, chain, clock, chainLength, vectorSalt, eventCapacity   (once per Authority)
 //   snapshot  —                                  the public snapshot at the current tick
 //   events    after, limit                       events with seq > after, oldest first (≤ limit)
 //   reveal    round                              P8-4b-3: round's reveal status (read-only)
 //   stop      —                                  owner stop (immediate halt)
+//   drain     —                                  OD-18.10: planned drain (graceful halt)
 //   shutdown  —                                  stop, close the worker, exit
 //   diagnostics section                          P8-4 PERF: post-halt performance figures (read-only)
 //
@@ -33,10 +34,10 @@
 //
 // Replies (Authority → application), keys in this order:
 //
-//   { v: 3, type: "ready" }                                    once, after the Authority's checks
-//   { v: 3, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
-//   { v: 3, type: "rejected", re: id, code, reason }           a refused command (no state change)
-//   { v: 3, type: "fatal", code }                              the Authority fails closed and exits
+//   { v: 4, type: "ready" }                                    once, after the Authority's checks
+//   { v: 4, type: "result", re: id, result: {…} }              per op, see RESULT_KEYS
+//   { v: 4, type: "rejected", re: id, code, reason }           a refused command (no state change)
+//   { v: 4, type: "fatal", code }                              the Authority fails closed and exits
 //
 // Version 2 (P8-4b-3, owner decisions RV-1 … RV-16; offline development only) adds the `reveal`
 // op; relay and Authority move in lockstep (one manifest), and any version-1 frame is a malformed
@@ -68,6 +69,14 @@
 //   lag | prep | reveal | loop   { layout: "aquadive.latency-histogram.v1", buckets:
 //               [[lowerUs, upperUs | null, count], …] }   (non-empty buckets, ascending)
 //
+// Version 4 (owner directive OD-18.10, Decision 1; offline / loopback development only) adds
+// the `drain` op (no arguments; result { state }): the scheduler stops ADMITTING at the tick the
+// command is processed, the active round plays to its normal end and its reveal is still
+// released, then the scheduler halts gracefully with reason `owner-drained` (scheduler core.ts
+// `drain`). It never interrupts a round, carries nothing, returns only the scheduler's public
+// state word, and is idempotent: a halting or halted scheduler is left exactly as it is (a second
+// drain emits no event). Any version-1, -2 or -3 frame is now fatal (`frame-invalid-version`).
+//
 // Failure classes. A malformed FRAME (length 0 or over the bound, invalid UTF-8, not canonical
 // JSON, wrong envelope, version or id) is fatal: the Authority halts the scheduler, terminates the
 // worker and exits — framing can no longer be trusted. A well-formed but invalid COMMAND (unknown
@@ -75,8 +84,8 @@
 // changes nothing; more than MAX_REJECTED_COMMANDS rejections, or more than MAX_QUEUED_COMMANDS
 // commands waiting, are fatal.
 
-/** 3 since the P8-4 PERF closure (the `diagnostics` op); a version-1 or -2 frame is fatal. */
-export const AUTHORITY_PROTOCOL_VERSION = 3;
+/** 4 since OD-18.10 (the `drain` op); a version-1, -2 or -3 frame is fatal. */
+export const AUTHORITY_PROTOCOL_VERSION = 4;
 /** Largest command frame body (bytes). The largest valid command is far below it. */
 export const MAX_COMMAND_BYTES = 1024;
 /** Largest reply frame body (bytes). */
@@ -330,7 +339,7 @@ const MAX_CHAIN_LENGTH = 65_536;
 // ---- Commands ---------------------------------------------------------------------------------
 
 export type AuthorityOp =
-  "start" | "snapshot" | "events" | "reveal" | "stop" | "shutdown" | "diagnostics";
+  "start" | "snapshot" | "events" | "reveal" | "stop" | "drain" | "shutdown" | "diagnostics";
 
 /** P8-4 PERF closure: the parts of a `diagnostics` answer. */
 export type DiagnosticsSection = "summary" | "lag" | "prep" | "reveal" | "loop";
@@ -348,6 +357,7 @@ export const ARGUMENT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = O
   events: Object.freeze(["after", "limit"]),
   reveal: Object.freeze(["round"]),
   stop: Object.freeze([]),
+  drain: Object.freeze([]),
   shutdown: Object.freeze([]),
   diagnostics: Object.freeze(["section"]),
 });
@@ -364,7 +374,7 @@ export interface StartArguments {
 
 export type AuthorityCommand =
   | ({ readonly id: number; readonly op: "start" } & StartArguments)
-  | { readonly id: number; readonly op: "snapshot" | "stop" | "shutdown" }
+  | { readonly id: number; readonly op: "snapshot" | "stop" | "drain" | "shutdown" }
   | { readonly id: number; readonly op: "events"; readonly after: number; readonly limit: number }
   | { readonly id: number; readonly op: "reveal"; readonly round: number }
   | { readonly id: number; readonly op: "diagnostics"; readonly section: DiagnosticsSection };
@@ -506,6 +516,7 @@ export const RESULT_KEYS: Readonly<Record<AuthorityOp, readonly string[]>> = Obj
   events: Object.freeze(["tick", "lastSeq", "events", "more"]),
   reveal: Object.freeze(["round", "status", "record"]),
   stop: Object.freeze(["state"]),
+  drain: Object.freeze(["state"]),
   shutdown: Object.freeze(["state"]),
   diagnostics: Object.freeze(["section", "data"]),
 });
@@ -719,6 +730,7 @@ function validResult(op: AuthorityOp, r: Record<string, unknown>): boolean {
           : r.record === null)
       );
     case "stop":
+    case "drain":
       return STATES.includes(r.state as string);
     case "shutdown":
       return r.state === "closed";

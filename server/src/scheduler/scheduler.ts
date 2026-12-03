@@ -75,6 +75,10 @@
 // caller, so its failure is contained (no unhandled rejection) and visible as the halt. A result
 // that settles after the halt is discarded unopened and changes nothing.
 //
+// Planned drain (OD-18.10): `drain()` hands the core's `drain` input (core.ts) to the core at its
+// last processed tick; the clock keeps driving the scheduler (poll) until the active round has
+// ended and its release tick has passed, exactly as after any graceful halt.
+//
 // Halts (core.ts): after a contract violation, a failed reveal or an internal error the source is
 // terminated at once; otherwise it is left as it is (after a graceful halt it still answers the
 // last ended round's reveal; its chain lives until `close()`). Nothing is restarted or retried.
@@ -490,6 +494,20 @@ export class GlobalRoundScheduler {
     }
     if (!this.#live() && !this.#revealLive()) return;
     this.#run(() => this.#core.stop()); // P8-4b-3: also cancels a reveal pending after a halt
+  }
+
+  /**
+   * OD-18.10 planned drain (core.ts `drain`): stop admitting at the last processed tick; the
+   * active round plays to its end and keeps its reveal; then a graceful halt (`owner-drained`).
+   * Like `stop`, it reads no clock (the caller polls first). Idempotent: a halting or halted
+   * scheduler is left exactly as it is (a pending reveal is never cancelled).
+   */
+  drain(): void {
+    if (!this.#broken && this.#core.state === "created") {
+      throw new SchedulerError("invalid-state", "not-started");
+    }
+    if (this.#broken || this.#core.state !== "running") return;
+    this.#run(() => this.#core.drain());
   }
 
   /** Owner shutdown: stops (if still running) and closes the source. */

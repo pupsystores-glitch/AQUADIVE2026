@@ -77,6 +77,8 @@ export type HaltReason =
   | "preparation-failed"
   | "source-contract-violation"
   | "owner-stopped"
+  /** OD-18.10: planned drain (graceful: the active round finishes and keeps its reveal). */
+  | "owner-drained"
   /** The injected clock threw, went backwards or gave an invalid reading (driver). */
   | "clock-failed"
   /** An unexpected error inside the driver or the core (fail closed; the source is stopped). */

@@ -523,23 +523,23 @@ describe("IPC v3: the `diagnostics` command and its strictly validated, bounded 
       protocol.PROCESS_KEYS.map((k) => [k, k === "eluUtilization" ? 0.25 : 7]),
     ),
   };
-  const reply = (result: object, v = 3) =>
+  const reply = (result: object, v = 4) =>
     protocol.parseReply(enc({ v, type: "result", re: 1, result }), "diagnostics");
 
   it("version 3; the command takes exactly one known section", () => {
-    expect(protocol.AUTHORITY_PROTOCOL_VERSION).toBe(3);
+    expect(protocol.AUTHORITY_PROTOCOL_VERSION).toBe(4); // OD-18.10: v4 (drain)
     expect(protocol.ARGUMENT_KEYS.diagnostics).toEqual(["section"]);
     for (const section of protocol.DIAGNOSTICS_SECTIONS) {
-      expect(protocol.parseCommand(enc({ v: 3, id: 4, op: "diagnostics", section }))).toEqual({
+      expect(protocol.parseCommand(enc({ v: 4, id: 4, op: "diagnostics", section }))).toEqual({
         ok: true,
         command: { id: 4, op: "diagnostics", section },
       });
     }
     for (const bad of [
-      { v: 3, id: 4, op: "diagnostics" },
-      { v: 3, id: 4, op: "diagnostics", section: "all" },
-      { v: 3, id: 4, op: "diagnostics", section: null },
-      { v: 3, id: 4, op: "diagnostics", section: "lag", round: 1 },
+      { v: 4, id: 4, op: "diagnostics" },
+      { v: 4, id: 4, op: "diagnostics", section: "all" },
+      { v: 4, id: 4, op: "diagnostics", section: null },
+      { v: 4, id: 4, op: "diagnostics", section: "lag", round: 1 },
     ]) {
       expect(protocol.parseCommand(enc(bad))).toEqual({
         ok: false,

@@ -358,6 +358,15 @@ export class AuthorityRelay {
     return (await this.#call({ op: "stop" })).state as string;
   }
 
+  /**
+   * OD-18.10 (IPC v4) planned drain: the Authority's scheduler stops admitting, finishes the
+   * active round (its reveal is still released) and halts gracefully. Idempotent. Returns the
+   * scheduler's state word (`halting` or `halted`).
+   */
+  async drain(): Promise<string> {
+    return (await this.#call({ op: "drain" })).state as string;
+  }
+
   /** Owner shutdown: the Authority stops, closes its worker and exits. */
   async shutdown(): Promise<void> {
     if (this.#state !== "ready") throw this.#unusable();

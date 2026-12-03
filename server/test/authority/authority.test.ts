@@ -393,7 +393,7 @@ describe("deterministic replay through the isolated Authority (vectors A / B unc
     expect(bytes.length).toBeGreaterThan(1000);
     expect(leaks(bytes)).toEqual([]);
     const frames = framesOf(r.captured);
-    expect(frames[0]).toEqual({ v: 3, type: "ready" });
+    expect(frames[0]).toEqual({ v: 4, type: "ready" });
     expect(new Set(frames.map((f) => f.type))).toEqual(new Set(["ready", "result"]));
     const roundIds = new Set(
       r.events.filter((e: Report) => e.roundId).map((e: Report) => e.roundId as string),
@@ -498,7 +498,7 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     expect(Object.keys(r.results)).toHaveLength(17);
     for (const [name, x] of Object.entries<Report>(r.results)) {
       expect(x.reply, name).toEqual({
-        v: 3,
+        v: 4,
         type: "fatal",
         code: expected[name] ?? "frame-invalid",
       });
@@ -528,13 +528,13 @@ describe("IPC validation: malformed frames, invalid and unauthorized commands", 
     // The rejections changed nothing: the chain plays exactly the pinned vectors.
     expect(r.digest).toBe(PINNED_DIGEST.A);
     expect(outcomesOf(r.events)).toEqual(vectorOutcomes("A"));
-    expect(r.fatalFrame).toEqual({ v: 3, type: "fatal", code: "too-many-rejections" });
+    expect(r.fatalFrame).toEqual({ v: 4, type: "fatal", code: "too-many-rejections" });
     expect(r.code).toBe(68);
   });
 
   it("more commands queued than allowed is fatal (exit 68)", () => {
     const r = probe(dist, "overflow");
-    expect(r.replies).toEqual([{ v: 3, type: "fatal", code: "queue-overflow" }]);
+    expect(r.replies).toEqual([{ v: 4, type: "fatal", code: "queue-overflow" }]);
     expect(r.code).toBe(68);
   });
 });
@@ -676,7 +676,7 @@ describe("integrity (src/authority is protected: owner-approved Stage 1 expansio
         .map((f: Report) => f.path)
         .filter((p: string) => p.startsWith("server/src/authority/")),
     ).toEqual(AUTHORITY_FILES);
-    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 3, type: "ready" } });
+    expect(probe(dist, "integrity")).toMatchObject({ first: { v: 4, type: "ready" } });
     expect(tool.verifyAgainstTrusted(dist)).toEqual([]);
   });
 

@@ -11,6 +11,7 @@
 //   deliver(sealed)     the requested round's sealed script arrived (now held)
 //   sourceFailed(kind)  the source reported a loss, a preparation failure or a contract breach
 //   stop()              owner stop: immediate halt
+//   drain()             OD-18.10 planned drain: graceful halt after the active round (below)
 //   fault(reason)       the driver failed closed (`clock-failed`, `internal-error`): immediate halt
 //
 // Outputs: public events (events.ts), a public snapshot, and effects for the driver — `prepare`
@@ -69,6 +70,17 @@
 //   halt).
 // - Held, admitted, requested, active, interrupted and unplayed rounds are never revealed.
 // - `reveal(round)` is a read-only lookup of public tick state; it never changes anything.
+//
+// Planned drain (owner directive OD-18.10; docs/09 §21.5). `drain()` enters the same HALTING
+// path as a missed deadline, with reason `owner-drained`, at the core's current tick: nothing is
+// admitted or opened any more (a requested, held or admitted next round is dropped, its seal
+// discarded unopened), the active round plays to its normal end and keeps its `deferred` reveal,
+// which is still released at its own release tick after the graceful halt. It never interrupts a
+// round. Applied on a tick BEFORE the active round's end tick E, the round that would open at E
+// never opens (halt at E); applied once E has been processed, the round opened at E is the active
+// one and plays fully. With no active round it halts at once. Idempotent: halting (any reason) or
+// halted, it emits nothing and changes nothing (in particular it never cancels a pending reveal,
+// unlike `stop`).
 //
 // RV-8 (offline only): the vault reveals under K8's preparation-time `completed` disposition; the
 // record carries no disposition. It must be replaced under D10 / OD-11 before any live use.
@@ -590,6 +602,16 @@ export class SchedulerCore {
     if (this.#state === "created") throw new SchedulerError("invalid-state", "created");
     if (this.#state !== "halted") this.#haltNow("owner-stopped");
     else this.#stopReveals(); // P8-4b-3: a reveal still pending after a graceful halt
+    return this.#flush();
+  }
+
+  /**
+   * OD-18.10 planned drain: stop admitting; the active round (if any) finishes, then a graceful
+   * halt `owner-drained` (see the file comment). Idempotent once halting or halted.
+   */
+  drain(): readonly CoreEffect[] {
+    if (this.#state === "created") throw new SchedulerError("invalid-state", "created");
+    if (this.#state === "running") this.#beginHalting("owner-drained");
     return this.#flush();
   }
 

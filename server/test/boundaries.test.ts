@@ -45,7 +45,9 @@ const BRIDGES = new Map([
   [FAIRNESS_BRIDGE, FAIRNESS_BARREL],
 ]);
 
-const RUNTIME_PACKAGES = ["fastify", "@fastify/websocket", "zod"];
+// P8-7 (OD-18.8): `pg` (node-postgres) for the persistence layer (docs/09 §6), imported only by
+// src/persistence/.
+const RUNTIME_PACKAGES = ["fastify", "@fastify/websocket", "zod", "pg"];
 
 const walk = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {
