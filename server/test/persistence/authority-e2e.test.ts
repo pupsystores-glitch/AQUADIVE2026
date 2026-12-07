@@ -8,8 +8,8 @@
 //   2. PAUSE: A's event loop is blocked past the lease TTL. B takes over (new epoch, recovery). A
 //      wakes up, publishes NOTHING more, and self-fences (exit 5). The database holds no write of A
 //      after B's acquisition.
-//   3. KILL: B is hard-killed (TerminateProcess on Windows). C takes over after expiry and recovers
-//      B's in-flight round as `interrupted` — never as completed, never revealed.
+//   3. KILL: B is hard-killed (SIGKILL; TerminateProcess on Windows). C takes over after expiry and
+//      recovers B's in-flight round as `interrupted` — never as completed, never revealed.
 //   4. DRAIN (OD-18.10, IPC v4 `drain`): C is asked to stop (debug command `drain`, sent twice): the
 //      Authority admits no further round, its open round completes and is revealed, NO opened round
 //      is interrupted (at most one admitted, never-opened round is withdrawn as `not-opened`), the
@@ -239,7 +239,9 @@ describePg(
         60_000,
         () => B.stderr(),
       );
-      B.proc.kill(); // TerminateProcess: no cleanup, no release
+      // Hard kill on every platform: no cleanup, no release. A plain kill() is SIGTERM on Linux,
+      // which the runner treats as a planned stop (drain: the open round completes, lease released).
+      B.proc.kill("SIGKILL"); // SIGKILL; TerminateProcess on Windows
       const killedAt = performance.now();
       const readyC = await C.next((l) => l.ready, 30_000);
       const recoveryMs = readyC.at - killedAt;
