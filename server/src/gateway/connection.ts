@@ -36,6 +36,17 @@
 // once; another process: within one sweep interval + one query, < 1 s).
 // Tickets are never logged.
 //
+// Privileged commands (R-10; request-policy.ts PRIVILEGE: bet.place, bet.cashout, bonus.pick and,
+// later, wallet operations). `onPrivilegedCommand` is the ONE entry point for them, and it runs
+// `authorizePrivileged()` first. The guard answers ok only for an open, authenticated connection
+// whose binding identity/bindings.ts reports "eligible" at that instant: the sweep is running and
+// the session was verified live by the store within the freshness bound (the ticket redemption
+// counts, stamped before it was sent). The connection's cached `identity` alone never authorizes
+// anything. No privileged handler exists before P8-9 / P8-10, so every such command is still
+// refused exactly as before (anonymous: auth-required; authenticated: server-busy); an
+// authenticated refusal because the session is not verified is logged with its reason. A future
+// handler belongs where `onPrivilegedCommand` says, and nowhere else.
+//
 // Frames over the size limit never reach step 1: `ws` (maxPayload) closes
 // them with 1009 itself. Frame contents are never logged; a decode failure's
 // `detail` (a schema path and issue kind, never input values) is.
@@ -51,11 +62,11 @@ import {
   type SessionServerMessageInput,
 } from "../protocol";
 import { CLOSE, CLOSE_HANDSHAKE_TIMEOUT_MS, type CloseCode } from "./close-codes";
-import type { BoundConnection } from "../identity/bindings";
+import type { BoundConnection, Eligibility, VerificationStamp } from "../identity/bindings";
 import type { AuthenticateOutcome, PlayerContext } from "../identity/port";
 import { answerHello } from "./handshake";
 import { monotonicNow, TokenBucket, type MonotonicClock } from "./rate-limit";
-import { REFUSALS, REFUSALS_AUTHENTICATED } from "./request-policy";
+import { isPrivilegedRequest, REFUSALS, REFUSALS_AUTHENTICATED } from "./request-policy";
 import { SOCKET_OPEN, type GatewaySocket } from "./socket";
 
 export type ConnectionPhase = "awaiting-hello" | "open" | "closing" | "closed";
@@ -66,10 +77,26 @@ export type AuthState = "anonymous" | "pending" | "authenticated";
 /** What a connection needs from identity (IdentityService + its SessionBindings). */
 export interface GatewayIdentity {
   redeemTicket(ticket: string, address: string): Promise<AuthenticateOutcome>;
-  /** False when the session was revoked in this process meanwhile (then nothing is bound). */
-  bind(sessionId: string, connection: BoundConnection): boolean;
+  /** R-10: the verification clocks now; taken before the redemption is sent. */
+  stamp(): VerificationStamp;
+  /**
+   * False when the session was revoked in this process meanwhile (then nothing is bound).
+   * `verifiedAt`: the stamp taken before the redemption that proved the session live.
+   */
+  bind(sessionId: string, connection: BoundConnection, verifiedAt: VerificationStamp): boolean;
   unbind(sessionId: string, connection: BoundConnection): void;
+  /** R-10: may this bound connection run a privileged command now (bindings.ts)? */
+  eligibility(sessionId: string, connection: BoundConnection): Eligibility;
 }
+
+/** The R-10 guard's answer (`GatewayConnection.authorizePrivileged`). */
+export type PrivilegeDecision =
+  | { readonly ok: true; readonly player: PlayerContext }
+  | {
+      readonly ok: false;
+      /** `closed`: not open; `anonymous`: no authenticated session; else bindings.ts. */
+      readonly reason: "closed" | "anonymous" | Exclude<Eligibility, "eligible">;
+    };
 
 /** Upper bound on one ticket redemption (a hung store must not leave the request unanswered). */
 export const AUTH_REDEEM_TIMEOUT_MS = 5000;
@@ -153,6 +180,34 @@ export class GatewayConnection implements BoundConnection {
   /** The authenticated player, or undefined (identity only: no balance, no limits). */
   get identity(): PlayerContext | undefined {
     return this.player;
+  }
+
+  /**
+   * R-10 guard: every privileged command (request-policy.ts PRIVILEGE) must call this first and
+   * run only on `ok`, using the player it returns. Evaluated afresh on every call.
+   */
+  authorizePrivileged(): PrivilegeDecision {
+    if (this.phase !== "open" || this.socket.readyState !== SOCKET_OPEN) {
+      return { ok: false, reason: "closed" };
+    }
+    const identity = this.options.identity;
+    const sessionId = this.boundSessionId;
+    const player = this.player;
+    if (
+      identity === undefined ||
+      this.auth !== "authenticated" ||
+      sessionId === undefined ||
+      player === undefined
+    ) {
+      return { ok: false, reason: "anonymous" };
+    }
+    let eligibility: Eligibility;
+    try {
+      eligibility = identity.eligibility(sessionId, this);
+    } catch {
+      eligibility = "stale"; // an indeterminate answer is a refusal
+    }
+    return eligibility === "eligible" ? { ok: true, player } : { ok: false, reason: eligibility };
   }
 
   /** identity/bindings.ts: the bound session was revoked, expired or idled out. */
@@ -264,12 +319,42 @@ export class GatewayConnection implements BoundConnection {
       this.onAuthResume(msg.id, msg.p.ticket, this.options.identity);
       return;
     }
+    if (isPrivilegedRequest(msg.t)) {
+      this.onPrivilegedCommand(msg);
+      return;
+    }
     const code =
       this.auth === "authenticated" && msg.t !== "auth.resume"
         ? REFUSALS_AUTHENTICATED[msg.t]
         : REFUSALS[msg.t];
     this.log.debug({ type: msg.t, code }, "request refused");
     this.sendError(code, msg.id);
+  }
+
+  /**
+   * R-10 enforcement point: the only path a privileged command takes. The guard runs first; a
+   * future handler (P8-9 / P8-10) goes in the `decision.ok` branch and nowhere else. Until then
+   * the command is refused with today's answer whatever the guard decides.
+   */
+  private onPrivilegedCommand(msg: ClientMessage): void {
+    if (msg.t === "hello" || msg.t === "auth.resume") return; // not privileged (request-policy)
+    const decision = this.authorizePrivileged();
+    if (decision.ok) {
+      // Eligible, but no handler exists yet: the command stays disabled (server-busy).
+      this.log.debug({ type: msg.t }, "privileged command refused: not available");
+      this.sendError(REFUSALS_AUTHENTICATED[msg.t], msg.id);
+      return;
+    }
+    if (decision.reason === "anonymous" || this.auth !== "authenticated") {
+      this.log.debug({ type: msg.t, code: REFUSALS[msg.t] }, "request refused");
+      this.sendError(REFUSALS[msg.t], msg.id);
+      return;
+    }
+    this.log.info(
+      { type: msg.t, reason: decision.reason },
+      "privileged command refused: session not verified",
+    );
+    this.sendError(REFUSALS_AUTHENTICATED[msg.t], msg.id);
   }
 
   private onAuthResume(requestId: string, ticket: string, identity: GatewayIdentity): void {
@@ -297,13 +382,15 @@ export class GatewayConnection implements BoundConnection {
       this.options.authTimeoutMs ?? AUTH_REDEEM_TIMEOUT_MS,
     );
     let pending: Promise<AuthenticateOutcome>;
+    let verifiedAt: VerificationStamp | undefined;
     try {
+      verifiedAt = identity.stamp(); // R-10: before the redemption is sent
       pending = identity.redeemTicket(ticket, this.options.address!);
     } catch (err) {
       pending = Promise.reject(err);
     }
     pending.then(
-      (outcome) => settle(() => this.onRedeemed(requestId, outcome, identity)),
+      (outcome) => settle(() => this.onRedeemed(requestId, outcome, identity, verifiedAt!)),
       (err: unknown) =>
         settle(() => {
           this.log.error(
@@ -319,6 +406,7 @@ export class GatewayConnection implements BoundConnection {
     requestId: string,
     outcome: AuthenticateOutcome,
     identity: GatewayIdentity,
+    verifiedAt: VerificationStamp,
   ): void {
     if (this.phase !== "open" || this.socket.readyState !== SOCKET_OPEN) {
       // The connection began closing while the ticket was redeemed (either side: a client's
@@ -333,7 +421,7 @@ export class GatewayConnection implements BoundConnection {
       this.close(CLOSE.RATE_LIMITED, "rate limited");
       return;
     }
-    if (outcome.kind !== "ok" || !identity.bind(outcome.session.sessionId, this)) {
+    if (outcome.kind !== "ok" || !identity.bind(outcome.session.sessionId, this, verifiedAt)) {
       this.log.info("auth.resume refused");
       this.auth = "anonymous";
       this.sendError("auth-failed", requestId);

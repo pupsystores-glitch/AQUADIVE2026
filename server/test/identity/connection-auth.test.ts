@@ -64,13 +64,15 @@ function harness(identity: Partial<GatewayIdentity>, authTimeoutMs?: number) {
   const calls = { bind: 0, unbind: 0 };
   const full: GatewayIdentity = {
     redeemTicket: identity.redeemTicket ?? (async () => ({ kind: "ok", session: SESSION })),
-    bind: (s, c) => {
+    stamp: identity.stamp ?? (() => ({ seq: 1, mono: 0, wall: 0 })),
+    bind: (s, c, v) => {
       calls.bind++;
-      return identity.bind ? identity.bind(s, c) : true;
+      return identity.bind ? identity.bind(s, c, v) : true;
     },
     unbind: () => {
       calls.unbind++;
     },
+    eligibility: identity.eligibility ?? (() => "eligible"),
   };
   const connection = new GatewayConnection({
     socket,
@@ -194,8 +196,10 @@ describe("GatewayConnection authentication (test double)", () => {
           onClosed: () => undefined,
           identity: {
             redeemTicket: async () => ({ kind: "refused" }),
+            stamp: () => ({ seq: 1, mono: 0, wall: 0 }),
             bind: () => true,
             unbind: () => undefined,
+            eligibility: () => "eligible",
           },
         }),
     ).toThrow(/remote address/);

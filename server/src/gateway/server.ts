@@ -53,8 +53,12 @@ export async function registerGateway(
       ? undefined
       : {
           redeemTicket: (ticket, address) => identity.redeemTicket(ticket, address),
-          bind: (sessionId, connection) => identity.bindings.bind(sessionId, connection),
+          stamp: () => identity.bindings.stamp(),
+          bind: (sessionId, connection, verifiedAt) =>
+            identity.bindings.bind(sessionId, connection, verifiedAt),
           unbind: (sessionId, connection) => identity.bindings.unbind(sessionId, connection),
+          eligibility: (sessionId, connection) =>
+            identity.bindings.eligibility(sessionId, connection),
         };
   const origins = new OriginPolicy(config.allowedOrigins);
   const registry = new ConnectionRegistry<GatewayConnection>(

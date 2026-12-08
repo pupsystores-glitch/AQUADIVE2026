@@ -22,6 +22,14 @@
 // stored, the same id may be resent. The registry has no dedicated "not
 // available" code; adding one would be a further protocol change (owner
 // decision). Resync is P8-5/P8-6.
+//
+// Privileged commands (R-10, PRIVILEGE): every request that changes a player's state (money,
+// bonus; wallet operations when they exist) is "privileged". The table is exhaustive over the
+// protocol's request types, so a new type does not compile until it is classified. The gateway
+// (connection.ts `onPrivilegedCommand`) runs `GatewayConnection.authorizePrivileged()` before any
+// privileged command, and a future handler (P8-9 / P8-10) may only run when that guard answers ok:
+// an authenticated connection whose session is not freshly verified is refused (fail closed).
+// Today no handler exists, so the answers above are unchanged whatever the guard decides.
 
 import type { ClientMessageType, ErrorCodeFor } from "../protocol";
 
@@ -36,6 +44,21 @@ export const REFUSALS: Readonly<Record<RefusedRequestType, ErrorCodeFor<"error">
   "sync.request": "server-busy",
   ping: "server-busy",
 };
+
+/** R-10: which requests change a player's state and therefore need a verified session. */
+export const PRIVILEGE: Readonly<Record<AuthenticatedRefusedType, "privileged" | "unprivileged">> =
+  {
+    "bet.place": "privileged",
+    "bet.cashout": "privileged",
+    "bonus.pick": "privileged",
+    "sync.request": "unprivileged",
+    ping: "unprivileged",
+  };
+
+/** True for a request type that must pass the R-10 guard before any handling. */
+export function isPrivilegedRequest(type: ClientMessageType): boolean {
+  return type !== "hello" && type !== "auth.resume" && PRIVILEGE[type] === "privileged";
+}
 
 export const REFUSALS_AUTHENTICATED: Readonly<
   Record<AuthenticatedRefusedType, ErrorCodeFor<"error">>

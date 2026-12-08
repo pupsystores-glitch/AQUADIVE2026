@@ -2,9 +2,10 @@
 // counted and logged with the error's name only; the timer survives the failure (and a failing
 // report); the first successful sweep afterwards closes whatever ended meanwhile.
 //
-// R-10 decides logging and counting only. Closing bound connections after repeated failures
-// (fail closed) is NOT decided (before money commands, P8-9): the "stays open while sweeps fail"
-// expectations below pin today's behaviour and change when that decision is made.
+// Closing bound connections after repeated failures is NOT decided: the "stays open while sweeps
+// fail" expectations below pin today's behaviour and change when that decision is made. R-10 makes
+// PRIVILEGED commands fail closed instead (no fresh verification → refused; the socket stays
+// open): revocation-fail-closed.test.ts.
 //
 // No database: the in-memory store (test/helpers) with its liveSessions query made to throw.
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -221,7 +222,8 @@ describe("N-1 in the app: a store outage during the sweep (real HTTP + WebSocket
     const queriesBefore = ctl.queries;
     await waitFor(() => app!.identity.bindings.sweepFailures >= 2, 3000);
     expect(ctl.queries - queriesBefore).toBeGreaterThanOrEqual(2);
-    // R-10: no fail-closed threshold is decided, so the socket is still open.
+    // No socket-closing threshold is decided, so the socket is still open (R-10 refuses only
+    // privileged commands meanwhile: revocation-fail-closed.test.ts).
     expect(client.socket.readyState).toBe(WebSocket.OPEN);
     expect(app.gateway.authenticatedCount()).toBe(1);
 

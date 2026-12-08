@@ -30,7 +30,7 @@
 
 import { isWellFormedSecret, newSecret, secretDigest, uuidv7 } from "./tokens";
 import { readSessionCookie, SESSION_COOKIE } from "./cookie";
-import { SessionBindings, type BindingsOptions } from "./bindings";
+import { SessionBindings, SweepOverdueError, type BindingsOptions } from "./bindings";
 import { AddressLimiter, WindowLimiter, type MonotonicMs, type WindowLimit } from "./limits";
 import type { AuthenticateOutcome, IdentityPort } from "./port";
 import type { IdentityStore } from "./store";
@@ -296,11 +296,21 @@ export class IdentityService implements IdentityPort {
   }
 
   /**
-   * A sweep failed (OD-18.18 N-1, R-10): log every failure with the error's name and the running
-   * count only (a driver's message can carry connection details; tokens never reach the sweep),
-   * then the caller's own `bindings.onSweepError`, if any. No connection is closed because of it.
+   * A sweep failed (OD-18.18 N-1): log every failure with the error's name and the running count
+   * only (a driver's message can carry connection details; tokens never reach the sweep), then
+   * the caller's own `bindings.onSweepError`, if any. No connection is closed because of it.
+   * A sweep still pending past the verification freshness bound (R-10) is logged once on its own
+   * line: privileged commands are refused (bindings.ts `eligibility`) until a sweep succeeds.
    */
   private sweepFailed(error: unknown, also: ((error: unknown) => void) | undefined): void {
+    if (error instanceof SweepOverdueError) {
+      this.log?.error(
+        { errName: error.name, overdueSweeps: this.bindings.overdueSweeps },
+        "identity session sweep overdue: privileged commands refused until a sweep succeeds",
+      );
+      also?.(error);
+      return;
+    }
     this.log?.error(
       {
         errName: error instanceof Error ? error.name : typeof error,
