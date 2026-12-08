@@ -1,0 +1,818 @@
+// P8-9b Stage A, Group A: PgLedgerStore control flow WITHOUT PostgreSQL. A scripted fake connection
+// answers the store's statements, so these tests prove the store's own decisions: statement order
+// (subject lock → lookup → player lock → lease fence → inserts), COMMIT only after an append and
+// sent alone, ROLLBACK otherwise, error classification (gate §3.10), indeterminate COMMIT, and
+// connection disposal. They are NOT database evidence: the database's behaviour (locks, triggers,
+// constraints) is proven only by pg-schema.test.ts and pg-store.test.ts on a real PostgreSQL.
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { betKey, digestOf, grantKey } from "../../src/ledger/keys";
+import { MAX_MINOR } from "../../src/ledger/money";
+import { stakeEntries } from "../../src/ledger/posting";
+import { LedgerStoreError, type LedgerScope } from "../../src/ledger/store";
+import type { PostingPlan } from "../../src/ledger/types";
+import {
+  classifyCommitError,
+  classifyStatementError,
+  PgLedgerStore,
+  subjectLockKey,
+  subjectOfKey,
+  type LedgerClient,
+  type LedgerPool,
+  type LedgerQueryResult,
+} from "../../src/persistence/ledger-store";
+import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
+
+const P = "0190a0b0-0000-7000-8000-000000000001";
+const B = "0190a0b0-0000-7000-8000-0000000000b1";
+const B2 = "0190a0b0-0000-7000-8000-0000000000b2";
+
+const pgError = (code?: string, message = "fake") =>
+  Object.assign(new Error(message), code === undefined ? {} : { code });
+
+type Reply = Partial<LedgerQueryResult> | Error;
+interface Rule {
+  readonly match: RegExp;
+  readonly reply: Reply | ((values: unknown[]) => Reply);
+  /** How many times the rule applies (default: always). */
+  times?: number;
+}
+
+/** A label per statement kind, so tests can assert the order. */
+function label(sql: string): string {
+  const s = sql.replace(/\s+/g, " ").trim();
+  if (/^BEGIN/.test(s)) return "begin";
+  if (s === "COMMIT") return "commit";
+  if (s === "ROLLBACK") return "rollback";
+  if (/pg_advisory_xact_lock/.test(s)) return "subject";
+  if (/FROM authority_lease/.test(s)) return "fence";
+  if (/^SELECT t\.seq/.test(s)) return "lookup";
+  if (/^SELECT id::text AS id, balance_minor/.test(s)) return "player-lock";
+  if (/^INSERT INTO ledger_accounts/.test(s)) return "account-insert";
+  if (/owner_kind <> 'player'/.test(s)) return "system";
+  if (/^INSERT INTO ledger_transactions/.test(s)) return "tx-insert";
+  if (/^INSERT INTO ledger_entries/.test(s)) return "entries";
+  if (/^UPDATE ledger_accounts/.test(s)) return "projection";
+  if (/^SELECT balance_minor/.test(s)) return "account-read";
+  return `other:${s.slice(0, 40)}`;
+}
+
+class FakeClient implements LedgerClient {
+  readonly log: string[] = [];
+  readonly sql: string[] = [];
+  readonly values: unknown[][] = [];
+  released: boolean | undefined = undefined;
+  releaseCount = 0;
+  private listeners: ((e: Error) => void)[] = [];
+  /** Player row: null = no account yet. */
+  account: { id: string; balance: bigint; seq: bigint } | null = null;
+  constructor(readonly rules: Rule[] = []) {}
+
+  async query(text: string, values: unknown[] = []): Promise<LedgerQueryResult> {
+    await Promise.resolve();
+    const name = label(text);
+    this.log.push(name);
+    this.sql.push(text);
+    this.values.push(values);
+    for (const rule of this.rules) {
+      if (!rule.match.test(name) || rule.times === 0) continue;
+      if (rule.times !== undefined) rule.times -= 1;
+      const reply = typeof rule.reply === "function" ? rule.reply(values) : rule.reply;
+      if (reply instanceof Error) throw reply;
+      return { rows: [], rowCount: 0, command: name.toUpperCase(), ...reply };
+    }
+    return this.defaultReply(name, values);
+  }
+
+  private defaultReply(name: string, values: unknown[]): LedgerQueryResult {
+    const ok = (rows: Record<string, unknown>[] = [], command = "SELECT") => ({
+      rows,
+      rowCount: rows.length,
+      command,
+    });
+    switch (name) {
+      case "begin":
+        return ok([], "BEGIN");
+      case "commit":
+        return ok([], "COMMIT");
+      case "rollback":
+        return ok([], "ROLLBACK");
+      case "player-lock":
+        return this.account === null
+          ? ok()
+          : ok([
+              {
+                id: this.account.id,
+                balance_minor: this.account.balance.toString(),
+                ledger_seq: this.account.seq.toString(),
+              },
+            ]);
+      case "account-insert":
+        this.account ??= { id: "7", balance: 0n, seq: 0n };
+        return ok([], "INSERT");
+      case "fence":
+        return ok([{ "?column?": 1 }]);
+      case "system":
+        return ok([
+          { owner_kind: "house", id: "1" },
+          { owner_kind: "escrow", id: "2" },
+          { owner_kind: "issuance", id: "3" },
+        ]);
+      case "tx-insert":
+        return ok([{ seq: "42" }], "INSERT");
+      case "entries": {
+        const n = (values[2] as unknown[]).length;
+        return { rows: [], rowCount: n, command: "INSERT" };
+      }
+      case "projection": {
+        const a = this.account!;
+        a.balance += BigInt(values[0] as string);
+        a.seq = BigInt(values[1] as string);
+        return ok(
+          [{ balance_minor: a.balance.toString(), ledger_seq: a.seq.toString() }],
+          "UPDATE",
+        );
+      }
+      case "account-read":
+        return this.account === null
+          ? ok()
+          : ok([
+              {
+                balance_minor: this.account.balance.toString(),
+                ledger_seq: this.account.seq.toString(),
+              },
+            ]);
+      default:
+        return ok();
+    }
+  }
+
+  release(destroy?: boolean): void {
+    this.releaseCount += 1;
+    this.released = destroy;
+  }
+  on(_event: "error", listener: (error: Error) => void): unknown {
+    this.listeners.push(listener);
+    return this;
+  }
+  off(_event: "error", listener: (error: Error) => void): unknown {
+    this.listeners = this.listeners.filter((l) => l !== listener);
+    return this;
+  }
+  emitError(): void {
+    for (const l of this.listeners) l(new Error("connection dropped"));
+  }
+  get listenerCount(): number {
+    return this.listeners.length;
+  }
+  get destroyed(): boolean {
+    return this.released === true;
+  }
+}
+
+class FakePool implements LedgerPool {
+  connectError: Error | null = null;
+  readonly clients: FakeClient[] = [];
+  constructor(private readonly make: () => FakeClient = () => new FakeClient()) {}
+  async connect(): Promise<LedgerClient> {
+    if (this.connectError !== null) throw this.connectError;
+    const c = this.make();
+    this.clients.push(c);
+    return c;
+  }
+  readError: Error | null = null;
+  readRows: Record<string, unknown>[] = [];
+  async query(): Promise<LedgerQueryResult> {
+    if (this.readError !== null) throw this.readError;
+    return { rows: this.readRows, rowCount: this.readRows.length, command: "SELECT" };
+  }
+}
+
+function setup(rules: Rule[] = [], account: FakeClient["account"] = null) {
+  const pool = new FakePool(() => {
+    const c = new FakeClient(rules.map((r) => ({ ...r })));
+    c.account = account === null ? null : { ...account };
+    return c;
+  });
+  const store = new PgLedgerStore(pool);
+  return { pool, store, wallet: new InternalLedgerWallet(store), last: () => pool.clients.at(-1)! };
+}
+
+const stakeCommand = (betId = B, stakeMinor = 300n) => ({
+  betId,
+  playerId: P,
+  currency: "AQC",
+  stakeMinor,
+  roundNumber: 9n,
+  authorityEpoch: 3n,
+});
+
+/** A committed transaction row as the lookup statement returns it. */
+function stakeRow(betId = B, stake = 300n) {
+  return {
+    seq: "40",
+    key: betKey("stake", betId),
+    digest: digestOf({
+      kind: "stake",
+      betId,
+      playerId: P,
+      currency: "AQC",
+      stakeMinor: stake,
+      roundNumber: 9n,
+    }),
+    kind: "stake",
+    player_id: P,
+    currency: "AQC",
+    bet_id: betId,
+    round_number: "9",
+    authority_epoch: "3",
+    amount_minor: stake.toString(),
+    stake_minor: stake.toString(),
+    entries: [
+      ["player", P, "AQC", (-stake).toString()],
+      ["escrow", null, "AQC", stake.toString()],
+    ],
+  };
+}
+
+describe("error classification (gate §3.10)", () => {
+  it("statement failures before COMMIT: rule breaks are rejected, operational ones unavailable", () => {
+    for (const code of [
+      "23502",
+      "23503",
+      "23505",
+      "23514",
+      "AQ002",
+      "AQ030",
+      "AQ031",
+      "42501",
+      "22003",
+      "22P02",
+    ]) {
+      expect(classifyStatementError(pgError(code)), code).toBe("rejected");
+    }
+    for (const code of [
+      "55P03",
+      "57014",
+      "40001",
+      "40P01",
+      "53300",
+      "53200",
+      "08006",
+      "08003",
+      "57P01",
+      "57P03",
+      "25P03",
+      "42P01",
+      "XX000",
+    ]) {
+      expect(classifyStatementError(pgError(code)), code).toBe("unavailable");
+    }
+    expect(classifyStatementError(new Error("Connection terminated unexpectedly"))).toBe(
+      "unavailable",
+    );
+    expect(classifyStatementError(pgError("ECONNRESET"))).toBe("unavailable");
+    expect(classifyStatementError(null)).toBe("unavailable");
+  });
+
+  it("COMMIT failures: only an answered refusal or retryable abort proves nothing was applied", () => {
+    for (const code of ["23505", "23514", "AQ031", "AQ030"]) {
+      expect(classifyCommitError(pgError(code)), code).toBe("rejected");
+    }
+    expect(classifyCommitError(pgError("40001"))).toBe("unavailable");
+    expect(classifyCommitError(pgError("40P01"))).toBe("unavailable");
+    for (const code of [
+      "08006",
+      "08003",
+      "08000",
+      "57P01",
+      "57P02",
+      "57P03",
+      "57014",
+      "53100",
+      "XX000",
+      "EPIPE",
+    ]) {
+      expect(classifyCommitError(pgError(code)), code).toBe("indeterminate");
+    }
+    expect(classifyCommitError(new Error("Connection terminated unexpectedly"))).toBe(
+      "indeterminate",
+    );
+    expect(classifyCommitError(undefined)).toBe("indeterminate");
+  });
+});
+
+describe("subjects (gate G-1)", () => {
+  it("a key names its bet, or the player of a grant; anything else has no subject", () => {
+    for (const kind of ["stake", "cashout", "loss", "jackpot", "void"] as const) {
+      expect(subjectOfKey(betKey(kind, B))).toBe(`bet:${B}`);
+    }
+    expect(subjectOfKey(grantKey(P))).toBe(`player:${P}`);
+    for (const bad of [
+      "",
+      "stake:",
+      `stake:${B.toUpperCase()}`,
+      `grant:${P}`,
+      `bonus:${B}`,
+      `stake:${B}:x`,
+      `stake:${"z".repeat(36)}`,
+    ]) {
+      expect(subjectOfKey(bad), bad).toBeNull();
+    }
+  });
+
+  it("the lock key is the first 8 bytes of SHA-256 over a namespaced subject, signed", () => {
+    const expected = createHash("sha256")
+      .update(`aquadive|ledger|bet:${B}`)
+      .digest()
+      .readBigInt64BE(0);
+    expect(subjectLockKey(`bet:${B}`)).toBe(expected);
+    expect(subjectLockKey(`bet:${B}`)).not.toBe(subjectLockKey(`player:${B}`));
+    expect(subjectLockKey(`bet:${B}`)).not.toBe(subjectLockKey(`bet:${B2}`));
+  });
+});
+
+describe("unit control flow (fake connection)", () => {
+  it("grant: subject lock → lookup → player lock (created 0/0) → inserts → projection → COMMIT alone", async () => {
+    const { wallet, last } = setup();
+    const r = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1_000n });
+    expect(r.status).toBe("ok");
+    expect(r.status === "ok" && r.balance).toEqual({
+      balanceMinor: 1_000n,
+      currency: "AQC",
+      ledgerSeq: 42n,
+    });
+    const c = last();
+    expect(c.log).toEqual([
+      "begin",
+      "subject",
+      "lookup",
+      "player-lock",
+      "account-insert",
+      "player-lock",
+      "system",
+      "tx-insert",
+      "entries",
+      "projection",
+      "commit",
+    ]);
+    expect(c.sql[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED");
+    expect(c.sql.at(-1)).toBe("COMMIT");
+    expect(c.values[1]).toEqual([subjectLockKey(`player:${P}`).toString()]);
+    expect(c.released).toBe(false);
+    expect(c.listenerCount).toBe(0);
+  });
+
+  it("stake: the lease fence comes after the player lock and before the insert (G-2, G-3)", async () => {
+    const { wallet, last } = setup([], { id: "7", balance: 500n, seq: 12n });
+    const r = await wallet.reserveStake(stakeCommand());
+    expect(r.status === "ok" && r.balance.balanceMinor).toBe(200n);
+    const c = last();
+    expect(c.log).toEqual([
+      "begin",
+      "subject",
+      "lookup",
+      "player-lock",
+      "fence",
+      "system",
+      "tx-insert",
+      "entries",
+      "projection",
+      "commit",
+    ]);
+    expect(c.values[1]).toEqual([subjectLockKey(`bet:${B}`).toString()]);
+    expect(c.values[4]).toEqual(["3"]);
+    expect(c.sql[4]).toMatch(/epoch = \$1::bigint AND expires_at > now\(\) FOR KEY SHARE/);
+    // All 64-bit values cross the driver as text.
+    const tx = c.values[6]!;
+    expect(tx.slice(6, 11)).toEqual(["9", "3", "300", "300", "2"]);
+    expect(c.values[7]).toEqual(["42", "AQC", ["1", "2"], ["7", "2"], ["-300", "300"]]);
+  });
+
+  it("a settlement locks the bet once for its key, the stake and the terminal lookups", async () => {
+    const { wallet, last } = setup([
+      {
+        match: /lookup/,
+        reply: (v) => ({ rows: v[0] === betKey("stake", B) ? [stakeRow()] : [] }),
+      },
+    ]);
+    const r = await wallet.settleLoss({ betId: B, authorityEpoch: 3n });
+    expect(r.status).toBe("ok");
+    const c = last();
+    expect(c.log.filter((l) => l === "subject")).toHaveLength(1);
+    expect(c.log).toEqual([
+      "begin",
+      "subject",
+      "lookup",
+      "lookup",
+      "lookup",
+      "fence",
+      "system",
+      "tx-insert",
+      "entries",
+      "account-read",
+      "commit",
+    ]);
+  });
+
+  it("replay: the lookup finds the key → nothing appended → ROLLBACK, never COMMIT", async () => {
+    const { wallet, last } = setup([{ match: /lookup/, reply: { rows: [stakeRow()] } }]);
+    const r = await wallet.reserveStake(stakeCommand());
+    expect(r.status).toBe("replayed");
+    if (r.status !== "replayed") return;
+    expect(r.transaction.seq).toBe(40n);
+    expect(r.transaction.entries).toEqual(stakeEntries(P, "AQC", 300n));
+    expect(last().log).toEqual(["begin", "subject", "lookup", "rollback"]);
+    const conflict = await setup([
+      { match: /lookup/, reply: { rows: [stakeRow()] } },
+    ]).wallet.reserveStake(stakeCommand(B, 301n));
+    expect(conflict).toEqual({ status: "conflict", key: betKey("stake", B) });
+  });
+
+  it("a refusal (insufficient funds) rolls back the 0/0 account it created", async () => {
+    const { wallet, last } = setup();
+    const r = await wallet.reserveStake(stakeCommand());
+    expect(r).toEqual({
+      status: "insufficient-funds",
+      balance: { balanceMinor: 0n, currency: "AQC", ledgerSeq: 0n },
+    });
+    expect(last().log).toEqual([
+      "begin",
+      "subject",
+      "lookup",
+      "player-lock",
+      "account-insert",
+      "player-lock",
+      "rollback",
+    ]);
+  });
+
+  it("a fresh account (ledger_seq 0) is 'none yet' to the unit, as in the test oracle", async () => {
+    const { store } = setup();
+    const seen = await store.transact((s) => s.lockPlayerAccount(P, "AQC"));
+    expect(seen).toBeNull();
+    const held = setup([], { id: "7", balance: 5n, seq: 3n });
+    expect(await held.store.transact((s) => s.lockPlayerAccount(P, "AQC"))).toEqual({
+      playerId: P,
+      currency: "AQC",
+      balanceMinor: 5n,
+      ledgerSeq: 3n,
+    });
+    expect(held.last().log.at(-1)).toBe("rollback");
+  });
+
+  it("stale epoch from the lease check: nothing inserted, ROLLBACK, outcome stale-epoch", async () => {
+    const { wallet, last } = setup([{ match: /fence/, reply: { rows: [] } }], {
+      id: "7",
+      balance: 500n,
+      seq: 1n,
+    });
+    expect(await wallet.reserveStake(stakeCommand())).toEqual({ status: "stale-epoch" });
+    expect(last().log).toEqual(["begin", "subject", "lookup", "player-lock", "fence", "rollback"]);
+  });
+
+  it("stale epoch from the fence trigger (AQ001 on insert): stale-epoch, ROLLBACK", async () => {
+    const { wallet, last } = setup([{ match: /tx-insert/, reply: pgError("AQ001") }], {
+      id: "7",
+      balance: 500n,
+      seq: 1n,
+    });
+    expect(await wallet.reserveStake(stakeCommand())).toEqual({ status: "stale-epoch" });
+    expect(last().log.at(-1)).toBe("rollback");
+    expect(last().log).not.toContain("commit");
+  });
+
+  it("a fenced unit refuses any further operation and never commits", async () => {
+    const { store, last } = setup([{ match: /fence/, reply: { rows: [] } }], {
+      id: "7",
+      balance: 500n,
+      seq: 1n,
+    });
+    const plan: PostingPlan = {
+      kind: "stake",
+      key: betKey("stake", B),
+      digest: "0".repeat(64),
+      playerId: P,
+      currency: "AQC",
+      betId: B,
+      roundNumber: 9n,
+      authorityEpoch: 3n,
+      amountMinor: 300n,
+      stakeMinor: 300n,
+      entries: stakeEntries(P, "AQC", 300n),
+    };
+    await expect(
+      store.transact(async (s) => {
+        expect((await s.append(plan)).status).toBe("stale-epoch");
+        return s.append(plan);
+      }),
+    ).rejects.toMatchObject({ failure: "rejected" });
+    expect(last().log).not.toContain("commit");
+    expect(last().log.at(-1)).toBe("rollback");
+  });
+
+  it("statement failures: rejected or unavailable, ROLLBACK, nothing committed", async () => {
+    const dup = setup([{ match: /tx-insert/, reply: pgError("23505") }], {
+      id: "7",
+      balance: 500n,
+      seq: 1n,
+    });
+    expect(await dup.wallet.reserveStake(stakeCommand())).toEqual({
+      status: "unavailable",
+      applied: "no",
+      reason: "store-rejected",
+    });
+    expect(dup.last().log.at(-1)).toBe("rollback");
+    const busy = setup([{ match: /player-lock/, reply: pgError("55P03") }]);
+    expect(await busy.wallet.reserveStake(stakeCommand())).toEqual({
+      status: "unavailable",
+      applied: "no",
+      reason: "store-unavailable",
+    });
+    expect(busy.last().log).not.toContain("commit");
+    const lost = setup([
+      { match: /subject/, reply: new Error("Connection terminated unexpectedly") },
+    ]);
+    expect(
+      await lost.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n }),
+    ).toMatchObject({
+      status: "unavailable",
+      applied: "no",
+    });
+  });
+
+  it("COMMIT: connection lost / no answer → indeterminate (applied unknown), connection destroyed", async () => {
+    for (const reply of [
+      new Error("Connection terminated unexpectedly"),
+      pgError("08006"),
+      pgError("57P01"),
+      pgError("57014"),
+    ]) {
+      const { wallet, last } = setup([{ match: /commit/, reply }]);
+      expect(await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toEqual({
+        status: "unavailable",
+        applied: "unknown",
+        reason: "commit-indeterminate",
+      });
+      expect(last().destroyed).toBe(true);
+      expect(last().log.at(-1)).toBe("commit");
+    }
+  });
+
+  it("COMMIT refused by a deferred check, answered ROLLBACK, or 40001: applied no", async () => {
+    const cases: [Reply, string][] = [
+      [pgError("AQ031"), "store-rejected"],
+      [pgError("23505"), "store-rejected"],
+      [{ command: "ROLLBACK" }, "store-rejected"],
+      [pgError("40001"), "store-unavailable"],
+      [pgError("40P01"), "store-unavailable"],
+    ];
+    for (const [reply, reason] of cases) {
+      const { wallet, last } = setup([{ match: /commit/, reply }]);
+      expect(await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toEqual({
+        status: "unavailable",
+        applied: "no",
+        reason,
+      });
+      expect(last().destroyed).toBe(true);
+    }
+  });
+
+  it("work that throws: ROLLBACK and the same error, unchanged", async () => {
+    const { store, last } = setup();
+    const boom = new Error("boom");
+    await expect(
+      store.transact(async (s) => {
+        await s.findByKey(grantKey(P));
+        throw boom;
+      }),
+    ).rejects.toBe(boom);
+    expect(last().log).toEqual(["begin", "subject", "lookup", "rollback"]);
+    expect(last().destroyed).toBe(false);
+  });
+
+  it("a failed ROLLBACK destroys the connection", async () => {
+    const { store, last } = setup([{ match: /rollback/, reply: new Error("socket gone") }]);
+    await expect(store.transact(async () => Promise.reject(new Error("x")))).rejects.toThrow("x");
+    expect(last().destroyed).toBe(true);
+    const refused = setup([{ match: /rollback/, reply: new Error("socket gone") }]);
+    expect(await refused.store.transact(async () => "nothing appended")).toBe("nothing appended");
+    expect(refused.last().destroyed).toBe(true);
+  });
+
+  it("connect or BEGIN failure: unavailable, applied no; BEGIN failure destroys the connection", async () => {
+    const a = setup();
+    a.pool.connectError = new Error("ECONNREFUSED");
+    await expect(a.store.transact(async () => 1)).rejects.toMatchObject({ failure: "unavailable" });
+    expect(await a.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toMatchObject({
+      status: "unavailable",
+      applied: "no",
+    });
+    const b = setup([{ match: /begin/, reply: pgError("57P03") }]);
+    await expect(b.store.transact(async () => 1)).rejects.toMatchObject({ failure: "unavailable" });
+    expect(b.last().destroyed).toBe(true);
+  });
+
+  it("an error event before COMMIT: no COMMIT is sent, unavailable, destroyed", async () => {
+    const { store, last } = setup([], { id: "7", balance: 500n, seq: 1n });
+    const plan: PostingPlan = {
+      kind: "grant",
+      key: grantKey(P),
+      digest: "0".repeat(64),
+      playerId: P,
+      currency: "AQC",
+      betId: null,
+      roundNumber: null,
+      authorityEpoch: null,
+      amountMinor: 5n,
+      stakeMinor: null,
+      entries: [
+        { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: -5n },
+        {
+          account: { owner: "player", playerId: P, currency: "AQC" },
+          currency: "AQC",
+          amountMinor: 5n,
+        },
+      ],
+    };
+    await expect(
+      store.transact(async (s) => {
+        await s.findByKey(grantKey(P));
+        await s.append(plan);
+        last().emitError();
+      }),
+    ).rejects.toMatchObject({ failure: "unavailable" });
+    expect(last().log).not.toContain("commit");
+    expect(last().destroyed).toBe(true);
+  });
+});
+
+describe("unit discipline (lock order and misuse are defects, never committed)", () => {
+  const grantPlan = (amount = 5n): PostingPlan => ({
+    kind: "grant",
+    key: grantKey(P),
+    digest: "0".repeat(64),
+    playerId: P,
+    currency: "AQC",
+    betId: null,
+    roundNumber: null,
+    authorityEpoch: null,
+    amountMinor: amount,
+    stakeMinor: null,
+    entries: [
+      { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: -amount },
+      {
+        account: { owner: "player", playerId: P, currency: "AQC" },
+        currency: "AQC",
+        amountMinor: amount,
+      },
+    ],
+  });
+
+  async function refused(work: (s: LedgerScope) => Promise<unknown>) {
+    const { store, last } = setup([], { id: "7", balance: 500n, seq: 1n });
+    const error = await store.transact(work).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(LedgerStoreError);
+    expect((error as LedgerStoreError).failure).toBe("rejected");
+    expect(last().log).not.toContain("commit");
+    expect(last().log.at(-1)).toBe("rollback");
+    return last();
+  }
+
+  it("one subject per unit", async () => {
+    await refused(async (s) => {
+      await s.findByKey(betKey("stake", B));
+      await s.findByKey(betKey("stake", B2));
+    });
+  });
+
+  it("the subject lock may not follow the player lock", async () => {
+    const c = await refused(async (s) => {
+      await s.lockPlayerAccount(P, "AQC");
+      await s.findByKey(grantKey(P));
+    });
+    expect(c.log).not.toContain("subject");
+  });
+
+  it("one player account per unit", async () => {
+    await refused(async (s) => {
+      await s.findByKey(grantKey(P));
+      await s.lockPlayerAccount(P, "AQC");
+      await s.lockPlayerAccount("0190a0b0-0000-7000-8000-000000000002", "AQC");
+    });
+  });
+
+  it("malformed keys and ids are refused before any statement", async () => {
+    const c = await refused((s) => s.findByKey("stake:not-a-uuid"));
+    expect(c.log).toEqual(["begin", "rollback"]);
+    await refused((s) => s.findTerminal("nope"));
+    await refused((s) => s.lockPlayerAccount(P, "aqc"));
+  });
+
+  it("an invalid plan is refused before any insert", async () => {
+    const bad = { ...grantPlan(), entries: grantPlan().entries.slice(0, 1) };
+    const c = await refused((s) => s.append(bad));
+    expect(c.log).toEqual(["begin", "rollback"]);
+    const foreign = {
+      ...grantPlan(),
+      entries: [
+        grantPlan().entries[0]!,
+        {
+          account: { owner: "player" as const, playerId: B, currency: "AQC" },
+          currency: "AQC",
+          amountMinor: 5n,
+        },
+      ],
+    };
+    await refused((s) => s.append(foreign));
+    await refused((s) => s.append({ ...grantPlan(), key: grantKey(B) }));
+    await refused((s) => s.append({ ...grantPlan(), authorityEpoch: 1n }));
+  });
+
+  it("concurrent operations in one unit are refused", async () => {
+    await refused(async (s) => {
+      await Promise.all([s.findByKey(grantKey(P)), s.findByKey(grantKey(P))]);
+    });
+  });
+
+  it("an append left running when work returns sends nothing after the unit ends (no autocommit)", async () => {
+    const { store, last } = setup([], { id: "7", balance: 500n, seq: 1n });
+    await expect(
+      store.transact(async (s) => {
+        void s.append(grantPlan()).catch(() => undefined);
+        return "returned early";
+      }),
+    ).rejects.toMatchObject({ failure: "rejected" });
+    expect(last().log).toEqual(["begin", "subject", "rollback"]);
+  });
+
+  it("a swallowed failure still prevents COMMIT and is thrown", async () => {
+    const { store, last } = setup([{ match: /entries/, reply: pgError("23503") }], {
+      id: "7",
+      balance: 1n,
+      seq: 1n,
+    });
+    await expect(
+      store.transact(async (s) => {
+        await s.findByKey(grantKey(P));
+        await s.append(grantPlan()).catch(() => undefined);
+        return "pretend ok";
+      }),
+    ).rejects.toMatchObject({ failure: "rejected" });
+    expect(last().log).not.toContain("commit");
+  });
+
+  it("a scope used after its unit ended is refused", async () => {
+    const { store } = setup();
+    let escaped: LedgerScope | null = null;
+    await store.transact(async (s) => {
+      escaped = s;
+    });
+    await expect(escaped!.findByKey(grantKey(P))).rejects.toBeInstanceOf(LedgerStoreError);
+  });
+});
+
+describe("64-bit values (no JavaScript number holds money)", () => {
+  it("amounts above 2^53 and MAX_MINOR round-trip exactly as text", async () => {
+    const odd = 2n ** 53n + 1n;
+    const { wallet, last } = setup([], { id: "7", balance: MAX_MINOR - odd, seq: 1n });
+    const r = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: odd });
+    expect(r.status === "ok" && r.balance.balanceMinor).toBe(MAX_MINOR);
+    expect(last().values.find((v) => v.includes(odd.toString()))).toBeDefined();
+  });
+
+  it("a malformed numeric field from the database is a defect, not a guess", async () => {
+    for (const amount of ["1e3", "", "12.5", " 1", "99999999999999999999"]) {
+      const { wallet } = setup([
+        { match: /lookup/, reply: { rows: [{ ...stakeRow(), amount_minor: amount }] } },
+      ]);
+      expect(await wallet.reserveStake(stakeCommand()), amount).toEqual({
+        status: "unavailable",
+        applied: "no",
+        reason: "store-rejected",
+      });
+    }
+  });
+
+  it("playerAccount: a read; any failure is unavailable", async () => {
+    const { pool, store, wallet } = setup();
+    expect(await store.playerAccount(P, "AQC")).toBeNull();
+    pool.readRows = [{ balance_minor: MAX_MINOR.toString(), ledger_seq: "9223372036854775807" }];
+    expect(await store.playerAccount(P, "AQC")).toEqual({
+      playerId: P,
+      currency: "AQC",
+      balanceMinor: MAX_MINOR,
+      ledgerSeq: 2n ** 63n - 1n,
+    });
+    pool.readError = pgError("57P01");
+    await expect(store.playerAccount(P, "AQC")).rejects.toMatchObject({ failure: "unavailable" });
+    expect(await wallet.balance(P, "AQC")).toEqual({
+      status: "unavailable",
+      applied: "no",
+      reason: "store-unavailable",
+    });
+  });
+});

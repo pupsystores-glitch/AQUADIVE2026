@@ -10,7 +10,9 @@
 // One tenant ('default', docs/09 §4.3) exists; P8-9a does not model the tenant column.
 //
 // A transaction is append-only once committed. `seq` is its ledger sequence number (a database
-// sequence in P8-9b): strictly increasing in commit order, with gaps allowed.
+// identity in P8-9b), with gaps allowed. It strictly increases in commit order for every player
+// account it touches (allocated under that player's row lock); across accounts it is allocation
+// order only, NOT commit order, so no reader may page new rows by "seq greater than the last seen".
 
 export type SystemAccountOwner = "house" | "escrow" | "issuance";
 export type AccountOwner = "player" | SystemAccountOwner;

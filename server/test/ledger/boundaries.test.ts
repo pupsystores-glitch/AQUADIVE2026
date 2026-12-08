@@ -16,6 +16,7 @@ import {
 } from "../../src/ledger/money";
 import { validatePosting, winEntries } from "../../src/ledger/posting";
 import { reconcile } from "../../src/ledger/reconcile";
+import { readMigrations } from "../../src/persistence/migrate";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
 
@@ -24,6 +25,17 @@ const SERVER_SRC = join(SERVER_DIR, "src");
 const LEDGER_DIR = join(SERVER_SRC, "ledger");
 const SETTLEMENT_DIR = join(SERVER_SRC, "settlement");
 const MIGRATIONS_DIR = join(SERVER_DIR, "migrations");
+/** P8-9b Stage A: the PostgreSQL LedgerStore, the only module outside the ledger that may use it. */
+const LEDGER_ADAPTER = join(SERVER_SRC, "persistence", "ledger-store.ts");
+/** migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's. */
+const MIGRATION_SHA256: Readonly<Record<string, string>> = {
+  "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
+  "0002_p8_7_lease_observation": "59ecefee724e6bec7789171de22bc829cbe089634b5bfdba0d9a868ad31a248d",
+  "0003_p8_7_roles": "bdef51ae9f408149a1205661867e74ff170d5306041486af1ffe5294bd4c66d9",
+  "0004_p8_7_single_trip": "1650581e1a5f8d00c6c43c7c29e86c584e4e1912871343db70b959682290eee9",
+  "0005_p8_8_identity": "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
+  "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
+};
 
 const walk = (dir: string): string[] =>
   readdirSync(dir).flatMap((name) => {
@@ -92,11 +104,23 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("no other server module imports the ledger or settlement (gateway, HTTP, identity, startup, authority, scheduler, round …)", () => {
+  it("no other server module imports the ledger, settlement or the ledger adapter (gateway, HTTP, identity, startup, authority, scheduler, round …)", () => {
+    // P8-9b Stage A: the PostgreSQL adapter is the one exception, checked separately below.
     const others = walk(SERVER_SRC).filter(
-      (f) => !inside(f, LEDGER_DIR) && !inside(f, SETTLEMENT_DIR),
+      (f) => !inside(f, LEDGER_DIR) && !inside(f, SETTLEMENT_DIR) && f !== LEDGER_ADAPTER,
     );
     expect(others.length).toBeGreaterThan(30);
+    for (const file of others) {
+      for (const spec of specifiers(file)) {
+        if (!spec.startsWith(".")) continue;
+        const target = resolve(dirname(file), spec);
+        expect(
+          target === LEDGER_ADAPTER || `${target}.ts` === LEDGER_ADAPTER,
+          `${rel(file)} imports ${spec}`,
+        ).toBe(false);
+      }
+      expect(codeOf(file), rel(file)).not.toMatch(/ledger-store|PgLedgerStore/);
+    }
     for (const file of others) {
       for (const spec of specifiers(file)) {
         if (!spec.startsWith(".")) continue;
@@ -119,25 +143,74 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
   it("the in-memory ledger lives only under test/helpers and no source file references it", () => {
     for (const file of walk(SERVER_SRC)) {
       expect(codeOf(file), rel(file)).not.toMatch(/memory-ledger|MemoryLedgerStore/);
-      // No storage implementation in production code: the port is implemented only in test/helpers.
-      expect(codeOf(file), rel(file)).not.toMatch(/implements\s+LedgerStore\b/);
+      // P8-9b Stage A: the only storage implementation in production code is the PostgreSQL
+      // adapter; memory is never ledger storage (FI-9).
+      if (file !== LEDGER_ADAPTER) {
+        expect(codeOf(file), rel(file)).not.toMatch(/implements\s+LedgerStore\b/);
+      }
     }
+    expect(codeOf(LEDGER_ADAPTER)).toMatch(/class PgLedgerStore implements LedgerStore\b/);
   });
 
-  it("money is never a number: no float or Number conversion in the ledger or settlement", () => {
-    for (const file of [...ledgerFiles, ...settlementFiles]) {
+  it("the PostgreSQL adapter imports only the ledger, persistence/db and node:crypto; never settlement", () => {
+    for (const spec of specifiers(LEDGER_ADAPTER)) {
+      if (!spec.startsWith(".")) {
+        expect(spec, spec).toBe("node:crypto");
+        continue;
+      }
+      const target = resolve(dirname(LEDGER_ADAPTER), spec);
+      expect(
+        inside(target, LEDGER_DIR) || target === join(SERVER_SRC, "persistence", "db"),
+        spec,
+      ).toBe(true);
+    }
+    expect(codeOf(LEDGER_ADAPTER)).not.toMatch(/InternalLedgerWallet|WalletPort|settlement/);
+  });
+
+  it("money is never a number: no float or Number conversion in the ledger, settlement or adapter", () => {
+    for (const file of [...ledgerFiles, ...settlementFiles, LEDGER_ADAPTER]) {
       expect(codeOf(file), rel(file)).not.toMatch(
         /\bNumber\(|parseFloat|parseInt|\bMath\.|toFixed/,
       );
     }
   });
 
-  it("no ledger migration exists in P8-9a (migration 0006 is P8-9b)", () => {
+  it("migration inventory: 0006 is the last, LF-only, seeds no currency (D-1 B); 0001–0005 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
-    expect(migrations.at(-1)).toBe("0005_p8_8_identity.sql");
-    expect(migrations.join(" ")).not.toMatch(/ledger|0006/);
+    expect(migrations).toEqual([
+      "0001_p8_7_rounds_lease.sql",
+      "0002_p8_7_lease_observation.sql",
+      "0003_p8_7_roles.sql",
+      "0004_p8_7_single_trip.sql",
+      "0005_p8_8_identity.sql",
+      "0006_p8_9b_ledger.sql",
+    ]);
+    // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
+    expect(
+      Object.fromEntries(readMigrations(MIGRATIONS_DIR).map((m) => [m.version, m.sha256])),
+    ).toEqual(MIGRATION_SHA256);
+    const raw = readFileSync(join(MIGRATIONS_DIR, "0006_p8_9b_ledger.sql"));
+    expect(raw.includes(0x0d)).toBe(false);
+    const sql = raw
+      .toString("utf8")
+      .split("\n")
+      .map((line) => line.replace(/--.*$/, ""))
+      .join("\n");
+    // Option B: the schema only. No currency row, account, grant or any other data.
+    expect(sql).not.toMatch(/INSERT\s+INTO\s+ledger_currencies/i);
+    expect(sql).not.toMatch(/\bAQC\b/);
+    expect(sql.match(/INSERT\s+INTO/gi)).toHaveLength(1); // the currency trigger's system accounts
+    // Least privilege: nothing beyond the documented runtime grants.
+    const grants = sql.match(/^GRANT [^;]*;/gm) ?? [];
+    expect(grants).toHaveLength(6);
+    for (const g of grants) {
+      expect(g).toMatch(/ TO aquadive_app;$/);
+      expect(g).not.toMatch(/\b(DELETE|TRUNCATE|REFERENCES|TRIGGER|ALL)\b/);
+    }
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+    expect(sql).not.toMatch(/aquadive_reader|\bTO\s+PUBLIC\b/i);
   });
 });
 

@@ -351,6 +351,12 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "audit_log:INSERT",
         "audit_log:SELECT",
         "authority_lease:SELECT",
+        // P8-9b Stage A (migration 0006): the ledger, read only at table level; its INSERT and
+        // UPDATE are granted per column (checked below).
+        "ledger_accounts:SELECT",
+        "ledger_currencies:SELECT",
+        "ledger_entries:SELECT",
+        "ledger_transactions:SELECT",
         // P8-8 (migration 0005): identity tables, read only at table level; INSERT is granted per
         // column (OD-18.18 S-2, checked below), so no table-level identity INSERT may appear here.
         "players:SELECT",
@@ -377,6 +383,9 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "authority_lease.expires_at",
         "authority_lease.holder",
         "authority_lease.renewals",
+        // P8-9b Stage A (migration 0006): only a player account's projection moves.
+        "ledger_accounts.balance_minor",
+        "ledger_accounts.ledger_seq",
         "rounds.betting_closes_tick",
         "rounds.chests",
         "rounds.crash_at",
@@ -406,11 +415,32 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
     const inserts = await admin.query(
       `SELECT table_name || '.' || column_name AS c FROM information_schema.column_privileges
         WHERE grantee = $1 AND privilege_type = 'INSERT'
-          AND table_name IN ('players', 'sessions', 'ws_tickets') ORDER BY 1`,
+          AND table_name IN ('players', 'sessions', 'ws_tickets', 'ledger_accounts',
+                             'ledger_transactions', 'ledger_entries', 'ledger_currencies') ORDER BY 1`,
       [ROLES.app],
     );
     expect(inserts.rows.map((x) => x.c)).toEqual(
       [
+        // P8-9b Stage A (migration 0006): the columns the ledger store supplies; ids, seq,
+        // owner_kind, balances and timestamps take their defaults; currencies are not writable.
+        "ledger_accounts.currency",
+        "ledger_accounts.player_id",
+        "ledger_entries.account_id",
+        "ledger_entries.amount_minor",
+        "ledger_entries.currency",
+        "ledger_entries.leg",
+        "ledger_entries.tx_seq",
+        "ledger_transactions.amount_minor",
+        "ledger_transactions.authority_epoch",
+        "ledger_transactions.bet_id",
+        "ledger_transactions.currency",
+        "ledger_transactions.digest",
+        "ledger_transactions.entry_count",
+        "ledger_transactions.idempotency_key",
+        "ledger_transactions.kind",
+        "ledger_transactions.player_id",
+        "ledger_transactions.round_number",
+        "ledger_transactions.stake_minor",
         "players.id",
         "players.kind",
         "sessions.expires_at",
@@ -422,10 +452,12 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "ws_tickets.ticket_hash",
       ].sort(),
     );
-    // Column grants must not have created a table-level INSERT on any identity table.
+    // Column grants must not have created a table-level INSERT on any identity or ledger table.
     const tableInsert = await admin.query(
       `SELECT bool_or(has_table_privilege($1, c.oid, 'INSERT')) AS any FROM pg_class c
-        WHERE c.relname IN ('players', 'sessions', 'ws_tickets') AND c.relkind = 'r'`,
+        WHERE c.relname IN ('players', 'sessions', 'ws_tickets', 'ledger_accounts',
+                            'ledger_transactions', 'ledger_entries', 'ledger_currencies')
+          AND c.relkind = 'r'`,
       [ROLES.app],
     );
     expect(tableInsert.rows[0].any).toBe(false);

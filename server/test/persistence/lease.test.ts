@@ -89,6 +89,7 @@ describePg("P8-7 migrations", () => {
         "0003_p8_7_roles",
         "0004_p8_7_single_trip",
         "0005_p8_8_identity",
+        "0006_p8_9b_ledger",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
