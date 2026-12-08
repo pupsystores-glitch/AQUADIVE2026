@@ -1,0 +1,291 @@
+// P8-9a boundaries: architecture isolation (nothing live reaches the ledger; the ledger reaches
+// nothing live) and exact integer boundaries (MAX_MINOR is the protocol's; bigint everywhere).
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import * as protocol from "../../../src/protocol";
+import { MAX_INT64 } from "../../src/ledger/keys";
+import {
+  CURRENCY_PATTERN,
+  isAmount,
+  isBalance,
+  isCurrencyCode,
+  isEntryAmount,
+  MAX_MINOR,
+} from "../../src/ledger/money";
+import { validatePosting, winEntries } from "../../src/ledger/posting";
+import { reconcile } from "../../src/ledger/reconcile";
+import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
+import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
+
+const SERVER_DIR = fileURLToPath(new URL("../..", import.meta.url));
+const SERVER_SRC = join(SERVER_DIR, "src");
+const LEDGER_DIR = join(SERVER_SRC, "ledger");
+const SETTLEMENT_DIR = join(SERVER_SRC, "settlement");
+const MIGRATIONS_DIR = join(SERVER_DIR, "migrations");
+
+const walk = (dir: string): string[] =>
+  readdirSync(dir).flatMap((name) => {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) return name === "node_modules" ? [] : walk(p);
+    return /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(name) ? [p] : [];
+  });
+const specifiers = (file: string) =>
+  [
+    ...readFileSync(file, "utf8").matchAll(
+      /(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)["']([^"']+)["']/g,
+    ),
+  ].map((m) => m[1]!);
+/** A source file without its comment lines (`//` lines and block-comment `*` lines). */
+const codeOf = (file: string) =>
+  readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+    .join("\n");
+const inside = (file: string, dir: string) => file.startsWith(dir + sep);
+const rel = (file: string) => relative(SERVER_DIR, file);
+
+describe("architecture isolation (P8-9a is not a live wallet)", () => {
+  const ledgerFiles = walk(LEDGER_DIR);
+  const settlementFiles = walk(SETTLEMENT_DIR);
+
+  it("holds exactly the allow-listed modules", () => {
+    expect(ledgerFiles.map((f) => relative(LEDGER_DIR, f)).sort()).toEqual([
+      "keys.ts",
+      "money.ts",
+      "posting.ts",
+      "reconcile.ts",
+      "store.ts",
+      "types.ts",
+    ]);
+    expect(settlementFiles.map((f) => relative(SETTLEMENT_DIR, f)).sort()).toEqual([
+      "internal-ledger-wallet.ts",
+      "wallet-port.ts",
+    ]);
+  });
+
+  it("the ledger imports only node:crypto and itself", () => {
+    for (const file of ledgerFiles) {
+      for (const spec of specifiers(file)) {
+        if (spec.startsWith(".")) {
+          expect(inside(resolve(dirname(file), spec), LEDGER_DIR), `${rel(file)}: ${spec}`).toBe(
+            true,
+          );
+        } else {
+          expect(spec, rel(file)).toBe("node:crypto");
+        }
+      }
+    }
+  });
+
+  it("settlement imports only the ledger and itself", () => {
+    for (const file of settlementFiles) {
+      for (const spec of specifiers(file)) {
+        expect(spec.startsWith("."), `${rel(file)}: ${spec}`).toBe(true);
+        const target = resolve(dirname(file), spec);
+        expect(
+          inside(target, LEDGER_DIR) || inside(target, SETTLEMENT_DIR),
+          `${rel(file)}: ${spec}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("no other server module imports the ledger or settlement (gateway, HTTP, identity, startup, authority, scheduler, round …)", () => {
+    const others = walk(SERVER_SRC).filter(
+      (f) => !inside(f, LEDGER_DIR) && !inside(f, SETTLEMENT_DIR),
+    );
+    expect(others.length).toBeGreaterThan(30);
+    for (const file of others) {
+      for (const spec of specifiers(file)) {
+        if (!spec.startsWith(".")) continue;
+        const target = resolve(dirname(file), spec);
+        expect(
+          inside(target, LEDGER_DIR) ||
+            inside(target, SETTLEMENT_DIR) ||
+            target === LEDGER_DIR ||
+            target === SETTLEMENT_DIR,
+          `${rel(file)} imports ${spec}`,
+        ).toBe(false);
+      }
+      const source = readFileSync(file, "utf8");
+      expect(source, rel(file)).not.toMatch(
+        /InternalLedgerWallet|WalletPort|LedgerStore|memory-ledger-store/,
+      );
+    }
+  });
+
+  it("the in-memory ledger lives only under test/helpers and no source file references it", () => {
+    for (const file of walk(SERVER_SRC)) {
+      expect(codeOf(file), rel(file)).not.toMatch(/memory-ledger|MemoryLedgerStore/);
+      // No storage implementation in production code: the port is implemented only in test/helpers.
+      expect(codeOf(file), rel(file)).not.toMatch(/implements\s+LedgerStore\b/);
+    }
+  });
+
+  it("money is never a number: no float or Number conversion in the ledger or settlement", () => {
+    for (const file of [...ledgerFiles, ...settlementFiles]) {
+      expect(codeOf(file), rel(file)).not.toMatch(
+        /\bNumber\(|parseFloat|parseInt|\bMath\.|toFixed/,
+      );
+    }
+  });
+
+  it("no ledger migration exists in P8-9a (migration 0006 is P8-9b)", () => {
+    const migrations = readdirSync(MIGRATIONS_DIR)
+      .filter((n) => n.endsWith(".sql"))
+      .sort();
+    expect(migrations.at(-1)).toBe("0005_p8_8_identity.sql");
+    expect(migrations.join(" ")).not.toMatch(/ledger|0006/);
+  });
+});
+
+describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
+  it("MAX_MINOR and the currency pattern are the protocol's own", () => {
+    expect(MAX_MINOR).toBe(protocol.MAX_MINOR);
+    expect(MAX_MINOR).toBe(999_999_999_999_999_999n);
+    expect(protocol.formatMinor(MAX_MINOR)).toBe("999999999999999999");
+    expect(MAX_MINOR < MAX_INT64).toBe(true);
+    for (const code of [
+      "AQC",
+      "XQA",
+      "A1B",
+      "ABCDEFGH",
+      "AB",
+      "ABCDEFGHI",
+      "aqc",
+      "1AQ",
+      "AQ-C",
+      "",
+    ]) {
+      expect(isCurrencyCode(code), code).toBe(protocol.CurrencyCodeSchema.safeParse(code).success);
+      expect(CURRENCY_PATTERN.test(code), code).toBe(isCurrencyCode(code));
+    }
+  });
+
+  it("guards accept exactly the representable range and only bigint", () => {
+    expect(isAmount(1n)).toBe(true);
+    expect(isAmount(MAX_MINOR)).toBe(true);
+    expect(isAmount(0n)).toBe(false);
+    expect(isAmount(MAX_MINOR + 1n)).toBe(false);
+    expect(isAmount(1)).toBe(false);
+    expect(isAmount(1e18)).toBe(false);
+    expect(isAmount("1")).toBe(false);
+    expect(isBalance(0n)).toBe(true);
+    expect(isBalance(MAX_MINOR)).toBe(true);
+    expect(isBalance(-1n)).toBe(false);
+    expect(isBalance(MAX_MINOR + 1n)).toBe(false);
+    expect(isEntryAmount(-MAX_MINOR)).toBe(true);
+    expect(isEntryAmount(MAX_MINOR)).toBe(true);
+    expect(isEntryAmount(-MAX_MINOR - 1n)).toBe(false);
+    expect(isEntryAmount(0n)).toBe(false);
+  });
+
+  it("amounts above 2^53 stay exact through grant, stake and settlement", async () => {
+    const store = new MemoryLedgerStore();
+    const wallet = new InternalLedgerWallet(store);
+    const P = "0190a0b0-0000-7000-8000-000000000001";
+    const B = "0190a0b0-0000-7000-8000-0000000000b1";
+    const odd = 2n ** 53n + 1n; // 9007199254740993: not representable as a double
+    expect(Number(odd)).toBe(2 ** 53); // what a float would silently do
+    const g = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: odd * 3n });
+    expect(g.status === "ok" && g.balance.balanceMinor).toBe(27_021_597_764_222_979n);
+    const s = await wallet.reserveStake({
+      betId: B,
+      playerId: P,
+      currency: "AQC",
+      stakeMinor: odd,
+      roundNumber: 1n,
+      authorityEpoch: 1n,
+    });
+    expect(s.status === "ok" && s.balance.balanceMinor).toBe(18_014_398_509_481_986n);
+    const w = await wallet.settleWin({
+      betId: B,
+      kind: "jackpot",
+      payoutMinor: odd * 100n + 1n, // 900719925474099301 ≤ MAX_MINOR
+      authorityEpoch: 1n,
+    });
+    expect(w.status === "ok" && w.balance.balanceMinor).toBe(918_734_323_983_581_287n);
+    const report = reconcile(store.snapshot());
+    expect(report.findings).toEqual([]);
+    expect(report.balances.get("house:AQC")).toBe(-(odd * 99n + 1n));
+  });
+
+  it("MAX_MINOR moves through every rule exactly; the zero house leg is omitted", async () => {
+    const store = new MemoryLedgerStore();
+    const wallet = new InternalLedgerWallet(store);
+    const P = "0190a0b0-0000-7000-8000-000000000001";
+    const bet = (n: number) => `0190a0b0-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
+    const place = (n: number, stakeMinor: bigint) =>
+      wallet.reserveStake({
+        betId: bet(n),
+        playerId: P,
+        currency: "AQC",
+        stakeMinor,
+        roundNumber: 1n,
+        authorityEpoch: 1n,
+      });
+
+    expect(
+      (await wallet.grant({ playerId: P, currency: "AQC", amountMinor: MAX_MINOR })).status,
+    ).toBe("ok");
+    expect((await place(1, MAX_MINOR)).status).toBe("ok");
+    const win = await wallet.settleWin({
+      betId: bet(1),
+      kind: "cashout",
+      payoutMinor: MAX_MINOR,
+      authorityEpoch: 1n,
+    });
+    expect(win.status === "ok" && win.transaction.entries.length).toBe(2);
+    expect(win.status === "ok" && win.balance.balanceMinor).toBe(MAX_MINOR);
+
+    expect((await place(2, 1n)).status).toBe("ok");
+    expect(
+      await wallet.settleWin({
+        betId: bet(2),
+        kind: "jackpot",
+        payoutMinor: MAX_MINOR,
+        authorityEpoch: 1n,
+      }),
+    ).toEqual({ status: "not-representable" });
+    expect((await wallet.voidBet({ betId: bet(2), authorityEpoch: 1n })).status).toBe("ok");
+    expect((await place(3, MAX_MINOR)).status).toBe("ok");
+    expect((await wallet.settleLoss({ betId: bet(3), authorityEpoch: 1n })).status).toBe("ok");
+    expect((await place(4, 1n)).status).toBe("insufficient-funds");
+
+    const report = reconcile(store.snapshot());
+    expect(report.findings).toEqual([]);
+    expect(report.balances.get("house:AQC")).toBe(MAX_MINOR);
+    expect(report.balances.get("issuance:AQC")).toBe(-MAX_MINOR);
+    expect(report.balances.get("escrow:AQC")).toBe(0n);
+  });
+
+  it("a win of MAX_MINOR on a stake of 1 posts a house leg of −(MAX_MINOR − 1) exactly", () => {
+    const entries = winEntries("0190a0b0-0000-7000-8000-000000000001", "AQC", 1n, MAX_MINOR);
+    expect(entries.map((e) => e.amountMinor)).toEqual([-1n, -(MAX_MINOR - 1n), MAX_MINOR]);
+    expect(validatePosting(entries)).toBeNull();
+  });
+
+  it("system accounts are derived without a bound: escrow may exceed MAX_MINOR exactly", async () => {
+    const store = new MemoryLedgerStore();
+    const wallet = new InternalLedgerWallet(store);
+    const players = [1, 2, 3].map((n) => `0190a0b0-0000-7000-8000-00000000000${n}`);
+    for (const [i, P] of players.entries()) {
+      await wallet.grant({ playerId: P, currency: "AQC", amountMinor: MAX_MINOR });
+      const r = await wallet.reserveStake({
+        betId: `0190a0b0-0000-7000-8000-0000000000b${i}`,
+        playerId: P,
+        currency: "AQC",
+        stakeMinor: MAX_MINOR,
+        roundNumber: 1n,
+        authorityEpoch: 1n,
+      });
+      expect(r.status).toBe("ok");
+    }
+    const report = reconcile(store.snapshot());
+    expect(report.findings).toEqual([]);
+    expect(report.balances.get("escrow:AQC")).toBe(3n * MAX_MINOR);
+    expect(report.balances.get("issuance:AQC")).toBe(-3n * MAX_MINOR);
+  });
+});

@@ -1,0 +1,77 @@
+// What the ledger core needs from storage (P8-9a; contract L-4, L-7). PLAY MONEY ONLY.
+//
+// THIS IS AN INTERFACE ONLY. PostgreSQL is the only durable financial source of truth (FI-9). The
+// PostgreSQL adapter (P8-9b: migration 0006 + src/persistence/ledger-store.ts) is not built. The
+// only implementation today is the in-memory test oracle test/helpers/memory-ledger-store.ts; no
+// production code may use memory as ledger storage.
+//
+// transact(work) runs `work` as ONE atomic unit (one PostgreSQL transaction in P8-9b):
+//   - every append made by `work` commits together, or none does;
+//   - if `work` throws, the unit is rolled back and the error is rethrown unchanged;
+//   - a refusal decided by `work` (it returns without appending) commits nothing.
+// The required order inside a unit (L-4): idempotency lookup → lock the player row (SELECT … FOR
+// UPDATE) → balance check → insert the transaction and its entries → update the projected balance.
+// Only the player row is ever locked, so units cannot deadlock (docs/09 §20.3).
+//
+// Obligations of every implementation, which the PostgreSQL adapter must enforce in the database
+// as constraints and triggers (L-7), not only in application code:
+//   - append() refuses (throws LedgerStoreError "rejected", nothing applied) a transaction that
+//     fails validatePosting(), reuses an idempotency key, is a second terminal settlement of a bet,
+//     is a terminal settlement without a committed stake, or would leave a player balance outside
+//     [0, MAX_MINOR];
+//   - a round-scoped transaction whose epoch is not the current, unexpired lease epoch is refused
+//     with `stale-epoch` (P8-7 fence_epoch(), SQLSTATE AQ001) and nothing is applied;
+//   - committed transactions and entries are append-only (P8-7 append_only(), AQ002);
+//   - `seq` strictly increases in commit order for every player account it touches.
+//
+// Failures of the store itself are reported as LedgerStoreError with one of three kinds, so the
+// wallet can say exactly what is known (docs/09 §36.3, A9):
+//   unavailable    the unit did not run or was rolled back before COMMIT was sent: nothing applied;
+//   rejected       the store refused a write (a constraint or trigger): rolled back, nothing
+//                  applied; this signals a defect in the caller and must be investigated;
+//   indeterminate  COMMIT was sent and no answer arrived: the unit may or may not have committed.
+
+import type { LedgerTransaction, PlayerAccountState, PostingPlan } from "./types";
+
+export type LedgerStoreFailure = "unavailable" | "rejected" | "indeterminate";
+
+export class LedgerStoreError extends Error {
+  override readonly name = "LedgerStoreError";
+  constructor(
+    readonly failure: LedgerStoreFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export type AppendResult =
+  | {
+      readonly status: "appended";
+      readonly transaction: LedgerTransaction;
+      /** The player's projected account after this transaction (unchanged if it has no player leg). */
+      readonly account: PlayerAccountState;
+    }
+  | { readonly status: "stale-epoch" };
+
+/** The operations available inside one atomic unit. */
+export interface LedgerScope {
+  /** The transaction with this idempotency key, committed or appended earlier in this unit, or null. */
+  findByKey(key: string): Promise<LedgerTransaction | null>;
+  /** The bet's terminal settlement (cashout, loss, jackpot or void), or null. */
+  findTerminal(betId: string): Promise<LedgerTransaction | null>;
+  /** Locks the player's account until the unit ends; its state, or null if it has none yet. */
+  lockPlayerAccount(playerId: string, currency: string): Promise<PlayerAccountState | null>;
+  /**
+   * Appends one transaction, creating the player account on its first credit and projecting the
+   * player's balance and ledgerSeq. `stale-epoch` applies nothing; after it, `work` must return.
+   */
+  append(plan: PostingPlan): Promise<AppendResult>;
+}
+
+export interface LedgerStore {
+  /** Runs `work` as one atomic unit (see the file header). */
+  transact<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T>;
+  /** The player's projected account, or null if it has none (a read; locks nothing). */
+  playerAccount(playerId: string, currency: string): Promise<PlayerAccountState | null>;
+}

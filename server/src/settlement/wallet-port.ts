@@ -1,0 +1,133 @@
+// WalletPort: the boundary between settlement and money (P8-9a; contract L-9). PLAY MONEY ONLY.
+//
+// NOT WIRED. Nothing in the gateway, HTTP routes, identity, startup, Round Authority, scheduler or
+// client calls this port (test/ledger/boundaries.test.ts). The money commands stay disabled (R-10:
+// future handlers belong only in onPrivilegedCommand's verified `decision.ok` branch, P8-10).
+//
+// Every method answers with a typed outcome and never throws:
+//   ok                 the transaction committed; its record and the player's balance after it.
+//   replayed           the same business fact with the same content was already committed: no new
+//                      effect; the original transaction is returned (L-5).
+//   conflict           the business key is already used with DIFFERENT content: no effect.
+//   insufficient-funds the stake exceeds the player's available balance: no effect.
+//   unknown-bet        a settlement names a bet with no committed stake: no effect.
+//   already-settled    the bet already has a terminal settlement of another kind: no effect.
+//   not-representable  a credit would take the balance above MAX_MINOR (the representability
+//                      bound, not an economic limit; L-1): no effect.
+//   stale-epoch        the writer's authority epoch is not the current lease epoch: no effect.
+//   invalid            a malformed command (or a win below its stake, M1-D14): no effect.
+//   unavailable        the store failed. INDETERMINATE for the caller (A9, docs/09 §36.3): it is
+//                      neither a success nor a business refusal. `applied` says what the store
+//                      knows: "no" (it did not run or it rolled back) or "unknown" (COMMIT sent,
+//                      no answer, or an unexpected error). Resolve it by retrying the SAME command:
+//                      the business key guarantees at most one effect (a committed original comes
+//                      back as `replayed`).
+//
+// The amounts are integers already computed by the caller: settleWin takes the payout in minor
+// units, so payout precision (OD-7), limits (OD-12), jackpot timing (OD-20) and the multiplier
+// contract (§18.5) stay in P8-10.
+
+import type { CommandFieldError } from "../ledger/keys";
+import type { LedgerTransaction, PlayerBalance, TerminalKind, WinKind } from "../ledger/types";
+
+/** Why a command is invalid: a malformed field, or a win whose payout is below its stake. */
+export type InvalidCommandReason = CommandFieldError | "epoch" | "kind" | "payout-below-stake";
+
+export interface GrantCommand {
+  readonly playerId: string;
+  readonly currency: string;
+  /** Required: there is no default grant amount (OD-15b undecided). */
+  readonly amountMinor: bigint;
+}
+
+export interface ReserveStakeCommand {
+  readonly betId: string;
+  readonly playerId: string;
+  readonly currency: string;
+  readonly stakeMinor: bigint;
+  readonly roundNumber: bigint;
+  readonly authorityEpoch: bigint;
+}
+
+export interface SettleWinCommand {
+  readonly betId: string;
+  readonly kind: WinKind;
+  readonly payoutMinor: bigint;
+  readonly authorityEpoch: bigint;
+}
+
+export interface SettleLossCommand {
+  readonly betId: string;
+  readonly authorityEpoch: bigint;
+}
+
+export interface VoidBetCommand {
+  readonly betId: string;
+  readonly authorityEpoch: bigint;
+}
+
+export interface Committed {
+  readonly status: "ok";
+  readonly transaction: LedgerTransaction;
+  readonly balance: PlayerBalance;
+}
+export interface Replayed {
+  readonly status: "replayed";
+  readonly transaction: LedgerTransaction;
+}
+export interface Conflict {
+  readonly status: "conflict";
+  readonly key: string;
+}
+export interface InsufficientFunds {
+  readonly status: "insufficient-funds";
+  readonly balance: PlayerBalance;
+}
+export interface UnknownBet {
+  readonly status: "unknown-bet";
+  readonly betId: string;
+}
+export interface AlreadySettled {
+  readonly status: "already-settled";
+  readonly betId: string;
+  readonly settledBy: TerminalKind;
+}
+export interface NotRepresentable {
+  readonly status: "not-representable";
+}
+export interface StaleEpoch {
+  readonly status: "stale-epoch";
+}
+export interface Invalid {
+  readonly status: "invalid";
+  readonly reason: InvalidCommandReason;
+}
+export interface Unavailable {
+  readonly status: "unavailable";
+  readonly applied: "no" | "unknown";
+  readonly reason:
+    "store-unavailable" | "store-rejected" | "commit-indeterminate" | "internal-error";
+}
+
+type Common = Committed | Replayed | Conflict | Invalid | Unavailable;
+
+export type GrantOutcome = Common | NotRepresentable;
+export type ReserveStakeOutcome = Common | InsufficientFunds | StaleEpoch;
+export type SettleOutcome = Common | UnknownBet | AlreadySettled | NotRepresentable | StaleEpoch;
+export type BalanceOutcome =
+  { readonly status: "ok"; readonly balance: PlayerBalance } | Invalid | Unavailable;
+
+export interface WalletPort {
+  /** Credits a player's one initial grant (key grant:{playerId}:initial). Nothing calls it (L-8). */
+  grant(command: GrantCommand): Promise<GrantOutcome>;
+  /** Moves the stake from the player to escrow (key stake:{betId}). */
+  reserveStake(command: ReserveStakeCommand): Promise<ReserveStakeOutcome>;
+  /** Settles a winning bet: escrow −stake, house −(payout − stake), player +payout. */
+  settleWin(command: SettleWinCommand): Promise<SettleOutcome>;
+  /** Settles a losing bet: escrow −stake, house +stake. */
+  settleLoss(command: SettleLossCommand): Promise<SettleOutcome>;
+  /** Refunds a bet: escrow −stake, player +stake (recovery, docs/09 §21.4). */
+  voidBet(command: VoidBetCommand): Promise<SettleOutcome>;
+  /** The player's balance and ledgerSeq; 0 and 0 if the player has no account yet. */
+  balance(playerId: string, currency: string): Promise<BalanceOutcome>;
+}

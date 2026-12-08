@@ -1,0 +1,316 @@
+// TEST ONLY (P8-9a): an in-memory LedgerStore, the oracle for the ledger core tests on a machine
+// without PostgreSQL. It is NOT durable storage and NOT evidence for the database (FI-9): the
+// PostgreSQL adapter and its constraints are P8-9b. No production code may import it
+// (test/ledger/boundaries.test.ts).
+//
+// Mirrored rules (the obligations listed in src/ledger/store.ts):
+//   - one unit at a time: transact() is serialized by a FIFO lock (stronger than PostgreSQL's
+//     per-player row lock; it models "the decision runs under the lock", nothing more);
+//   - every scope operation yields to the event loop first, so a broken serialization would let
+//     concurrent units interleave between their reads and their writes;
+//   - appends are staged in the unit and applied in one synchronous step at commit: a unit that
+//     throws, is fenced or fails commits nothing;
+//   - append() enforces the database constraints as a backstop (LedgerStoreError "rejected"):
+//     validatePosting(), entries in the plan's currency, a unique key, one terminal settlement per
+//     bet, a terminal only after a committed stake, an epoch on exactly the round-scoped kinds, and
+//     player balances in [0, MAX_MINOR]; commit re-checks key and terminal uniqueness and applies
+//     balance DELTAS to the committed rows (as `UPDATE … SET balance = balance + $delta` would);
+//   - the fence: a round-scoped append whose epoch is not `currentEpoch` answers `stale-epoch` and
+//     poisons the unit (PostgreSQL aborts the transaction on AQ001), so nothing in it commits;
+//   - `seq` comes from a counter that is never rolled back, like a database sequence: aborted units
+//     leave gaps; committed seqs strictly increase.
+//
+// Test controls:
+//   currentEpoch        the lease epoch the fence accepts (default 1n).
+//   faults              faults for the next units, consumed one per unit, in order:
+//     "unavailable-before"         the unit never starts (nothing applied; `work` never runs);
+//     "unavailable-before-commit"  `work` runs, the connection drops before COMMIT (rolled back);
+//     "indeterminate-lost"         COMMIT sent, the unit did NOT commit, no answer arrives;
+//     "indeterminate-committed"    COMMIT sent, the unit DID commit, the answer is lost.
+//   failReads           playerAccount() throws LedgerStoreError "unavailable".
+//   snapshot()          a consistent copy of every committed transaction and player account.
+import { isBalance } from "../../src/ledger/money";
+import { playerDelta, validatePosting } from "../../src/ledger/posting";
+import type { LedgerSnapshot } from "../../src/ledger/reconcile";
+import {
+  LedgerStoreError,
+  type AppendResult,
+  type LedgerScope,
+  type LedgerStore,
+} from "../../src/ledger/store";
+import {
+  accountKey,
+  isTerminalKind,
+  type Entry,
+  type LedgerTransaction,
+  type PlayerAccountState,
+  type PostingPlan,
+} from "../../src/ledger/types";
+
+export type LedgerFault =
+  | "unavailable-before"
+  | "unavailable-before-commit"
+  | "indeterminate-lost"
+  | "indeterminate-committed";
+
+const yieldNow = () => Promise.resolve();
+
+function freezeTransaction(plan: PostingPlan, seq: bigint): LedgerTransaction {
+  const entries = plan.entries.map((e): Entry =>
+    Object.freeze({
+      account: Object.freeze({ ...e.account }),
+      currency: e.currency,
+      amountMinor: e.amountMinor,
+    }),
+  );
+  return Object.freeze({ ...plan, entries: Object.freeze(entries), seq });
+}
+
+const playerKey = (playerId: string, currency: string) =>
+  accountKey({ owner: "player", playerId, currency });
+
+const reject = (message: string) => new LedgerStoreError("rejected", message);
+
+class Unit {
+  readonly staged: LedgerTransaction[] = [];
+  readonly stagedByKey = new Map<string, LedgerTransaction>();
+  readonly stagedTerminal = new Map<string, LedgerTransaction>();
+  /** Per player account: the net delta and the last seq this unit applies to it. */
+  readonly deltas = new Map<
+    string,
+    { playerId: string; currency: string; delta: bigint; seq: bigint }
+  >();
+  poisoned = false;
+
+  constructor(private readonly store: MemoryLedgerStore) {}
+
+  find(key: string): LedgerTransaction | null {
+    return this.stagedByKey.get(key) ?? this.store.committedByKey(key);
+  }
+
+  terminal(betId: string): LedgerTransaction | null {
+    return this.stagedTerminal.get(betId) ?? this.store.committedTerminal(betId);
+  }
+
+  account(playerId: string, currency: string): PlayerAccountState | null {
+    const key = playerKey(playerId, currency);
+    const base = this.store.committedAccount(key);
+    const staged = this.deltas.get(key);
+    if (staged === undefined) return base;
+    return {
+      playerId,
+      currency,
+      balanceMinor: (base?.balanceMinor ?? 0n) + staged.delta,
+      ledgerSeq: staged.seq,
+    };
+  }
+
+  readonly scope: LedgerScope = {
+    findByKey: async (key) => {
+      await yieldNow();
+      return this.find(key);
+    },
+    findTerminal: async (betId) => {
+      await yieldNow();
+      return this.terminal(betId);
+    },
+    lockPlayerAccount: async (playerId, currency) => {
+      await yieldNow();
+      return this.account(playerId, currency);
+    },
+    append: async (plan): Promise<AppendResult> => {
+      await yieldNow();
+      if (this.poisoned) throw reject("the unit was aborted by an earlier statement");
+      const roundScoped = plan.kind !== "grant";
+      if (roundScoped !== (plan.authorityEpoch !== null)) {
+        throw reject(`${plan.key}: epoch must be set exactly on round-scoped kinds`);
+      }
+      if (plan.authorityEpoch !== null && plan.authorityEpoch !== this.store.currentEpoch) {
+        this.poisoned = true;
+        return { status: "stale-epoch" };
+      }
+      const violation = validatePosting(plan.entries);
+      if (violation !== null) throw reject(`${plan.key}: ${violation}`);
+      if (plan.entries.some((e) => e.currency !== plan.currency)) {
+        throw reject(`${plan.key}: an entry is not in the transaction's currency`);
+      }
+      if (this.find(plan.key) !== null) throw reject(`${plan.key}: duplicate idempotency key`);
+      if (isTerminalKind(plan.kind)) {
+        if (plan.betId === null || this.find(`stake:${plan.betId}`) === null) {
+          throw reject(`${plan.key}: terminal settlement without a committed stake`);
+        }
+        if (this.terminal(plan.betId) !== null) throw reject(`${plan.key}: bet already settled`);
+      }
+      const touched = new Map<string, { playerId: string; currency: string }>();
+      for (const e of plan.entries) {
+        if (e.account.owner === "player") {
+          touched.set(accountKey(e.account), {
+            playerId: e.account.playerId,
+            currency: e.currency,
+          });
+        }
+      }
+      for (const { playerId, currency } of touched.values()) {
+        const current = this.account(playerId, currency)?.balanceMinor ?? 0n;
+        const next = current + playerDelta(plan.entries, playerId, currency);
+        if (!isBalance(next)) throw reject(`${plan.key}: player balance would be ${next}`);
+      }
+
+      const tx = freezeTransaction(plan, this.store.takeSeq());
+      this.staged.push(tx);
+      this.stagedByKey.set(tx.key, tx);
+      if (isTerminalKind(tx.kind) && tx.betId !== null) this.stagedTerminal.set(tx.betId, tx);
+      for (const [key, { playerId, currency }] of touched) {
+        const prior = this.deltas.get(key);
+        this.deltas.set(key, {
+          playerId,
+          currency,
+          delta: (prior?.delta ?? 0n) + playerDelta(plan.entries, playerId, currency),
+          seq: tx.seq,
+        });
+      }
+      const account = this.account(plan.playerId, plan.currency) ?? {
+        playerId: plan.playerId,
+        currency: plan.currency,
+        balanceMinor: 0n,
+        ledgerSeq: 0n,
+      };
+      return { status: "appended", transaction: tx, account: Object.freeze({ ...account }) };
+    },
+  };
+}
+
+export class MemoryLedgerStore implements LedgerStore {
+  currentEpoch = 1n;
+  readonly faults: LedgerFault[] = [];
+  failReads = false;
+  commits = 0;
+  aborts = 0;
+
+  private readonly transactions: LedgerTransaction[] = [];
+  private readonly byKey = new Map<string, LedgerTransaction>();
+  private readonly terminalByBet = new Map<string, LedgerTransaction>();
+  private readonly accounts = new Map<string, PlayerAccountState>();
+  private seqCounter = 0n;
+  private tail: Promise<void> = Promise.resolve();
+
+  async transact<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T> {
+    const release = await this.acquire();
+    try {
+      const fault = this.faults.shift();
+      if (fault === "unavailable-before") {
+        throw new LedgerStoreError("unavailable", "injected: the unit could not start");
+      }
+      const unit = new Unit(this);
+      let result: T;
+      try {
+        result = await work(unit.scope);
+      } catch (error) {
+        this.aborts += 1;
+        throw error;
+      }
+      if (fault === "unavailable-before-commit") {
+        this.aborts += 1;
+        throw new LedgerStoreError("unavailable", "injected: connection lost before COMMIT");
+      }
+      if (fault === "indeterminate-lost") {
+        this.aborts += 1;
+        throw new LedgerStoreError("indeterminate", "injected: COMMIT unanswered (not committed)");
+      }
+      if (unit.poisoned) {
+        this.aborts += 1;
+      } else {
+        this.commit(unit);
+      }
+      if (fault === "indeterminate-committed") {
+        throw new LedgerStoreError("indeterminate", "injected: COMMIT unanswered (committed)");
+      }
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  async playerAccount(playerId: string, currency: string): Promise<PlayerAccountState | null> {
+    await yieldNow();
+    if (this.failReads) throw new LedgerStoreError("unavailable", "injected: read failed");
+    return this.committedAccount(playerKey(playerId, currency));
+  }
+
+  /** A consistent copy of the committed ledger (transactions are frozen, in seq order). */
+  snapshot(): LedgerSnapshot {
+    return {
+      transactions: [...this.transactions],
+      playerAccounts: [...this.accounts.values()],
+    };
+  }
+
+  get transactionCount(): number {
+    return this.transactions.length;
+  }
+
+  committedByKey(key: string): LedgerTransaction | null {
+    return this.byKey.get(key) ?? null;
+  }
+
+  committedTerminal(betId: string): LedgerTransaction | null {
+    return this.terminalByBet.get(betId) ?? null;
+  }
+
+  committedAccount(key: string): PlayerAccountState | null {
+    return this.accounts.get(key) ?? null;
+  }
+
+  takeSeq(): bigint {
+    this.seqCounter += 1n;
+    return this.seqCounter;
+  }
+
+  /** Applies a unit in one synchronous step, after re-checking it against the committed state. */
+  private commit(unit: Unit): void {
+    const next = new Map<string, PlayerAccountState>();
+    for (const tx of unit.staged) {
+      if (this.byKey.has(tx.key)) {
+        this.aborts += 1;
+        throw reject(`${tx.key}: duplicate idempotency key at commit`);
+      }
+      if (isTerminalKind(tx.kind) && tx.betId !== null && this.terminalByBet.has(tx.betId)) {
+        this.aborts += 1;
+        throw reject(`${tx.key}: bet already settled at commit`);
+      }
+    }
+    for (const [key, d] of unit.deltas) {
+      const base = this.accounts.get(key);
+      const balanceMinor = (base?.balanceMinor ?? 0n) + d.delta;
+      if (!isBalance(balanceMinor) || d.seq <= (base?.ledgerSeq ?? 0n)) {
+        this.aborts += 1;
+        throw reject(`${key}: balance ${balanceMinor} or seq ${d.seq} refused at commit`);
+      }
+      next.set(
+        key,
+        Object.freeze({
+          playerId: d.playerId,
+          currency: d.currency,
+          balanceMinor,
+          ledgerSeq: d.seq,
+        }),
+      );
+    }
+    for (const tx of unit.staged) {
+      this.transactions.push(tx);
+      this.byKey.set(tx.key, tx);
+      if (isTerminalKind(tx.kind) && tx.betId !== null) this.terminalByBet.set(tx.betId, tx);
+    }
+    for (const [key, account] of next) this.accounts.set(key, account);
+    this.commits += 1;
+  }
+
+  /** A FIFO lock: resolves with this unit's release once every earlier unit has released. */
+  private acquire(): Promise<() => void> {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const previous = this.tail;
+    this.tail = previous.then(() => held);
+    return previous.then(() => release);
+  }
+}

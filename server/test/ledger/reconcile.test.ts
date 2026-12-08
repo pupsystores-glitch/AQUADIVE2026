@@ -1,0 +1,298 @@
+// P8-9a reconciliation (contract L-3, L-5, L-6): a healthy ledger has no finding, and each
+// intentional corruption of a snapshot is detected with the expected finding.
+import { beforeAll, describe, expect, it } from "vitest";
+import { digestOf, MAX_INT64 } from "../../src/ledger/keys";
+import { lossEntries } from "../../src/ledger/posting";
+import { reconcile, type FindingCode, type LedgerSnapshot } from "../../src/ledger/reconcile";
+import type { Entry, LedgerTransaction } from "../../src/ledger/types";
+import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
+import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
+
+const P1 = "0190a0b0-0000-7000-8000-000000000001";
+const P2 = "0190a0b0-0000-7000-8000-000000000002";
+const bet = (n: number) => `0190a0b0-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
+const [B1, B2, B3, B4, B5] = [1, 2, 3, 4, 5].map((n) => bet(0xb0 + n)) as [
+  string,
+  string,
+  string,
+  string,
+  string,
+];
+
+let healthy: LedgerSnapshot;
+
+beforeAll(async () => {
+  const store = new MemoryLedgerStore();
+  const wallet = new InternalLedgerWallet(store);
+  const ok = (r: { status: string }) => expect(r.status).toBe("ok");
+  ok(await wallet.grant({ playerId: P1, currency: "AQC", amountMinor: 10_000n }));
+  ok(await wallet.grant({ playerId: P2, currency: "AQC", amountMinor: 5_000n }));
+  const place = (betId: string, playerId: string, stakeMinor: bigint) =>
+    wallet.reserveStake({
+      betId,
+      playerId,
+      currency: "AQC",
+      stakeMinor,
+      roundNumber: 3n,
+      authorityEpoch: 1n,
+    });
+  ok(await place(B1, P1, 1_000n));
+  ok(await place(B2, P1, 500n));
+  ok(await place(B3, P2, 700n));
+  ok(await place(B4, P2, 300n));
+  ok(await place(B5, P1, 200n));
+  ok(
+    await wallet.settleWin({ betId: B1, kind: "cashout", payoutMinor: 2_500n, authorityEpoch: 1n }),
+  );
+  ok(await wallet.settleLoss({ betId: B2, authorityEpoch: 1n }));
+  ok(await wallet.voidBet({ betId: B3, authorityEpoch: 1n }));
+  ok(
+    await wallet.settleWin({ betId: B4, kind: "jackpot", payoutMinor: 9_000n, authorityEpoch: 1n }),
+  );
+  healthy = store.snapshot();
+});
+
+const at = (snap: LedgerSnapshot, key: string) => {
+  const i = snap.transactions.findIndex((t) => t.key === key);
+  if (i < 0) throw new Error(`no ${key}`);
+  return i;
+};
+const patchTx = (
+  snap: LedgerSnapshot,
+  key: string,
+  patch: (tx: LedgerTransaction) => Partial<LedgerTransaction> | Record<string, unknown>,
+): LedgerSnapshot => {
+  const i = at(snap, key);
+  return {
+    ...snap,
+    transactions: snap.transactions.map((t, j) =>
+      j === i ? ({ ...t, ...patch(t) } as LedgerTransaction) : t,
+    ),
+  };
+};
+const mapEntries = (tx: LedgerTransaction, f: (e: Entry) => Entry) => ({
+  entries: tx.entries.map(f),
+});
+const isPlayer = (e: Entry) => e.account.owner === "player";
+const codes = (snap: LedgerSnapshot) => [...new Set(reconcile(snap).findings.map((f) => f.code))];
+const expectFindings = (snap: LedgerSnapshot, expected: FindingCode[]) => {
+  const report = reconcile(snap);
+  expect(report.ok).toBe(false);
+  expect(codes(snap)).toEqual(expect.arrayContaining(expected));
+  return report;
+};
+
+describe("a healthy ledger", () => {
+  it("reconciles with no finding", () => {
+    const report = reconcile(healthy);
+    expect(report.findings).toEqual([]);
+    expect(report.ok).toBe(true);
+    expect(report.transactionCount).toBe(11);
+    expect(report.openBets).toBe(1);
+    expect(report.settledBets).toBe(4);
+  });
+
+  it("derives every account balance exactly", () => {
+    const b = reconcile(healthy).balances;
+    expect(b.get(`player:${P1}:AQC`)).toBe(10_000n - 1_000n - 500n - 200n + 2_500n);
+    expect(b.get(`player:${P2}:AQC`)).toBe(5_000n - 700n - 300n + 700n + 9_000n);
+    expect(b.get("issuance:AQC")).toBe(-15_000n);
+    expect(b.get("escrow:AQC")).toBe(200n);
+    expect(b.get("house:AQC")).toBe(-1_500n + 500n - 8_700n);
+  });
+
+  it("an empty ledger reconciles", () => {
+    expect(reconcile({ transactions: [], playerAccounts: [] }).ok).toBe(true);
+  });
+});
+
+describe("intentional corruption is detected", () => {
+  it("a changed entry amount (unbalanced transaction)", () => {
+    const snap = patchTx(healthy, `cashout:${B1}`, (tx) =>
+      mapEntries(tx, (e) => (isPlayer(e) ? { ...e, amountMinor: e.amountMinor + 1n } : e)),
+    );
+    expectFindings(snap, [
+      "posting-invalid",
+      "posting-rule-mismatch",
+      "currency-unbalanced",
+      "player-balance-mismatch",
+    ]);
+  });
+
+  it("a missing transaction", () => {
+    const snap = {
+      ...healthy,
+      transactions: healthy.transactions.filter((t) => t.key !== `stake:${B2}`),
+    };
+    expectFindings(snap, ["stake-missing", "player-balance-mismatch", "escrow-total-mismatch"]);
+  });
+
+  it("a duplicated transaction", () => {
+    const tx = healthy.transactions[at(healthy, `stake:${B5}`)]!;
+    const snap = { ...healthy, transactions: [...healthy.transactions, tx] };
+    expectFindings(snap, ["duplicate-key", "seq-order", "player-balance-mismatch"]);
+  });
+
+  it("a tampered projected balance", () => {
+    const snap = {
+      ...healthy,
+      playerAccounts: healthy.playerAccounts.map((a) =>
+        a.playerId === P1 ? { ...a, balanceMinor: a.balanceMinor + 1n } : a,
+      ),
+    };
+    expect(codes(snap)).toEqual(["player-balance-mismatch"]);
+  });
+
+  it("a tampered projected ledgerSeq", () => {
+    const snap = {
+      ...healthy,
+      playerAccounts: healthy.playerAccounts.map((a) =>
+        a.playerId === P2 ? { ...a, ledgerSeq: a.ledgerSeq - 1n } : a,
+      ),
+    };
+    expect(codes(snap)).toEqual(["player-ledger-seq-mismatch"]);
+  });
+
+  it("a negative projected balance", () => {
+    const snap = {
+      ...healthy,
+      playerAccounts: healthy.playerAccounts.map((a) =>
+        a.playerId === P2 ? { ...a, balanceMinor: -1n } : a,
+      ),
+    };
+    expectFindings(snap, ["player-balance-mismatch", "player-balance-out-of-range"]);
+  });
+
+  it("a missing or duplicated projection", () => {
+    const missing = { ...healthy, playerAccounts: healthy.playerAccounts.slice(1) };
+    expect(codes(missing)).toEqual(["player-account-missing"]);
+    const dup = {
+      ...healthy,
+      playerAccounts: [...healthy.playerAccounts, healthy.playerAccounts[0]!],
+    };
+    expect(codes(dup)).toEqual(["player-account-duplicate"]);
+  });
+
+  it("a tampered digest, unless digest verification is off", () => {
+    const snap = patchTx(healthy, `stake:${B1}`, () => ({ digest: "f".repeat(64) }));
+    expect(codes(snap)).toEqual(["digest-mismatch"]);
+    expect(reconcile(snap, { verifyDigests: false }).ok).toBe(true);
+  });
+
+  it("a payout rewritten consistently but without its digest", () => {
+    const snap = patchTx(healthy, `cashout:${B1}`, (tx) => ({
+      amountMinor: 2_600n,
+      entries: tx.entries.map((e) =>
+        isPlayer(e)
+          ? { ...e, amountMinor: 2_600n }
+          : e.account.owner === "house"
+            ? { ...e, amountMinor: -1_600n }
+            : e,
+      ),
+    }));
+    expect(codes(snap)).toEqual(["digest-mismatch", "player-balance-mismatch"]);
+  });
+
+  it("a key not derived from its fact", () => {
+    const snap = patchTx(healthy, `void:${B3}`, () => ({ key: `void:${B4}` }));
+    expectFindings(snap, ["key-mismatch"]);
+  });
+
+  it("an entry whose currency differs from its account's", () => {
+    const snap = patchTx(healthy, `stake:${B5}`, (tx) =>
+      mapEntries(tx, (e) => (e.account.owner === "escrow" ? { ...e, currency: "XQA" } : e)),
+    );
+    expectFindings(snap, ["posting-invalid", "posting-rule-mismatch"]);
+  });
+
+  it("a second terminal settlement of one bet", () => {
+    const last = healthy.transactions.at(-1)!;
+    const second: LedgerTransaction = Object.freeze({
+      kind: "loss",
+      key: `loss:${B1}`,
+      digest: digestOf({ kind: "loss", betId: B1 }),
+      playerId: P1,
+      currency: "AQC",
+      betId: B1,
+      roundNumber: 3n,
+      authorityEpoch: 1n,
+      amountMinor: 1_000n,
+      stakeMinor: 1_000n,
+      entries: lossEntries("AQC", 1_000n),
+      seq: last.seq + 1n,
+    });
+    const snap = { ...healthy, transactions: [...healthy.transactions, second] };
+    expect(codes(snap)).toEqual([
+      "terminal-duplicate",
+      "bet-escrow-mismatch",
+      "escrow-total-mismatch",
+    ]);
+  });
+
+  it("a terminal whose stake differs from the bet's stake", () => {
+    const snap = patchTx(healthy, `loss:${B2}`, () => ({
+      amountMinor: 400n,
+      stakeMinor: 400n,
+      entries: lossEntries("AQC", 400n),
+    }));
+    expectFindings(snap, [
+      "terminal-stake-mismatch",
+      "bet-escrow-mismatch",
+      "escrow-total-mismatch",
+    ]);
+  });
+
+  it("a balanced posting that breaks its rule (the win credited to another player)", () => {
+    const snap = patchTx(healthy, `cashout:${B1}`, (tx) =>
+      mapEntries(tx, (e) =>
+        isPlayer(e) ? { ...e, account: { owner: "player", playerId: P2, currency: "AQC" } } : e,
+      ),
+    );
+    expectFindings(snap, ["posting-rule-mismatch", "player-balance-mismatch"]);
+  });
+
+  it("a stake whose escrow leg was redirected to the house", () => {
+    const snap = patchTx(healthy, `stake:${B5}`, (tx) =>
+      mapEntries(tx, (e) =>
+        e.account.owner === "escrow" ? { ...e, account: { owner: "house", currency: "AQC" } } : e,
+      ),
+    );
+    expectFindings(snap, ["posting-rule-mismatch", "bet-escrow-mismatch", "escrow-total-mismatch"]);
+  });
+
+  it("a history in which a balance went negative (stake before its grant)", () => {
+    const txs = [...healthy.transactions];
+    const g = at(healthy, `grant:${P1}:initial`);
+    const s = at(healthy, `stake:${B1}`);
+    [txs[g], txs[s]] = [txs[s]!, txs[g]!];
+    expectFindings({ ...healthy, transactions: txs }, ["seq-order", "player-balance-out-of-range"]);
+  });
+
+  it("a zero leg", () => {
+    const snap = patchTx(healthy, `loss:${B2}`, (tx) => ({
+      entries: [
+        ...tx.entries,
+        { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: 0n },
+      ],
+    }));
+    expectFindings(snap, ["posting-invalid", "posting-rule-mismatch"]);
+  });
+
+  it("a malformed field (round-scoped transaction without an epoch)", () => {
+    const snap = patchTx(healthy, `stake:${B4}`, () => ({ authorityEpoch: null }));
+    expectFindings(snap, ["invalid-field"]);
+  });
+
+  it("malformed entries", () => {
+    const snap = patchTx(healthy, `stake:${B4}`, () => ({ entries: "none" }));
+    expectFindings(snap, ["invalid-field", "posting-invalid"]);
+  });
+
+  it("an out-of-range sequence number", () => {
+    const zero = patchTx(healthy, `grant:${P1}:initial`, () => ({ seq: 0n }));
+    expectFindings(zero, ["seq-order"]);
+    const last = healthy.transactions.at(-1)!;
+    const huge = patchTx(healthy, last.key, () => ({ seq: MAX_INT64 + 1n }));
+    expectFindings(huge, ["seq-order"]);
+  });
+});
