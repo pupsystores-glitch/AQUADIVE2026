@@ -53,8 +53,22 @@ export const ENV = {
   shutdownGraceMs: "AQUADIVE_SHUTDOWN_GRACE_MS",
 } as const;
 
+/**
+ * P8-8 runtime identity (guest sessions, /ws-ticket, WebSocket `auth.resume`): DEVELOPMENT ONLY,
+ * off unless explicitly enabled. Parsed by `parseIdentityConfig`, separately from `ServerConfig`,
+ * so the database URL (a secret) never travels with the configuration the gateway receives.
+ */
+export const IDENTITY_ENV = {
+  enabled: "AQUADIVE_IDENTITY_ENABLED",
+  /** Loopback PostgreSQL URL of the least-privilege runtime role (`aquadive_app`). A secret. */
+  databaseUrl: "AQUADIVE_IDENTITY_DATABASE_URL",
+} as const;
+
 const ENV_PREFIX = "AQUADIVE_";
-const KNOWN_ENV: ReadonlySet<string> = new Set(Object.values(ENV));
+const KNOWN_ENV: ReadonlySet<string> = new Set([
+  ...Object.values(ENV),
+  ...Object.values(IDENTITY_ENV),
+]);
 
 export const DEFAULTS = {
   host: "127.0.0.1",
@@ -184,7 +198,7 @@ export function parseConfig(env: Readonly<Record<string, string | undefined>>): 
   }
 
   const known: Record<string, string> = {};
-  for (const key of KNOWN_ENV) {
+  for (const key of Object.values(ENV)) {
     const value = env[key];
     if (value !== undefined) known[key] = value;
   }
@@ -214,5 +228,59 @@ export function parseConfig(env: Readonly<Record<string, string | undefined>>): 
       shutdownGraceMs: e[ENV.shutdownGraceMs],
       tickHz: SERVER_TICK_HZ,
     },
+  };
+}
+
+/** The runtime identity settings; `databaseUrl` is a secret (redacted when serialized). */
+export interface IdentityRuntimeConfig {
+  readonly databaseUrl: string;
+}
+
+export type IdentityConfigResult =
+  | { readonly ok: true; readonly identity: IdentityRuntimeConfig | null }
+  | { readonly ok: false; readonly errors: readonly string[] };
+
+/**
+ * Parse the P8-8 runtime identity settings (`IDENTITY_ENV`) for an already valid `server`
+ * configuration. `identity` is null (the P8-2 default: no identity route, `auth.resume` refused)
+ * unless `AQUADIVE_IDENTITY_ENABLED=true`. Enabling it is refused with NODE_ENV=production or a
+ * non-loopback server bind (identity is local development only), and needs the database URL; a
+ * database URL without the switch is refused too (it never enables identity by itself). The URL's
+ * own rules (postgres://, loopback host) are checked at startup by `persistence/db.ts`. Never
+ * throws; errors never contain values.
+ */
+export function parseIdentityConfig(
+  env: Readonly<Record<string, string | undefined>>,
+  server: Pick<ServerConfig, "host">,
+): IdentityConfigResult {
+  const flag = env[IDENTITY_ENV.enabled];
+  const url = env[IDENTITY_ENV.databaseUrl];
+  if (flag !== undefined && flag !== "true" && flag !== "false") {
+    return { ok: false, errors: [`${IDENTITY_ENV.enabled}: expected one of true, false`] };
+  }
+  if (flag !== "true") {
+    return url === undefined
+      ? { ok: true, identity: null }
+      : {
+          ok: false,
+          errors: [`${IDENTITY_ENV.databaseUrl}: set but ${IDENTITY_ENV.enabled} is not true`],
+        };
+  }
+  const errors: string[] = [];
+  if (env.NODE_ENV === "production") {
+    errors.push(`${IDENTITY_ENV.enabled}: development only (refused with NODE_ENV=production)`);
+  }
+  if (!isLoopbackHost(server.host)) {
+    errors.push(
+      `${IDENTITY_ENV.enabled}: requires a loopback ${ENV.host} (local development only)`,
+    );
+  }
+  if (url === undefined || url.trim() === "") {
+    errors.push(`${IDENTITY_ENV.databaseUrl}: required when ${IDENTITY_ENV.enabled}=true`);
+  }
+  if (errors.length > 0 || url === undefined) return { ok: false, errors };
+  return {
+    ok: true,
+    identity: Object.freeze({ databaseUrl: url, toJSON: () => ({ databaseUrl: "[redacted]" }) }),
   };
 }

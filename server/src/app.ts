@@ -8,8 +8,11 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import type { ServerConfig } from "./config";
 import { registerGateway, type GatewayHandle } from "./gateway/server";
+import { registerAuthRoutes } from "./http/auth";
 import { registerErrorHandlers } from "./http/error-handlers";
 import { registerHealthRoutes } from "./http/health";
+import { registerWsTicketRoute } from "./http/ws-ticket";
+import type { IdentityService } from "./identity/service";
 import { loggerOptions, type LogDestination } from "./ops/logger";
 import { Readiness } from "./ops/readiness";
 
@@ -29,6 +32,13 @@ const RESPONSE_HEADERS = {
 export interface AppOptions {
   /** Capture log lines instead of writing them to stdout (tests). */
   readonly logStream?: LogDestination;
+  /**
+   * P8-8 identity (guest sessions, /ws-ticket, WebSocket `auth.resume`). Without it no identity
+   * route exists and `auth.resume` is refused (the P8-2 skeleton and the spectator mode are
+   * unchanged). The caller owns the store and its pool; the
+   * app starts and stops the revocation sweep with its own lifecycle.
+   */
+  readonly identity?: IdentityService;
 }
 
 export interface ServerApp {
@@ -54,7 +64,14 @@ export async function buildApp(config: ServerConfig, options: AppOptions = {}): 
   });
   registerErrorHandlers(app);
   registerHealthRoutes(app, readiness);
-  const gateway = await registerGateway(app, { config, readiness });
+  const { identity } = options;
+  if (identity !== undefined) {
+    registerAuthRoutes(app, identity, config.allowedOrigins);
+    registerWsTicketRoute(app, identity, config.allowedOrigins);
+    app.addHook("onReady", async () => identity.start(app.log)); // sweep failures are logged
+    app.addHook("onClose", async () => identity.stop());
+  }
+  const gateway = await registerGateway(app, { config, readiness, identity });
 
   return { app, readiness, gateway };
 }

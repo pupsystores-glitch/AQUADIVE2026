@@ -29,6 +29,7 @@ const ROUND = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
 const BET0 = "0193f6a2-7c1e-7b20-9c3d-5e6f70819203";
 const BET1 = "0193f6a2-7c1e-7c30-ad4e-6f7081920314";
 const SESSION = "6b1f0c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+const PLAYER_ID = "0193f6a2-7c1e-7d40-be5f-708192031425";
 const HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const SEED = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
@@ -123,6 +124,12 @@ export const GOLDEN_V1: readonly GoldenFrame[] = [
   server(
     "auth.ok",
     `{"v":1,"t":"auth.ok","seq":2,"ts":"1731940000180","re":"${REQ_AUTH}","p":{"player":${PLAYER_IDLE}}}`,
+  ),
+  // Added by the P8-8 amendment (OD-18.15, 2026-12-07): an authenticated guest
+  // before the wallet exists (P8-9): explicit identity, no financial state.
+  server(
+    "auth.ok without wallet",
+    `{"v":1,"t":"auth.ok","seq":2,"ts":"1731940000180","re":"${REQ_AUTH}","p":{"playerId":"${PLAYER_ID}"}}`,
   ),
   server(
     "bet.accepted slot 0",

@@ -9,7 +9,7 @@
 // | Type                 | `re`     | Payload |
 // |----------------------|----------|---------|
 // | `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, player? }` |
-// | `auth.ok`            | required | `{ player }` |
+// | `auth.ok`            | required | `{ playerId?, player? }` — at least one (P8-8 amendment) |
 // | `sync.snapshot`      | required | `{ snapshot, player? }` — `player` for authenticated sessions |
 // | `pong`               | required | `{ clientTs, serverTimeMs }` |
 // | `bet.accepted`       | required | `{ betId, roundId, slot, amountMinor, currency, balanceMinor }` |
@@ -34,6 +34,7 @@ import {
   ChestIdSchema,
   CounterSchema,
   integerIn,
+  PlayerIdSchema,
   RoundIdSchema,
   SessionIdSchema,
   SlotSchema,
@@ -67,7 +68,23 @@ export const WelcomePayload = z.object({
   player: PlayerPrivateStateSchema.optional(),
 });
 
-export const AuthOkPayload = z.object({ player: PlayerPrivateStateSchema });
+// `auth.ok` acknowledges a successful `auth.resume`: the connection is now
+// bound to one authenticated player (P8-8 amendment, owner directive OD-18.15
+// option A, 2026-12-07; src/protocol/README.md §21).
+// - `playerId`: WHO the connection is authenticated as (server-issued UUIDv7,
+//   docs/09 §19.1). Never taken from a client (docs/09 §9.4).
+// - `player`: the player's private state. Optional: before the wallet (P8-9 /
+//   OD-15) the server has no balance, currency or ledger sequence to report,
+//   and it never fills the gap with invented or placeholder values.
+// At least one is present (`{}` is refused). Both are optional only so that the
+// earlier draft frame `{ player }` stays valid; a server built from P8-8 on
+// always sends `playerId`.
+export const AuthOkPayload = z
+  .object({
+    playerId: PlayerIdSchema.optional(),
+    player: PlayerPrivateStateSchema.optional(),
+  })
+  .refine((p) => p.playerId !== undefined || p.player !== undefined, "empty auth.ok");
 
 export const SyncSnapshotPayload = z.object({
   snapshot: PublicSnapshotSchema,

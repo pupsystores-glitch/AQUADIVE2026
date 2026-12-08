@@ -12,6 +12,8 @@ import { GOLDEN_V1 } from "./test/golden-v1";
 import { PROTOCOL_STATUS } from "./version";
 
 const AMENDMENT_FRAME = "welcome without a round";
+// Frames added by LATER amendments (each pinned by its own test): not part of this pin.
+const LATER_AMENDMENT_FRAMES: readonly string[] = ["auth.ok without wallet"]; // P8-8, auth-ok.test.ts
 const golden = (name: string) => GOLDEN_V1.find((g) => g.name === name)!.frame;
 
 // FNV-1a 64 over [name, direction, frame] of every pre-amendment frame, in
@@ -82,10 +84,12 @@ describe("welcome without a snapshot (P8-2 exception)", () => {
 });
 
 describe("pre-amendment golden frames (compatibility)", () => {
-  const preAmendment = GOLDEN_V1.filter((g) => g.name !== AMENDMENT_FRAME);
+  const preAmendment = GOLDEN_V1.filter(
+    (g) => g.name !== AMENDMENT_FRAME && !LATER_AMENDMENT_FRAMES.includes(g.name),
+  );
 
   it("the amendment added exactly one frame", () => {
-    expect(GOLDEN_V1.length).toBe(PRE_AMENDMENT_COUNT + 1);
+    expect(GOLDEN_V1.length).toBe(PRE_AMENDMENT_COUNT + 1 + LATER_AMENDMENT_FRAMES.length);
     expect(preAmendment.length).toBe(PRE_AMENDMENT_COUNT);
   });
 

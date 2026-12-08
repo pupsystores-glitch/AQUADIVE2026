@@ -351,6 +351,9 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "audit_log:INSERT",
         "audit_log:SELECT",
         "authority_lease:SELECT",
+        // P8-8 (migration 0005): identity tables, read only at table level; INSERT is granted per
+        // column (OD-18.18 S-2, checked below), so no table-level identity INSERT may appear here.
+        "players:SELECT",
         "round_reveals:INSERT",
         "round_reveals:SELECT",
         "rounds:INSERT",
@@ -358,6 +361,8 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "schema_migrations:SELECT",
         "seed_chains:INSERT",
         "seed_chains:SELECT",
+        "sessions:SELECT",
+        "ws_tickets:SELECT",
       ].sort(),
     );
     const cols = await admin.query(
@@ -388,8 +393,42 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "seed_chains.retired_at",
         "seed_chains.retired_reason",
         "seed_chains.write_epoch",
+        // P8-8 (migration 0005): only the moving session / ticket columns.
+        "sessions.last_seen_at",
+        "sessions.revoked_at",
+        "sessions.revoked_reason",
+        "ws_tickets.used_at",
       ].sort(),
     );
+    // P8-8 (migration 0005, OD-18.18 S-2): identity INSERT is column-scoped to exactly the columns
+    // the application supplies; timestamps, tenant, status and revocation/use columns take their
+    // defaults. (A table-level INSERT would list every column here.)
+    const inserts = await admin.query(
+      `SELECT table_name || '.' || column_name AS c FROM information_schema.column_privileges
+        WHERE grantee = $1 AND privilege_type = 'INSERT'
+          AND table_name IN ('players', 'sessions', 'ws_tickets') ORDER BY 1`,
+      [ROLES.app],
+    );
+    expect(inserts.rows.map((x) => x.c)).toEqual(
+      [
+        "players.id",
+        "players.kind",
+        "sessions.expires_at",
+        "sessions.id",
+        "sessions.player_id",
+        "sessions.token_hash",
+        "ws_tickets.expires_at",
+        "ws_tickets.session_id",
+        "ws_tickets.ticket_hash",
+      ].sort(),
+    );
+    // Column grants must not have created a table-level INSERT on any identity table.
+    const tableInsert = await admin.query(
+      `SELECT bool_or(has_table_privilege($1, c.oid, 'INSERT')) AS any FROM pg_class c
+        WHERE c.relname IN ('players', 'sessions', 'ws_tickets') AND c.relkind = 'r'`,
+      [ROLES.app],
+    );
+    expect(tableInsert.rows[0].any).toBe(false);
   });
 });
 

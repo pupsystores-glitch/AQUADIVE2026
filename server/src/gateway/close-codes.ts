@@ -17,6 +17,12 @@ export const CLOSE = {
   TRY_AGAIN_LATER: 1013,
   /** No common protocol version (protocol library constant). */
   PROTOCOL_UNSUPPORTED: PROTOCOL_UNSUPPORTED_CLOSE_CODE,
+  /**
+   * Authentication failed or ended (docs/09 §8.4 "4003 auth failed/expired"): a refused
+   * `auth.resume` ticket, or a revoked / expired session of an authenticated connection
+   * (docs/09 §9.3; identity/bindings.ts SESSION_REVOKED_CLOSE is the same value).
+   */
+  AUTH_FAILED: 4003,
   /** Frame rate above the per-connection limit (docs/09 §9.5). */
   RATE_LIMITED: 4008,
 } as const;

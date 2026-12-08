@@ -9,10 +9,12 @@ import type { FastifyError, FastifyInstance } from "fastify";
 
 const ERROR_KINDS: Readonly<Record<number, string>> = {
   400: "bad-request",
+  401: "unauthorized",
   403: "forbidden",
   404: "not-found",
   405: "method-not-allowed",
   408: "request-timeout",
+  409: "conflict",
   413: "payload-too-large",
   415: "unsupported-media-type",
   429: "too-many-requests",

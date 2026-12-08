@@ -6,17 +6,19 @@
 //   connection limits reached   → 503
 // The socket itself: `maxPayload` = the protocol's client frame limit (`ws`
 // closes larger frames with 1009), permessage-deflate off (docs/09 §8.10).
-// On shutdown every connection is closed with 1001.
+// On shutdown every connection is closed with 1001. With an identity service (P8-8) a connection
+// may authenticate with `auth.resume` (connection.ts).
 
 import { randomUUID } from "node:crypto";
 import websocket from "@fastify/websocket";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ServerConfig } from "../config";
 import { errorKind } from "../http/error-handlers";
+import type { IdentityService } from "../identity/service";
 import type { Readiness } from "../ops/readiness";
 import { MAX_CLIENT_FRAME_BYTES } from "../protocol";
 import { CLOSE } from "./close-codes";
-import { GatewayConnection } from "./connection";
+import { GatewayConnection, type GatewayIdentity } from "./connection";
 import { ConnectionRegistry } from "./connection-registry";
 import { OriginPolicy } from "./origin-policy";
 import type { GatewaySocket } from "./socket";
@@ -26,6 +28,8 @@ export const WS_PATH = "/ws";
 export interface GatewayDeps {
   readonly config: ServerConfig;
   readonly readiness: Readiness;
+  /** P8-8: serve `auth.resume` (guest sessions). Absent: refused with `server-busy` as in P8-2. */
+  readonly identity?: IdentityService;
 }
 
 export interface GatewayHandle {
@@ -33,6 +37,8 @@ export interface GatewayHandle {
   readonly connectionCount: () => number;
   /** Remote addresses with at least one live connection. */
   readonly addressCount: () => number;
+  /** Connections bound to an authenticated session (0 without identity). */
+  readonly authenticatedCount: () => number;
 }
 
 const refuseUpgrade = (reply: FastifyReply, status: 403 | 503) =>
@@ -40,8 +46,16 @@ const refuseUpgrade = (reply: FastifyReply, status: 403 | 503) =>
 
 export async function registerGateway(
   app: FastifyInstance,
-  { config, readiness }: GatewayDeps,
+  { config, readiness, identity }: GatewayDeps,
 ): Promise<GatewayHandle> {
+  const gatewayIdentity: GatewayIdentity | undefined =
+    identity === undefined
+      ? undefined
+      : {
+          redeemTicket: (ticket, address) => identity.redeemTicket(ticket, address),
+          bind: (sessionId, connection) => identity.bindings.bind(sessionId, connection),
+          unbind: (sessionId, connection) => identity.bindings.unbind(sessionId, connection),
+        };
   const origins = new OriginPolicy(config.allowedOrigins);
   const registry = new ConnectionRegistry<GatewayConnection>(
     config.maxConnections,
@@ -113,6 +127,8 @@ export async function registerGateway(
         log,
         limits: config,
         onClosed: (closed) => release(address, closed),
+        identity: gatewayIdentity,
+        address,
       });
       if (!registry.add(address, connection)) {
         log.warn("connection refused: capacity reached during upgrade");
@@ -127,5 +143,6 @@ export async function registerGateway(
   return {
     connectionCount: () => registry.size,
     addressCount: () => registry.addressCount,
+    authenticatedCount: () => identity?.bindings.connectionCount ?? 0,
   };
 }

@@ -12,7 +12,29 @@
 //   4. before the handshake: only `hello`                  → close 1008
 //      `hello`: `negotiateProtocol`, then `welcome`        → or error protocol-unsupported, close 4001
 //   5. after the handshake: a second `hello`               → error malformed, close 1008
+//      `auth.resume` with an identity service (P8-8)       → see "Authentication" below
 //      any other request: refused before processing        → error <REFUSALS>, connection stays open
+//
+// Authentication (P8-8; docs/09 §8.4, §9.3, §9.4). Only when the gateway has an identity service;
+// without one `auth.resume` is refused with `server-busy` exactly as in P8-2.
+//   - The ticket is redeemed exactly once (IdentityService.redeemTicket: shape check, per-address
+//     failure limit, single-use consumption and session liveness in ONE database statement).
+//   - ok      → bind the connection to the session (refused if this process revoked it meanwhile)
+//               → `auth.ok { playerId }`. No wallet state exists before P8-9: `player` is never
+//               sent, and nothing is invented in its place.
+//   - refused → error auth-failed, close 4003. One answer for unknown, reused, expired, revoked,
+//               disabled and malformed tickets (no oracle).
+//   - limited → error rate-limited, close 4008.
+//   - fault or no answer within AUTH_REDEEM_TIMEOUT_MS → error internal, close 1011 (the ticket
+//               may or may not have been consumed: indeterminate, the client fetches a new one).
+//   - A second `auth.resume` (while one is pending, or once authenticated) → error malformed,
+//     close 1008, and its ticket is NOT looked up: a connection never changes identity.
+//   - A redemption that completes after the connection began closing binds nothing.
+//   - The identity comes only from the redeemed ticket; no client field can name a player.
+// An authenticated connection whose session is revoked, expires, idles out or whose player is
+// disabled is closed by identity/bindings.ts: error auth-expired, close 4003 (same process: at
+// once; another process: within one sweep interval + one query, < 1 s).
+// Tickets are never logged.
 //
 // Frames over the size limit never reach step 1: `ws` (maxPayload) closes
 // them with 1009 itself. Frame contents are never logged; a decode failure's
@@ -29,12 +51,28 @@ import {
   type SessionServerMessageInput,
 } from "../protocol";
 import { CLOSE, CLOSE_HANDSHAKE_TIMEOUT_MS, type CloseCode } from "./close-codes";
+import type { BoundConnection } from "../identity/bindings";
+import type { AuthenticateOutcome, PlayerContext } from "../identity/port";
 import { answerHello } from "./handshake";
 import { monotonicNow, TokenBucket, type MonotonicClock } from "./rate-limit";
-import { REFUSALS } from "./request-policy";
+import { REFUSALS, REFUSALS_AUTHENTICATED } from "./request-policy";
 import { SOCKET_OPEN, type GatewaySocket } from "./socket";
 
 export type ConnectionPhase = "awaiting-hello" | "open" | "closing" | "closed";
+
+/** Authentication state of an open connection (P8-8). */
+export type AuthState = "anonymous" | "pending" | "authenticated";
+
+/** What a connection needs from identity (IdentityService + its SessionBindings). */
+export interface GatewayIdentity {
+  redeemTicket(ticket: string, address: string): Promise<AuthenticateOutcome>;
+  /** False when the session was revoked in this process meanwhile (then nothing is bound). */
+  bind(sessionId: string, connection: BoundConnection): boolean;
+  unbind(sessionId: string, connection: BoundConnection): void;
+}
+
+/** Upper bound on one ticket redemption (a hung store must not leave the request unanswered). */
+export const AUTH_REDEEM_TIMEOUT_MS = 5000;
 
 export interface ConnectionLimits {
   readonly helloTimeoutMs: number;
@@ -53,6 +91,12 @@ export interface ConnectionOptions {
   readonly onClosed: (connection: GatewayConnection) => void;
   readonly wallClockMs?: () => number;
   readonly monotonic?: MonotonicClock;
+  /** P8-8: serve `auth.resume`. Absent: refused with `server-busy` (P8-2 behaviour). */
+  readonly identity?: GatewayIdentity;
+  /** The remote address (identity's per-address failure limit). Required with `identity`. */
+  readonly address?: string;
+  /** Override of AUTH_REDEEM_TIMEOUT_MS (tests). */
+  readonly authTimeoutMs?: number;
 }
 
 type ErrorFrameCode = ErrorCodeFor<"error">;
@@ -64,8 +108,12 @@ const DECODE_FAILURE_CLOSE: Readonly<Record<DecodeErrorCode, CloseCode>> = {
   "unknown-type": CLOSE.POLICY,
 };
 
-export class GatewayConnection {
+export class GatewayConnection implements BoundConnection {
   private phase: ConnectionPhase = "awaiting-hello";
+  private auth: AuthState = "anonymous";
+  private player: PlayerContext | undefined;
+  private boundSessionId: string | undefined;
+  private authTimer: NodeJS.Timeout | undefined;
   private seq = 0;
   private alive = true;
   private helloTimer: NodeJS.Timeout | undefined;
@@ -80,6 +128,9 @@ export class GatewayConnection {
     this.socket = options.socket;
     this.log = options.log;
     this.wallClockMs = options.wallClockMs ?? Date.now;
+    if (options.identity !== undefined && !options.address) {
+      throw new Error("an identity-enabled connection needs its remote address");
+    }
     this.bucket = new TokenBucket(
       options.limits.messageRatePerSecond,
       options.limits.messageBurst,
@@ -93,6 +144,25 @@ export class GatewayConnection {
 
   get state(): ConnectionPhase {
     return this.phase;
+  }
+
+  get authState(): AuthState {
+    return this.auth;
+  }
+
+  /** The authenticated player, or undefined (identity only: no balance, no limits). */
+  get identity(): PlayerContext | undefined {
+    return this.player;
+  }
+
+  /** identity/bindings.ts: the bound session was revoked, expired or idled out. */
+  closeForIdentity(code: number, reason: string): void {
+    this.guard(() => {
+      if (this.phase === "closing" || this.phase === "closed") return;
+      this.log.info({ closeCode: code }, "session ended: closing authenticated connection");
+      this.sendError("auth-expired");
+      this.close(CLOSE.AUTH_FAILED, reason);
+    });
   }
 
   /** Attach listeners and start the hello timeout and the heartbeat. */
@@ -190,9 +260,102 @@ export class GatewayConnection {
       this.close(CLOSE.POLICY, "duplicate hello");
       return;
     }
-    const code = REFUSALS[msg.t];
+    if (msg.t === "auth.resume" && this.options.identity !== undefined) {
+      this.onAuthResume(msg.id, msg.p.ticket, this.options.identity);
+      return;
+    }
+    const code =
+      this.auth === "authenticated" && msg.t !== "auth.resume"
+        ? REFUSALS_AUTHENTICATED[msg.t]
+        : REFUSALS[msg.t];
     this.log.debug({ type: msg.t, code }, "request refused");
     this.sendError(code, msg.id);
+  }
+
+  private onAuthResume(requestId: string, ticket: string, identity: GatewayIdentity): void {
+    if (this.auth !== "anonymous") {
+      // Never look up a second ticket: a connection does not change (or stack) identities.
+      this.log.info({ auth: this.auth }, "second auth.resume");
+      this.sendError("malformed", requestId);
+      this.close(CLOSE.POLICY, "duplicate auth.resume");
+      return;
+    }
+    this.auth = "pending";
+    let settled = false;
+    const settle = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(this.authTimer);
+      this.guard(action);
+    };
+    this.authTimer = setTimeout(
+      () =>
+        settle(() => {
+          this.log.error("ticket redemption timed out");
+          this.authFault(requestId);
+        }),
+      this.options.authTimeoutMs ?? AUTH_REDEEM_TIMEOUT_MS,
+    );
+    let pending: Promise<AuthenticateOutcome>;
+    try {
+      pending = identity.redeemTicket(ticket, this.options.address!);
+    } catch (err) {
+      pending = Promise.reject(err);
+    }
+    pending.then(
+      (outcome) => settle(() => this.onRedeemed(requestId, outcome, identity)),
+      (err: unknown) =>
+        settle(() => {
+          this.log.error(
+            { errName: err instanceof Error ? err.name : typeof err },
+            "ticket redemption failed",
+          );
+          this.authFault(requestId);
+        }),
+    );
+  }
+
+  private onRedeemed(
+    requestId: string,
+    outcome: AuthenticateOutcome,
+    identity: GatewayIdentity,
+  ): void {
+    if (this.phase !== "open" || this.socket.readyState !== SOCKET_OPEN) {
+      // The connection began closing while the ticket was redeemed (either side: a client's
+      // close frame can arrive before the socket's "close" event): bind nothing.
+      this.log.info({ outcome: outcome.kind }, "auth.resume completed after close: discarded");
+      return;
+    }
+    if (outcome.kind === "rate-limited") {
+      this.log.info("auth.resume refused: rate limited");
+      this.auth = "anonymous";
+      this.sendError("rate-limited", requestId);
+      this.close(CLOSE.RATE_LIMITED, "rate limited");
+      return;
+    }
+    if (outcome.kind !== "ok" || !identity.bind(outcome.session.sessionId, this)) {
+      this.log.info("auth.resume refused");
+      this.auth = "anonymous";
+      this.sendError("auth-failed", requestId);
+      this.close(CLOSE.AUTH_FAILED, "authentication failed");
+      return;
+    }
+    const { sessionId, playerId, tenantId, kind } = outcome.session;
+    this.boundSessionId = sessionId;
+    this.player = Object.freeze({ playerId, tenantId, kind });
+    this.auth = "authenticated";
+    // Identity only: no `player` (wallet state does not exist before P8-9).
+    if (this.send({ v: 1, t: "auth.ok", re: requestId, p: { playerId } })) {
+      this.log.info({ kind }, "connection authenticated");
+    }
+  }
+
+  /** The redemption failed or did not answer: indeterminate, the connection is closed. */
+  private authFault(requestId: string): void {
+    if (this.phase !== "open") return;
+    this.auth = "anonymous";
+    this.sendError("internal", requestId);
+    this.close(CLOSE.INTERNAL, "internal error");
   }
 
   private sendError(code: ErrorFrameCode, re?: string): void {
@@ -248,6 +411,7 @@ export class GatewayConnection {
     this.phase = "closed";
     this.stopTimers();
     clearTimeout(this.closeTimer);
+    this.releaseIdentity();
     this.log.info({ closeCode: code }, "connection closed");
     this.options.onClosed(this);
   }
@@ -255,6 +419,15 @@ export class GatewayConnection {
   private stopTimers(): void {
     clearTimeout(this.helloTimer);
     clearInterval(this.heartbeatTimer);
+    clearTimeout(this.authTimer);
+  }
+
+  /** Unbind from the session (idempotent): a closed connection is never closed again by a revocation. */
+  private releaseIdentity(): void {
+    const sessionId = this.boundSessionId;
+    if (sessionId === undefined) return;
+    this.boundSessionId = undefined;
+    this.options.identity?.unbind(sessionId, this);
   }
 
   /** Contain any unexpected fault to this connection. */

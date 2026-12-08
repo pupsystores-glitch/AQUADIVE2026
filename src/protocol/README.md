@@ -4,6 +4,8 @@
 
 **P8-2 amendment (owner-approved Draft v1 exception, 2026-11-18):** `welcome.snapshot` is optional (§20). No other message or rule changed.
 
+**P8-8 amendment (owner directive OD-18.15 option A, 2026-12-07):** `auth.ok` is `{ playerId?, player? }` with at least one present; `PlayerIdSchema` added (§21). No other message, field, code or rule changed.
+
 This is a pure TypeScript contract library. It imports only `zod` (v3 API, the installed 3.25.76) and itself. Nothing in the frontend application imports it, so it has no effect on the running game. Since P8-2 the independent `server/` package consumes it from this source (through `server/src/protocol.ts`, never a copy). `index.ts` is the only public surface.
 
 A protocol contract is not its runtime enforcement. **This library does not implement** authentication, sessions, rate limits, WebSocket networking, ordering, replay protection, idempotency storage, ledger transactions, cashout authority, settlement, provable fairness or the RTP fix. It defines and validates the frames that those later milestones will exchange (§16 lists who owns what).
@@ -24,7 +26,7 @@ A protocol contract is not its runtime enforcement. **This library does not impl
 | `messages/server-session.ts` | One-connection catalogue (responses and private state)                                                                    |
 | `snapshot.ts`                | `PublicSnapshotV1` (phase-guarded) and `PlayerPrivateStateV1`                                                             |
 | `codec.ts`                   | Never-throwing decoders and self-validating encoders for both directions                                                  |
-| `test/golden-v1.ts`          | The golden-frame corpus (44 canonical frames, all 33 types; 43 from P8-1, 1 added by the P8-2 amendment)                  |
+| `test/golden-v1.ts`          | The golden-frame corpus (45 canonical frames, all 33 types; 43 from P8-1, 1 each by the P8-2 and P8-8 amendments)         |
 | `test/fuzz.ts`               | Seeded hostile-input generator (no dependency)                                                                            |
 | `*.test.ts`                  | Format, message, snapshot, codec, compatibility and security tests                                                        |
 
@@ -96,7 +98,7 @@ Creature ids are **server** ids (the engine restarts its ids per fresh engine, d
 | Type                 | `re`     | Payload                                                                                                                                        |
 | -------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, player? }` — no `snapshot` when the server has no authoritative round (§20)           |
-| `auth.ok`            | required | `{ player }`                                                                                                                                   |
+| `auth.ok`            | required | `{ playerId?, player? }` — at least one; before the wallet (P8-9) only `playerId` (§21)                                                        |
 | `sync.snapshot`      | required | `{ snapshot, player? }` — `player` for authenticated sessions (there is no replay buffer, so lost private acknowledgements are recovered here) |
 | `pong`               | required | `{ clientTs, serverTimeMs }`                                                                                                                   |
 | `bet.accepted`       | required | `{ betId, roundId, slot, amountMinor, currency, balanceMinor }`                                                                                |
@@ -304,7 +306,7 @@ zod v3 validation dominates (for the largest snapshot ≈ 100 µs of ≈ 147 µs
 
 ## 19. Tests
 
-`welcome.test.ts` covers the P8-2 amendment (§20): the welcome without a snapshot, that `null` or `{}` is not an absent snapshot, that `sync.snapshot` still requires one, and a pinned fingerprint proving the 43 earlier golden frames are byte-identical to P8-1 (`402376c`). `errors.test.ts` covers the retryability contract (§9.1): outcome consistency of every registry entry, the carrier rule, the encoder refusing a transient code on `bet.rejected`, and the conservative classification of unknown codes. `money`, `multiplier`, `ids`, `envelope`, `codec`, `messages`, `snapshot`, `compat` and `security` (`*.test.ts`) cover docs/20 §5.3 tests 1 – 10 and §5.4 gates 3 and 6: 10^5 seeded hostile inputs per direction never throw; every type has accept and reject fixtures; the golden corpus round-trips byte for byte; public schemas match a committed field allow-list; prototype keys never reach a prototype; the audience separation is a compile-time error; idempotency fixtures; and an import-boundary check (protocol source imports only `zod`; nothing outside `src/protocol` imports it).
+`welcome.test.ts` covers the P8-2 amendment (§20): the welcome without a snapshot, that `null` or `{}` is not an absent snapshot, that `sync.snapshot` still requires one, and a pinned fingerprint proving the 43 earlier golden frames are byte-identical to P8-1 (`402376c`). `auth-ok.test.ts` covers the P8-8 amendment (§21): `{}` refused, the new frame round-trips, the earlier `{ player }` frame still decodes, the server encoder refuses placeholder wallet fields beside `playerId`, `auth.resume` still accepts only `ticket`, and a pinned fingerprint proving the 44 earlier golden frames are byte-identical to `fcdc165`. `errors.test.ts` covers the retryability contract (§9.1): outcome consistency of every registry entry, the carrier rule, the encoder refusing a transient code on `bet.rejected`, and the conservative classification of unknown codes. `money`, `multiplier`, `ids`, `envelope`, `codec`, `messages`, `snapshot`, `compat` and `security` (`*.test.ts`) cover docs/20 §5.3 tests 1 – 10 and §5.4 gates 3 and 6: 10^5 seeded hostile inputs per direction never throw; every type has accept and reject fixtures; the golden corpus round-trips byte for byte; public schemas match a committed field allow-list; prototype keys never reach a prototype; the audience separation is a compile-time error; idempotency fixtures; and an import-boundary check (protocol source imports only `zod`; nothing outside `src/protocol` imports it).
 
 ## 20. Amendment: optional welcome snapshot (P8-2 exception, 2026-11-18)
 
@@ -320,3 +322,20 @@ zod v3 validation dominates (for the largest snapshot ≈ 100 µs of ≈ 147 µs
 | Unchanged     | `sync.snapshot` still requires its snapshot. `sync.request` handling is not part of P8-2                                                                                                  |
 | Golden corpus | One frame added, "welcome without a round". The 43 P8-1 frames are byte-identical, in the same order (pinned fingerprint, `welcome.test.ts`)                                              |
 | Compatibility | Every frame valid before the amendment is still valid. A decoder built before it refuses a welcome without a snapshot; no such decoder is deployed (no network client exists before P8-6) |
+
+## 21. Amendment: `auth.ok` without wallet state (P8-8, 2026-12-07)
+
+**Owner directive OD-18.15, option A (2026-12-07):** a narrowly scoped amendment of Draft v1, made so the P8-8 server can acknowledge an authenticated guest before the wallet exists (P8-9, OD-15). The protocol stays **DRAFT v1**; this is not a release.
+
+| Item          | Rule                                                                                                                                                                                                                              |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Schema        | `auth.ok` = `{ playerId?, player? }` (`messages/server-session.ts`), refined: at least one present. `{}`, `null` or a non-UUID `playerId` is refused. `PlayerIdSchema` (`ids.ts`): a lower-case RFC 9562 UUID, branded `PlayerId` |
+| `playerId`    | WHO the connection is now authenticated as: server-issued (UUIDv7), taken from the redeemed ticket's session, never from a client. `auth.resume` still accepts only `{ ticket }` (strict); a client cannot name a player          |
+| `player`      | The private state, unchanged and still validated in full when present. Before P8-9 the server never sends it, and never sends a placeholder (no invented balance, currency or ledger sequence)                                    |
+| Encoder       | The server encoder's field allow-list refuses any other field beside `playerId` (e.g. `balanceMinor`, `currency`, `ledgerSeq`, `kind`) and any partial `player`                                                                   |
+| Audience      | `auth.ok` stays a session message (never broadcast), `re` required                                                                                                                                                                |
+| Unchanged     | Every other message, field, error code, close code and rule. `welcome` still carries no `player` before authentication                                                                                                            |
+| Golden corpus | One frame added, "auth.ok without wallet". The 44 earlier frames are byte-identical, in the same order (pinned fingerprint `b2d780c4b9e43a54`, `auth-ok.test.ts`); the P8-2 pin of the 43 P8-1 frames still holds                 |
+| Compatibility | Every frame valid before the amendment is still valid, including the old `auth.ok { player }`. A decoder built before it refuses `auth.ok` without `player`; no such decoder is deployed (no network client exists before P8-6)   |
+
+`playerId` is optional in the schema only so that the earlier draft frame stays valid. A server built from P8-8 on always sends it (server test). Making it required before the first release is a cheap, open owner choice (it would retire the old frame from the corpus under the draft rules of §13).

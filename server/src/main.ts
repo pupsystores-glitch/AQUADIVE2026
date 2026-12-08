@@ -3,9 +3,20 @@
 // Invalid configuration ends the process with exit code 1 and one JSON line
 // on stderr naming the offending variables (never their values). SIGINT and
 // SIGTERM start a graceful shutdown (ops/shutdown.ts).
+//
+// P8-8 (development only): with AQUADIVE_IDENTITY_ENABLED=true the PostgreSQL-backed identity
+// (identity-runtime.ts) is started before the app is built and handed to `buildApp`. If it cannot
+// start, the process exits with 1 and one JSON line naming the failed stage, without listening.
+// The app's onClose hook ends the identity pool. Without the switch the app is built exactly as
+// before (`buildApp(config)`).
 
-import { buildApp } from "./app";
-import { parseConfig } from "./config";
+import { parseConfig, parseIdentityConfig } from "./config";
+import {
+  buildAppWithIdentity,
+  IdentityStartupError,
+  startIdentityRuntime,
+  type IdentityRuntime,
+} from "./identity-runtime";
 import { createShutdown } from "./ops/shutdown";
 
 const SHUTDOWN_SIGNALS = ["SIGINT", "SIGTERM"] as const;
@@ -22,7 +33,29 @@ async function main(): Promise<void> {
     return;
   }
   const { config } = parsed;
-  const { app, readiness } = await buildApp(config);
+  const identityConfig = parseIdentityConfig(process.env, config);
+  if (!identityConfig.ok) {
+    writeFatal("invalid configuration", { errors: identityConfig.errors });
+    process.exitCode = 1;
+    return;
+  }
+
+  let identity: IdentityRuntime | undefined;
+  if (identityConfig.identity !== null) {
+    try {
+      identity = await startIdentityRuntime(identityConfig.identity);
+    } catch (err) {
+      const failure =
+        err instanceof IdentityStartupError
+          ? { stage: err.stage, detail: err.detail }
+          : { error: err instanceof Error ? err.name : "unknown" };
+      writeFatal("identity startup failed", failure);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const { app, readiness } = await buildAppWithIdentity(config, identity);
 
   const shutdown = createShutdown({
     app,

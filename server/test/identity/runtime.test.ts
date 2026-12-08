@@ -1,0 +1,573 @@
+// P8-8 runtime identity wiring (main.ts, config.ts parseIdentityConfig, identity-runtime.ts).
+//
+// Without PostgreSQL: the configuration rules, the migrations directory, the startup checks
+// against a FAKE pool (the decision logic only: NOT database evidence), the real driver's
+// refusals that need no database (URL rules, connection refused), the runtime's close order, and
+// the executable itself (src/main.ts under tsx): the default stays unchanged and every identity
+// failure exits 1 without listening and without printing a secret. The PostgreSQL block at the end
+// is skipped without AQUADIVE_PG_TEST_URL (reported as skipped, never as passed).
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { IDENTITY_ENV, parseConfig, parseIdentityConfig } from "../../src/config";
+import {
+  buildAppWithIdentity,
+  IDENTITY_POOL,
+  IdentityStartupError,
+  identityRuntime,
+  migrationState,
+  serverMigrationsDir,
+  startIdentityRuntime,
+  verifyIdentityDatabase,
+} from "../../src/identity-runtime";
+import { readMigrations } from "../../src/persistence/migrate";
+import { handshake } from "../helpers/client";
+import { decoded, ORIGIN, req, sendResume, tokenOf, withCookie } from "../helpers/identity-app";
+import {
+  describePg,
+  freshDatabase,
+  MIGRATIONS,
+  rolePassword,
+  sleep,
+  type TestDatabase,
+} from "../helpers/pg";
+import { TEST_ORIGIN, testConfig, waitFor } from "../helpers/server";
+
+const SERVER_DIR = fileURLToPath(new URL("../..", import.meta.url));
+const TSX_CLI = fileURLToPath(new URL("../../node_modules/tsx/dist/cli.mjs", import.meta.url));
+const LOOPBACK = { host: "127.0.0.1" };
+const SECRET = `canary-${Math.random().toString(36).slice(2)}-pw`;
+const ENABLED = { [IDENTITY_ENV.enabled]: "true" };
+
+const errorsOf = (env: Record<string, string>, server = LOOPBACK) => {
+  const r = parseIdentityConfig(env, server);
+  if (r.ok) throw new Error("expected invalid identity configuration");
+  return r.errors;
+};
+
+/** A loopback TCP port with nothing listening on it (bound once, then released). */
+async function closedPort(): Promise<number> {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const { port } = s.address() as AddressInfo;
+  await new Promise<void>((r) => s.close(() => r()));
+  return port;
+}
+
+const EXPECTED = readMigrations(MIGRATIONS);
+const appliedRows = (files = EXPECTED) =>
+  files.map((m) => ({ version: m.version, sha256: m.sha256 }));
+
+/** A FAKE pool answering the startup queries (not database evidence). */
+function fakePool(answer: {
+  migrations?: () => unknown[];
+  migrationsError?: unknown;
+  elevated?: boolean;
+  forbidden?: string[];
+}) {
+  return {
+    query: vi.fn(async (sql: string) => {
+      if (sql.includes("schema_migrations")) {
+        if (answer.migrationsError !== undefined) throw answer.migrationsError;
+        return { rows: answer.migrations?.() ?? appliedRows() };
+      }
+      if (sql.includes("current_user AS role")) {
+        return {
+          rows: [
+            {
+              role: "aquadive_app",
+              elevated: answer.elevated ?? false,
+              owns: 0,
+              schema_create: false,
+              db_create: false,
+            },
+          ],
+        };
+      }
+      if (sql.includes("unnest(ARRAY")) {
+        return { rows: (answer.forbidden ?? []).map((p) => ({ t: "players", priv: p })) };
+      }
+      throw new Error("unexpected query");
+    }),
+  };
+}
+
+const sqlError = (code: string) => Object.assign(new Error(`driver message ${SECRET}`), { code });
+
+describe("parseIdentityConfig (AQUADIVE_IDENTITY_*)", () => {
+  it("default: identity off, and the server configuration is unchanged", () => {
+    expect(parseIdentityConfig({}, LOOPBACK)).toEqual({ ok: true, identity: null });
+    expect(parseIdentityConfig({ [IDENTITY_ENV.enabled]: "false" }, LOOPBACK)).toEqual({
+      ok: true,
+      identity: null,
+    });
+    // The identity variables are known to parseConfig (not "unknown variable") and change nothing.
+    const env = { ...ENABLED, [IDENTITY_ENV.databaseUrl]: "postgres://u:p@127.0.0.1:5432/d" };
+    expect(parseConfig(env)).toEqual(parseConfig({}));
+  });
+
+  it("enabled with a database URL: the URL is kept, frozen and redacted when serialized", () => {
+    const url = `postgres://aquadive_app:${SECRET}@127.0.0.1:5432/aquadive`;
+    const r = parseIdentityConfig({ ...ENABLED, [IDENTITY_ENV.databaseUrl]: url }, LOOPBACK);
+    if (!r.ok || r.identity === null) throw new Error("expected identity");
+    expect(r.identity.databaseUrl).toBe(url);
+    expect(Object.isFrozen(r.identity)).toBe(true);
+    expect(JSON.stringify(r)).not.toContain(SECRET);
+    expect(JSON.stringify(r.identity)).toBe('{"databaseUrl":"[redacted]"}');
+  });
+
+  it.each(["yes", "1", "TRUE", "", SECRET])("refuses %j as the switch, never echoing it", (v) => {
+    const errors = errorsOf({ [IDENTITY_ENV.enabled]: v });
+    expect(errors).toEqual(["AQUADIVE_IDENTITY_ENABLED: expected one of true, false"]);
+  });
+
+  it("a database URL never enables identity by itself", () => {
+    const url = `postgres://u:${SECRET}@127.0.0.1/d`;
+    const cases: Record<string, string>[] = [
+      { [IDENTITY_ENV.databaseUrl]: url },
+      { [IDENTITY_ENV.enabled]: "false", [IDENTITY_ENV.databaseUrl]: url },
+    ];
+    for (const env of cases) {
+      const errors = errorsOf(env);
+      expect(errors).toEqual([
+        "AQUADIVE_IDENTITY_DATABASE_URL: set but AQUADIVE_IDENTITY_ENABLED is not true",
+      ]);
+      expect(errors.join()).not.toContain(SECRET);
+    }
+  });
+
+  it("enabled without a database URL is refused", () => {
+    for (const env of [ENABLED, { ...ENABLED, [IDENTITY_ENV.databaseUrl]: "  " }]) {
+      expect(errorsOf(env)).toEqual([
+        "AQUADIVE_IDENTITY_DATABASE_URL: required when AQUADIVE_IDENTITY_ENABLED=true",
+      ]);
+    }
+  });
+
+  it("development only: refused with NODE_ENV=production and with a non-loopback bind", () => {
+    const url = { [IDENTITY_ENV.databaseUrl]: `postgres://u:${SECRET}@127.0.0.1/d` };
+    expect(errorsOf({ ...ENABLED, ...url, NODE_ENV: "production" })).toEqual([
+      "AQUADIVE_IDENTITY_ENABLED: development only (refused with NODE_ENV=production)",
+    ]);
+    const open = parseConfig({
+      AQUADIVE_SERVER_HOST: "0.0.0.0",
+      AQUADIVE_SERVER_ALLOW_NON_LOOPBACK: "true",
+    });
+    if (!open.ok) throw new Error("expected a valid server configuration");
+    expect(errorsOf({ ...ENABLED, ...url }, open.config)).toEqual([
+      "AQUADIVE_IDENTITY_ENABLED: requires a loopback AQUADIVE_SERVER_HOST (local development only)",
+    ]);
+    // Identity off: neither rule applies (the P8-2 behaviour is unchanged).
+    expect(parseIdentityConfig({ NODE_ENV: "production" }, open.config)).toEqual({
+      ok: true,
+      identity: null,
+    });
+  });
+});
+
+describe("migrations directory and state", () => {
+  it("is found from the source tree and from the compiled build's depth", () => {
+    const expected = join(SERVER_DIR, "migrations");
+    expect(serverMigrationsDir()).toBe(expected);
+    expect(serverMigrationsDir(join(SERVER_DIR, "src"))).toBe(expected);
+    expect(serverMigrationsDir(join(SERVER_DIR, "dist", "server", "src"))).toBe(expected);
+  });
+
+  it("outside the server package: refused", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aqd-runtime-"));
+    try {
+      expect(() => serverMigrationsDir(dir)).toThrow(IdentityStartupError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0005_p8_8_identity");
+    expect(migrationState(EXPECTED, appliedRows())).toBe("current");
+    expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -1)))).toBe("behind");
+    expect(migrationState(EXPECTED, [])).toBe("behind");
+    expect(
+      migrationState(EXPECTED, [...appliedRows(), { version: "0006_x", sha256: "0".repeat(64) }]),
+    ).toBe("ahead");
+    const changed = appliedRows().map((r, i) => (i === 4 ? { ...r, sha256: "f".repeat(64) } : r));
+    expect(migrationState(EXPECTED, changed)).toBe("changed");
+  });
+});
+
+describe("startup checks (FAKE pool: decision logic only, not database evidence)", () => {
+  const refusal = async (pool: ReturnType<typeof fakePool>) => {
+    try {
+      await verifyIdentityDatabase(pool as never, EXPECTED);
+    } catch (error) {
+      expect(error).toBeInstanceOf(IdentityStartupError);
+      expect((error as Error).message).not.toContain(SECRET);
+      const { stage, detail } = error as IdentityStartupError;
+      return { stage, detail };
+    }
+    return null;
+  };
+
+  it("passes with current migrations and a least-privilege role", async () => {
+    expect(await refusal(fakePool({}))).toBeNull();
+  });
+
+  it.each([
+    [{ migrationsError: sqlError("42P01") }, { stage: "migrations", detail: "missing" }],
+    [{ migrationsError: sqlError("ECONNREFUSED") }, { stage: "database", detail: "ECONNREFUSED" }],
+    [{ migrationsError: sqlError("28P01") }, { stage: "database", detail: "28P01" }],
+    [{ migrationsError: sqlError("42501") }, { stage: "database", detail: "42501" }],
+    [{ migrationsError: new TypeError(SECRET) }, { stage: "database", detail: "TypeError" }],
+    [
+      { migrations: () => appliedRows(EXPECTED.slice(0, 4)) },
+      { stage: "migrations", detail: "behind" },
+    ],
+    [
+      { migrations: () => [...appliedRows(), { version: "0006_x", sha256: "0".repeat(64) }] },
+      { stage: "migrations", detail: "ahead" },
+    ],
+    [
+      { migrations: () => appliedRows().map((r) => ({ ...r, sha256: "e".repeat(64) })) },
+      { stage: "migrations", detail: "changed" },
+    ],
+    [{ elevated: true }, { stage: "role", detail: "privileged" }],
+    [{ forbidden: ["DELETE"] }, { stage: "role", detail: "privileged" }],
+  ])("refuses %o → %o", async (answer, expected) => {
+    expect(await refusal(fakePool(answer))).toEqual(expected);
+  });
+
+  it("the role is checked only after the migrations are current", async () => {
+    const pool = fakePool({ migrations: () => [], elevated: true });
+    expect(await refusal(pool)).toEqual({ stage: "migrations", detail: "behind" });
+    expect(pool.query).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("startIdentityRuntime without a database", () => {
+  it.each([
+    [`postgres://aquadive_app:${SECRET}@db.example.test:5432/aquadive`, "non-loopback"],
+    [`postgres://aquadive_app:${SECRET}@10.0.0.5:5432/aquadive`, "non-loopback"],
+    [`postgres://aquadive_app:${SECRET}@127.0.0.1/aquadive?host=10.0.0.5`, "non-loopback"],
+    [`mysql://aquadive_app:${SECRET}@127.0.0.1/aquadive`, "invalid-url"],
+    [`not a url ${SECRET}`, "invalid-url"],
+  ])("refuses the database URL before connecting (%#: %s)", async (url, detail) => {
+    const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ stage: "database-url", detail });
+    expect(String((error as Error).message)).not.toContain(SECRET);
+  });
+
+  it("refuses NODE_ENV=production even if the configuration was bypassed", async () => {
+    const before = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      await expect(
+        startIdentityRuntime({ databaseUrl: "postgres://u:p@127.0.0.1/d" }),
+      ).rejects.toMatchObject({ stage: "database-url", detail: "development-only" });
+    } finally {
+      process.env.NODE_ENV = before;
+    }
+  });
+
+  it("an unreachable loopback database fails closed (real driver: connection refused)", async () => {
+    const port = await closedPort();
+    const url = `postgres://aquadive_app:${SECRET}@127.0.0.1:${port}/aquadive`;
+    const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ stage: "database", detail: "ECONNREFUSED" });
+    expect(String((error as Error).message)).not.toContain(SECRET);
+  });
+
+  it("a missing or empty migrations directory fails closed before any connection", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aqd-migrations-"));
+    try {
+      const url = "postgres://u:p@127.0.0.1:1/d";
+      await expect(startIdentityRuntime({ databaseUrl: url }, dir)).rejects.toMatchObject({
+        stage: "migrations-directory",
+        detail: "empty",
+      });
+      await expect(
+        startIdentityRuntime({ databaseUrl: url }, join(dir, "absent")),
+      ).rejects.toMatchObject({ stage: "migrations-directory", detail: "unreadable" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a bounded pool named aquadive-identity", () => {
+    expect(IDENTITY_POOL).toEqual({ max: 4, applicationName: "aquadive-identity" });
+  });
+});
+
+describe("runtime lifecycle (FAKE pool: not database evidence)", () => {
+  function owned() {
+    const events: string[] = [];
+    const pool = {
+      query: vi.fn(async () => ({ rows: [] })),
+      end: vi.fn(async () => void events.push("end")),
+    };
+    const runtime = identityRuntime(pool as never);
+    const stop = runtime.service.stop.bind(runtime.service);
+    vi.spyOn(runtime.service, "stop").mockImplementation(() => {
+      events.push("stop");
+      stop(); // the real sweep stop still runs
+    });
+    return { pool, runtime, events };
+  }
+
+  it("close() stops the sweep, then ends the pool, once", async () => {
+    const { pool, runtime, events } = owned();
+    const first = runtime.close();
+    expect(runtime.close()).toBe(first);
+    await first;
+    await runtime.close();
+    expect(events).toEqual(["stop", "end"]);
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("buildAppWithIdentity (main.ts): routes served, the sweep runs, app.close() ends the pool", async () => {
+    const { pool, runtime, events } = owned();
+    const config = testConfig();
+    const logs: string[] = [];
+    const { app, gateway } = await buildAppWithIdentity(config, runtime, {
+      logStream: { write: (l: string) => logs.push(l) },
+    });
+    await app.listen({ host: config.host, port: 0 });
+    const { port } = app.server.address() as AddressInfo;
+    expect((await req(port, "GET", "/auth/session")).status).toBe(401); // route present, no cookie
+    expect(gateway.authenticatedCount()).toBe(0);
+    expect(logs.some((l) => l.includes("identity enabled (development only)"))).toBe(true);
+    expect(pool.end).not.toHaveBeenCalled();
+    await app.close();
+    expect(pool.end).toHaveBeenCalledTimes(1);
+    // The sweep is stopped before the pool ends (app.ts's own onClose stop() is a no-op repeat).
+    expect(events.indexOf("stop")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("stop")).toBeLessThan(events.indexOf("end"));
+  });
+
+  it("buildAppWithIdentity without a runtime is the plain app: no identity route, no hook", async () => {
+    const config = testConfig();
+    const logs: string[] = [];
+    const { app } = await buildAppWithIdentity(config, undefined, {
+      logStream: { write: (l: string) => logs.push(l) },
+    });
+    await app.listen({ host: config.host, port: 0 });
+    const { port } = app.server.address() as AddressInfo;
+    expect((await req(port, "GET", "/auth/session")).status).toBe(404);
+    expect(logs.some((l) => l.includes("identity enabled"))).toBe(false);
+    await app.close();
+  });
+});
+
+// ── The executable (src/main.ts under tsx) ────────────────────────────────────────────────────────
+
+interface Run {
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+function runMain(env: Record<string, string>) {
+  const child = spawn(process.execPath, [TSX_CLI, "src/main.ts"], {
+    cwd: SERVER_DIR,
+    env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const out = { stdout: "", stderr: "" };
+  child.stdout.on("data", (d) => (out.stdout += d));
+  child.stderr.on("data", (d) => (out.stderr += d));
+  // A start that should have been refused but keeps running is killed (no orphaned server).
+  const guard = setTimeout(() => child.kill(), 15_000);
+  const exited = new Promise<Run>((resolve) =>
+    child.on("exit", (code) => {
+      clearTimeout(guard);
+      resolve({ code, stdout: out.stdout, stderr: out.stderr });
+    }),
+  );
+  return { child, out, exited };
+}
+
+const randomPort = () => 20_000 + Math.floor(Math.random() * 20_000);
+
+/** The one fatal JSON line of a refused start. */
+function fatal(run: Run) {
+  expect(run.code).toBe(1);
+  expect(run.stdout).not.toContain("Server listening");
+  const lines = run.stderr.trim().split("\n");
+  expect(lines).toHaveLength(1);
+  return JSON.parse(lines[0]!) as Record<string, unknown>;
+}
+
+describe("entrypoint (src/main.ts) with runtime identity", () => {
+  it("default (no identity variable): listens as before and serves no identity route", async () => {
+    const port = randomPort();
+    const { child, out, exited } = runMain({ AQUADIVE_SERVER_PORT: String(port) });
+    try {
+      await waitFor(() => out.stdout.includes("Server listening"), 15_000);
+      expect(out.stdout).not.toContain("identity enabled");
+      expect((await fetch(`http://127.0.0.1:${port}/health/live`)).status).toBe(200);
+      expect((await req(port, "GET", "/auth/session")).status).toBe(404);
+      expect((await req(port, "POST", "/auth/guest", ORIGIN)).status).toBe(404);
+      expect((await req(port, "POST", "/ws-ticket", ORIGIN)).status).toBe(404);
+    } finally {
+      child.kill();
+      await exited;
+    }
+  });
+
+  it.each([
+    [
+      { ...ENABLED },
+      "AQUADIVE_IDENTITY_DATABASE_URL: required when AQUADIVE_IDENTITY_ENABLED=true",
+    ],
+    [
+      { [IDENTITY_ENV.databaseUrl]: `postgres://u:${SECRET}@127.0.0.1/d` },
+      "AQUADIVE_IDENTITY_DATABASE_URL: set but AQUADIVE_IDENTITY_ENABLED is not true",
+    ],
+    [
+      {
+        ...ENABLED,
+        [IDENTITY_ENV.databaseUrl]: `postgres://u:${SECRET}@127.0.0.1/d`,
+        NODE_ENV: "production",
+      },
+      "AQUADIVE_IDENTITY_ENABLED: development only (refused with NODE_ENV=production)",
+    ],
+    [
+      {
+        ...ENABLED,
+        [IDENTITY_ENV.databaseUrl]: `postgres://u:${SECRET}@127.0.0.1/d`,
+        AQUADIVE_SERVER_HOST: "0.0.0.0",
+        AQUADIVE_SERVER_ALLOW_NON_LOOPBACK: "true",
+      },
+      "AQUADIVE_IDENTITY_ENABLED: requires a loopback AQUADIVE_SERVER_HOST (local development only)",
+    ],
+  ])("invalid identity configuration %#: exit 1 before any connection", async (env, message) => {
+    const run = await runMain({ AQUADIVE_SERVER_PORT: String(randomPort()), ...env }).exited;
+    expect(fatal(run)).toMatchObject({
+      level: "fatal",
+      msg: "invalid configuration",
+      errors: [message],
+    });
+    expect(run.stderr + run.stdout).not.toContain(SECRET);
+  });
+
+  it.each([
+    [
+      "a non-loopback database",
+      async () => `postgres://aquadive_app:${SECRET}@10.0.0.5:5432/aquadive`,
+      "database-url",
+      "non-loopback",
+    ],
+    [
+      "an unreachable database",
+      async () => `postgres://aquadive_app:${SECRET}@127.0.0.1:${await closedPort()}/aquadive`,
+      "database",
+      "ECONNREFUSED",
+    ],
+  ])(
+    "identity startup fails closed on %s: exit 1, never listens, no secret",
+    async (_name, url, stage, detail) => {
+      const port = randomPort();
+      const databaseUrl = await url();
+      const run = await runMain({
+        AQUADIVE_SERVER_PORT: String(port),
+        ...ENABLED,
+        [IDENTITY_ENV.databaseUrl]: databaseUrl,
+      }).exited;
+      expect(fatal(run)).toMatchObject({
+        level: "fatal",
+        msg: "identity startup failed",
+        stage,
+        detail,
+      });
+      expect(run.stderr + run.stdout).not.toContain(SECRET);
+      expect(run.stderr + run.stdout).not.toContain(databaseUrl);
+      await expect(fetch(`http://127.0.0.1:${port}/health/live`)).rejects.toThrow();
+    },
+  );
+});
+
+// ── PostgreSQL (skipped without AQUADIVE_PG_TEST_URL; NOT RUN on this host) ───────────────────────
+
+describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
+  let db: TestDatabase;
+  let admin: ReturnType<TestDatabase["pool"]>;
+  beforeAll(async () => {
+    db = await freshDatabase();
+    admin = db.pool({ max: 1 });
+  }, 60_000);
+  afterAll(async () => {
+    await db?.drop();
+  });
+
+  const identityConnections = async (name: string) => {
+    const r = await admin.query(
+      "SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND application_name = $2",
+      [name, IDENTITY_POOL.applicationName],
+    );
+    return r.rows[0].n as number;
+  };
+
+  it("starts as aquadive_app: guest → /ws-ticket → auth.resume, then releases its pool on close", async () => {
+    const runtime = await startIdentityRuntime({ databaseUrl: db.roleUrl("app") });
+    const config = testConfig();
+    const logs: string[] = [];
+    const { app } = await buildAppWithIdentity(config, runtime, {
+      logStream: { write: (l: string) => logs.push(l) },
+    });
+    await app.listen({ host: config.host, port: 0 });
+    const { port } = app.server.address() as AddressInfo;
+    try {
+      const guest = await req(port, "POST", "/auth/guest", ORIGIN);
+      expect(guest.status).toBe(201);
+      const issued = await req(port, "POST", "/ws-ticket", withCookie(tokenOf(guest)));
+      expect(issued.status).toBe(200);
+      const { client } = await handshake(`ws://127.0.0.1:${port}/ws`, { origin: TEST_ORIGIN });
+      sendResume(client, (issued.json() as { ticket: string }).ticket);
+      expect(decoded(await client.next())).toMatchObject({ t: "auth.ok" });
+      client.close(1000);
+    } finally {
+      await app.close();
+    }
+    for (let i = 0; i < 30 && (await identityConnections(db.name)) > 0; i += 1) await sleep(100);
+    expect(await identityConnections(db.name)).toBe(0);
+    expect(logs.join("\n")).not.toContain(rolePassword("app"));
+  });
+
+  it("refuses a privileged role (superuser, migrator/owner) and leaves no connection open", async () => {
+    for (const url of [db.url, db.roleUrl("migrator")]) {
+      await expect(startIdentityRuntime({ databaseUrl: url })).rejects.toMatchObject({
+        stage: "role",
+        detail: "privileged",
+      });
+    }
+    for (let i = 0; i < 30 && (await identityConnections(db.name)) > 0; i += 1) await sleep(100);
+    expect(await identityConnections(db.name)).toBe(0);
+  });
+
+  it("refuses a database that was never migrated, and one with a changed migration", async () => {
+    const bare = await freshDatabase({ migrate: false });
+    const changed = await freshDatabase();
+    try {
+      await expect(
+        startIdentityRuntime({ databaseUrl: bare.roleUrl("app") }),
+      ).rejects.toMatchObject({
+        stage: "migrations",
+        detail: "missing",
+      });
+      await changed
+        .pool({ max: 1 })
+        .query("UPDATE schema_migrations SET sha256 = $1 WHERE version = '0005_p8_8_identity'", [
+          "0".repeat(64),
+        ]);
+      await expect(
+        startIdentityRuntime({ databaseUrl: changed.roleUrl("app") }),
+      ).rejects.toMatchObject({ stage: "migrations", detail: "changed" });
+    } finally {
+      await bare.drop();
+      await changed.drop();
+    }
+  }, 60_000);
+});

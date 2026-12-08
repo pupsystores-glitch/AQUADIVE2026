@@ -378,8 +378,24 @@ const SESSION_CASES = {
     ],
   },
   "auth.ok": {
-    accept: [{ player: PLAYER }],
-    reject: [["negative balance", { player: { ...PLAYER, balanceMinor: "-1" } }]],
+    accept: [
+      { player: PLAYER },
+      // P8-8 amendment: an authenticated player before the wallet exists.
+      { playerId: "0193f6a2-7c1e-7d40-be5f-708192031425" },
+      { playerId: "0193f6a2-7c1e-7d40-be5f-708192031425", player: PLAYER },
+    ],
+    reject: [
+      ["negative balance", { player: { ...PLAYER, balanceMinor: "-1" } }],
+      ["neither identity nor state", {}],
+      ["upper-case player id", { playerId: "0193F6A2-7C1E-7D40-BE5F-708192031425" }],
+      ["non-UUID player id", { playerId: "guest-1" }],
+      ["numeric player id", { playerId: 1 }],
+      ["null player id", { playerId: null }],
+      [
+        "placeholder wallet (missing ledgerSeq)",
+        { player: { currency: "AQC", balanceMinor: "0", pendingRequestIds: [] } },
+      ],
+    ],
   },
   "sync.snapshot": {
     accept: [{ snapshot: SNAPSHOT }, { snapshot: SNAPSHOT, player: PLAYER }],

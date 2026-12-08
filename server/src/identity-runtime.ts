@@ -1,0 +1,199 @@
+// P8-8 runtime identity wiring: the PostgreSQL-backed IdentityService for the executable
+// (`main.ts`). PLAY MONEY ONLY; LOCAL DEVELOPMENT ONLY; off unless AQUADIVE_IDENTITY_ENABLED=true
+// (config.ts `parseIdentityConfig`).
+//
+// Startup fails closed: the process does not listen unless every check passes.
+//   database-url  the URL must pass persistence/db.ts (postgres://, loopback host, no host
+//                 override, not NODE_ENV=production);
+//   database      the database answers (bounded by the pool's 5 s connect and statement timeouts);
+//   migrations    schema_migrations holds exactly the server's migration files, by version AND
+//                 checksum (the P8-7 readiness rule): never migrated, behind, ahead or changed is
+//                 refused. Migrations are never applied here: the runtime role cannot, and the
+//                 migrator role stays an operator step;
+//   role          the connection is the least-privilege runtime role (persistence/roles.ts
+//                 `assertLeastPrivilege`, as the Authority checks its own): the 0005 column grants
+//                 only bind a role without owner, superuser, DELETE, TRUNCATE or DDL rights.
+// The identity rules themselves (sessions, tickets, limits, logout, sweep) are IdentityService
+// and PgIdentityStore unchanged.
+//
+// The runtime owns its pool: `close()` stops the revocation sweep, then ends the pool.
+// `buildAppWithIdentity` (main.ts) hands the service to `buildApp` and calls `close()` from the
+// app's onClose hook, after every socket and request has finished.
+// Failures carry a fixed stage and a value-free detail (a SQLSTATE, a Node error code or an error
+// name), never a driver message, the URL, a user name or a password.
+
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { buildApp, type AppOptions, type ServerApp } from "./app";
+import type { IdentityRuntimeConfig, ServerConfig } from "./config";
+import { IdentityService } from "./identity/service";
+import { createPool, PersistenceError, sqlState } from "./persistence/db";
+import { PgIdentityStore } from "./persistence/identity-store";
+import { readMigrations, type MigrationFile } from "./persistence/migrate";
+import { assertLeastPrivilege } from "./persistence/roles";
+
+type Pool = ReturnType<typeof createPool>;
+
+export type IdentityStartupStage =
+  "migrations-directory" | "database-url" | "database" | "migrations" | "role";
+
+export class IdentityStartupError extends Error {
+  constructor(
+    readonly stage: IdentityStartupStage,
+    readonly detail: string,
+  ) {
+    super(`identity startup failed: ${stage} (${detail})`);
+    this.name = "IdentityStartupError";
+  }
+}
+
+export interface IdentityRuntime {
+  readonly service: IdentityService;
+  /** Stops the revocation sweep, then ends the pool. Idempotent. */
+  close(): Promise<void>;
+}
+
+/** Pool settings of the identity runtime (persistence/db.ts supplies the timeouts). */
+export const IDENTITY_POOL = Object.freeze({ max: 4, applicationName: "aquadive-identity" });
+
+const SERVER_PACKAGE = "aquadive-server";
+
+/**
+ * The server package's `migrations/` directory, found upwards from `from`: the source tree
+ * (`server/src`, tsx) and the compiled build (`server/dist/server/src`) sit at different depths.
+ */
+export function serverMigrationsDir(from: string = __dirname): string {
+  for (let dir = from, up = 0; up < 6; up += 1, dir = dirname(dir)) {
+    const pkg = join(dir, "package.json");
+    if (existsSync(pkg) && existsSync(join(dir, "migrations"))) {
+      try {
+        if ((JSON.parse(readFileSync(pkg, "utf8")) as { name?: unknown }).name === SERVER_PACKAGE) {
+          return join(dir, "migrations");
+        }
+      } catch {
+        // not the server package
+      }
+    }
+  }
+  throw new IdentityStartupError("migrations-directory", "not-found");
+}
+
+/** A value-free description of a failure: SQLSTATE, Node error code, or the error's name. */
+function failureDetail(error: unknown): string {
+  const state = sqlState(error);
+  if (state !== null) return state;
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^E[A-Z0-9_]{1,40}$/.test(code)) return code;
+  return error instanceof Error ? error.name : typeof error;
+}
+
+export type MigrationState = "current" | "behind" | "ahead" | "changed";
+
+/** Applied migrations against the expected files (persistence/readiness.ts rule). */
+export function migrationState(
+  expected: readonly Pick<MigrationFile, "version" | "sha256">[],
+  applied: readonly { readonly version: string; readonly sha256: string }[],
+): MigrationState {
+  const want = new Map(expected.map((m) => [m.version, m.sha256]));
+  for (const a of applied) {
+    const sha = want.get(a.version);
+    if (sha === undefined) return "ahead";
+    if (sha !== a.sha256) return "changed";
+  }
+  return applied.length === expected.length ? "current" : "behind";
+}
+
+/** The startup checks (see the file comment); throws IdentityStartupError. */
+export async function verifyIdentityDatabase(
+  pool: Pick<Pool, "query">,
+  expected: readonly Pick<MigrationFile, "version" | "sha256">[],
+): Promise<void> {
+  let applied: { version: string; sha256: string }[];
+  try {
+    const r = await pool.query("SELECT version, sha256 FROM schema_migrations ORDER BY version");
+    applied = r.rows as { version: string; sha256: string }[];
+  } catch (error) {
+    // 42P01 undefined_table: the database was never migrated.
+    if (sqlState(error) === "42P01") throw new IdentityStartupError("migrations", "missing");
+    throw new IdentityStartupError("database", failureDetail(error));
+  }
+  const state = migrationState(expected, applied);
+  if (state !== "current") throw new IdentityStartupError("migrations", state);
+  try {
+    await assertLeastPrivilege(pool as Pool);
+  } catch (error) {
+    if (error instanceof PersistenceError && error.code === "privileged-role") {
+      throw new IdentityStartupError("role", "privileged");
+    }
+    throw new IdentityStartupError("database", failureDetail(error));
+  }
+}
+
+/** The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool`. */
+export function identityRuntime(pool: Pool): IdentityRuntime {
+  const service = new IdentityService(new PgIdentityStore(pool));
+  let closing: Promise<void> | undefined;
+  return Object.freeze({
+    service,
+    close: () =>
+      (closing ??= (async () => {
+        service.stop(); // no sweep may query the pool once it ends
+        await pool.end();
+      })()),
+  });
+}
+
+/** Opens and checks the identity database (fails closed, see the file comment). */
+export async function startIdentityRuntime(
+  config: IdentityRuntimeConfig,
+  migrationsDir: string = serverMigrationsDir(),
+): Promise<IdentityRuntime> {
+  let expected: MigrationFile[];
+  try {
+    expected = readMigrations(migrationsDir);
+  } catch {
+    throw new IdentityStartupError("migrations-directory", "unreadable");
+  }
+  if (expected.length === 0) throw new IdentityStartupError("migrations-directory", "empty");
+  let pool: Pool;
+  try {
+    pool = createPool(config.databaseUrl, IDENTITY_POOL);
+  } catch (error) {
+    throw new IdentityStartupError(
+      "database-url",
+      error instanceof PersistenceError ? error.code : "invalid",
+    );
+  }
+  try {
+    await verifyIdentityDatabase(pool, expected);
+  } catch (error) {
+    await pool.end().catch(() => undefined);
+    throw error instanceof IdentityStartupError
+      ? error
+      : new IdentityStartupError("database", failureDetail(error));
+  }
+  return identityRuntime(pool);
+}
+
+/**
+ * main.ts: the app, with the runtime's IdentityService when there is one. The app then owns the
+ * runtime: its onClose hook calls `close()`; if the app cannot be built, the runtime is closed
+ * here. Without a runtime this is exactly `buildApp(config, options)`.
+ */
+export async function buildAppWithIdentity(
+  config: ServerConfig,
+  identity: IdentityRuntime | undefined,
+  options: Omit<AppOptions, "identity"> = {},
+): Promise<ServerApp> {
+  if (identity === undefined) return buildApp(config, options);
+  let built: ServerApp;
+  try {
+    built = await buildApp(config, { ...options, identity: identity.service });
+  } catch (error) {
+    await identity.close().catch(() => undefined);
+    throw error;
+  }
+  built.app.addHook("onClose", async () => identity.close());
+  built.app.log.info({ identity: "guest" }, "identity enabled (development only)");
+  return built;
+}

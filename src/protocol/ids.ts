@@ -3,8 +3,9 @@
 // One canonical form per identifier, so that idempotency comparisons and log
 // joins are exact string comparisons:
 //
-// - `roundId`, `betId`, `sessionId`: lower-case RFC 9562 UUID strings, any
-//   version (server-generated; `betId` is UUIDv7 by docs/09 §14).
+// - `roundId`, `betId`, `sessionId`, `playerId`: lower-case RFC 9562 UUID
+//   strings, any version (server-generated; `betId` and `playerId` are UUIDv7
+//   by docs/09 §14, §19.1). A client never sends a player id (docs/09 §9.4).
 // - Request `id`: lower-case UUID, version 4 or 7 only (client-generated with
 //   `crypto.randomUUID()` or a v7 generator). ULIDs are not accepted.
 // - Unsigned 63-bit counters (`roundNumber`, `chainIndex`, `ledgerSeq`):
@@ -38,6 +39,7 @@ export const integerIn = (min: number, max: number) =>
 export const RoundIdSchema = z.string().regex(UUID).brand<"RoundId">();
 export const BetIdSchema = z.string().regex(UUID).brand<"BetId">();
 export const SessionIdSchema = z.string().regex(UUID).brand<"SessionId">();
+export const PlayerIdSchema = z.string().regex(UUID).brand<"PlayerId">();
 export const RequestIdSchema = z.string().regex(REQUEST_UUID).brand<"RequestId">();
 
 /** True iff `s` is a canonical counter string within `BIGINT`. */
@@ -65,6 +67,7 @@ export const Sha256HexSchema = z.string().regex(SHA256_HEX);
 export type RoundId = z.output<typeof RoundIdSchema>;
 export type BetId = z.output<typeof BetIdSchema>;
 export type SessionId = z.output<typeof SessionIdSchema>;
+export type PlayerId = z.output<typeof PlayerIdSchema>;
 export type RequestId = z.output<typeof RequestIdSchema>;
 export type RoundNumber = z.output<typeof RoundNumberSchema>;
 export type Slot = z.output<typeof SlotSchema>;
