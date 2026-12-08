@@ -16,6 +16,7 @@ import {
 } from "../../src/ledger/money";
 import { validatePosting, winEntries } from "../../src/ledger/posting";
 import { reconcile } from "../../src/ledger/reconcile";
+import { EXPECTED_MIGRATIONS } from "../../src/persistence/ledger-reconciler";
 import { readMigrations } from "../../src/persistence/migrate";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
@@ -27,6 +28,9 @@ const SETTLEMENT_DIR = join(SERVER_SRC, "settlement");
 const MIGRATIONS_DIR = join(SERVER_DIR, "migrations");
 /** P8-9b Stage A: the PostgreSQL LedgerStore, the only module outside the ledger that may use it. */
 const LEDGER_ADAPTER = join(SERVER_SRC, "persistence", "ledger-store.ts");
+/** P8-9c-1: the read-only reconciliation reader, the only other module outside the ledger that may use it. */
+const LEDGER_RECONCILER = join(SERVER_SRC, "persistence", "ledger-reconciler.ts");
+const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
 /** migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's. */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -68,6 +72,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "money.ts",
       "posting.ts",
       "reconcile.ts",
+      "reconciliation.ts",
       "store.ts",
       "types.ts",
     ]);
@@ -105,9 +110,10 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
   });
 
   it("no other server module imports the ledger, settlement or the ledger adapter (gateway, HTTP, identity, startup, authority, scheduler, round …)", () => {
-    // P8-9b Stage A: the PostgreSQL adapter is the one exception, checked separately below.
+    // P8-9b Stage A / P8-9c-1: the PostgreSQL adapter and the reconciliation reader are the
+    // exceptions, checked separately below.
     const others = walk(SERVER_SRC).filter(
-      (f) => !inside(f, LEDGER_DIR) && !inside(f, SETTLEMENT_DIR) && f !== LEDGER_ADAPTER,
+      (f) => !inside(f, LEDGER_DIR) && !inside(f, SETTLEMENT_DIR) && !ADAPTERS.includes(f),
     );
     expect(others.length).toBeGreaterThan(30);
     for (const file of others) {
@@ -115,11 +121,13 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
         if (!spec.startsWith(".")) continue;
         const target = resolve(dirname(file), spec);
         expect(
-          target === LEDGER_ADAPTER || `${target}.ts` === LEDGER_ADAPTER,
+          ADAPTERS.includes(target) || ADAPTERS.includes(`${target}.ts`),
           `${rel(file)} imports ${spec}`,
         ).toBe(false);
       }
-      expect(codeOf(file), rel(file)).not.toMatch(/ledger-store|PgLedgerStore/);
+      expect(codeOf(file), rel(file)).not.toMatch(
+        /ledger-store|PgLedgerStore|ledger-reconciler|LedgerReconciler|reconcileDataset/,
+      );
     }
     for (const file of others) {
       for (const spec of specifiers(file)) {
@@ -167,8 +175,48 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     expect(codeOf(LEDGER_ADAPTER)).not.toMatch(/InternalLedgerWallet|WalletPort|settlement/);
   });
 
+  it("P8-9c-1: the reconciliation reader imports only the ledger and persistence/db; nothing imports it", () => {
+    for (const spec of specifiers(LEDGER_RECONCILER)) {
+      expect(spec.startsWith("."), spec).toBe(true);
+      const target = resolve(dirname(LEDGER_RECONCILER), spec);
+      expect(
+        inside(target, LEDGER_DIR) || target === join(SERVER_SRC, "persistence", "db"),
+        spec,
+      ).toBe(true);
+    }
+    const code = codeOf(LEDGER_RECONCILER);
+    // Never the store, the wallet or settlement; never a write; ends with ROLLBACK, never COMMIT.
+    expect(code).not.toMatch(/ledger-store|LedgerStore|InternalLedgerWallet|WalletPort|settlement/);
+    expect(code).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE|COMMIT|nextval|setval)\b/);
+    expect(code).toMatch(/"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"/);
+    expect(code).toMatch(/"ROLLBACK"/);
+    // Nothing else in the server or in the ledger reaches it (not wired: no job, alert or metric).
+    for (const file of walk(SERVER_SRC).filter((f) => f !== LEDGER_RECONCILER)) {
+      for (const spec of specifiers(file)) {
+        if (!spec.startsWith(".")) continue;
+        const target = resolve(dirname(file), spec);
+        expect(
+          target === LEDGER_RECONCILER || `${target}.ts` === LEDGER_RECONCILER,
+          `${rel(file)} imports ${spec}`,
+        ).toBe(false);
+      }
+    }
+    // The pure reconciliation is used only by the reader (and tests).
+    const pure = join(LEDGER_DIR, "reconciliation.ts");
+    for (const file of walk(SERVER_SRC).filter((f) => f !== LEDGER_RECONCILER && f !== pure)) {
+      expect(codeOf(file), rel(file)).not.toMatch(/reconciliation"|reconcileDataset/);
+    }
+  });
+
+  it("P8-9c-1: the reader's schema gate is exactly the migration inventory", () => {
+    expect(EXPECTED_MIGRATIONS).toEqual(MIGRATION_SHA256);
+    expect(
+      Object.fromEntries(readMigrations(MIGRATIONS_DIR).map((m) => [m.version, m.sha256])),
+    ).toEqual(EXPECTED_MIGRATIONS);
+  });
+
   it("money is never a number: no float or Number conversion in the ledger, settlement or adapter", () => {
-    for (const file of [...ledgerFiles, ...settlementFiles, LEDGER_ADAPTER]) {
+    for (const file of [...ledgerFiles, ...settlementFiles, ...ADAPTERS]) {
       expect(codeOf(file), rel(file)).not.toMatch(
         /\bNumber\(|parseFloat|parseInt|\bMath\.|toFixed/,
       );
