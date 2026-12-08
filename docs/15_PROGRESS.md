@@ -63,7 +63,7 @@
 - **Verification:** Linux 95 / 95 on the ten PostgreSQL files — run on `fcdc165` + FIX1 + the earlier P8-8 overlay, not on `fcdc165` + FIX1 alone.
 - **Risks:** not pushed (`develop` is one commit ahead of the local `origin/develop` ref).
 
-**2026-12-03 – 2026-12-08 · P8-8 guest identity and WebSocket authentication — PARTIAL; uncommitted; NOT ACCEPTED.**
+**2026-12-03 – 2026-12-08 · P8-8 guest identity and WebSocket authentication — PARTIAL; uncommitted; NOT ACCEPTED.** _(State when recorded. Committed locally since 2026-12-08 in C2 `1910959`, not pushed; see the P8-8 Git checkpoint entry below.)_
 
 - **Task ID:** P8-8 (OD-18.14 – OD-18.18). **Date:** 2026-12-03 to 2026-12-08.
 - **Summary:** guest sessions, single-use WebSocket tickets and `auth.resume` (OD-18.14, OD-18.15), registered only through `buildApp(config, { identity })`; `main.ts` unchanged at Stage 5 (wired since; see the runtime identity integration entry below). The OD-18.17 audit accepted it with conditions for the guest-only loopback scope. OD-18.18 then completed, uncommitted: **S-2** Option C (trusted-birth and moving-timestamp guards, column-scoped INSERT grants) with the **168-hour DST correction** (`0005` now `5dac575c…`); **S-3** logout revocation hardening (`revokeByToken`, lockout-exempt, 400 / 429 / 503 keep the cookie); **S-4** IPv4 / IPv6 address normalization (`addressKey()`, IPv6 by /64); **S-5** shadow-slot limiter capacity (**conditionally accepted for play-money local development only**); **N-1** sweep-failure logging; **Stage 3** cleanup. Stage 4 is **DEFERRED** by the owner to the final fundamental QA milestone.
@@ -80,7 +80,7 @@
 - **Verification:** documentation consistency checks, diff review of the five documents, Git status and preservation checks only (the 51 pre-existing working-tree paths, migration `0005` and the trusted manifest byte-identical before and after). No test suite was run.
 - **Risks:** none added. The commits `e57b5b3`, `a804f43` and `e84ccae` are listed in docs/09 §53.1 but their canonical records are not reconciled here.
 
-**2026-12-08 · P8-8 runtime identity integration — IMPLEMENTED for local development; uncommitted; NOT ACCEPTED.**
+**2026-12-08 · P8-8 runtime identity integration — IMPLEMENTED for local development; uncommitted; NOT ACCEPTED.** _(State when recorded. Committed locally since 2026-12-08 in C2 `1910959`, not pushed; see the P8-8 Git checkpoint entry below.)_
 
 - **Task ID:** P8-8 Runtime Identity Integration (owner directive, 2026-12-08; after OD-18.18 Stage 5, not one of its stages). **Date:** 2026-12-08.
 - **Summary:** `main.ts` can now start the PostgreSQL-backed `IdentityService` and hand it to `buildApp`. Identity is **disabled by default** and starts only with an explicit `AQUADIVE_IDENTITY_ENABLED=true` plus a loopback-only `AQUADIVE_IDENTITY_DATABASE_URL` (refused with `NODE_ENV=production`, a non-loopback bind, or a URL without the switch). Startup fails closed: migrations directory, URL, database reachability, migration versions and checksums (migrations are never applied) and the least-privilege role are checked, and any failure exits with code 1 and one value-free JSON line without listening. The app's `onClose` hook stops the revocation sweep and then ends the pool.
@@ -88,6 +88,14 @@
 - **Architectural decisions:** the identity database URL is a separate variable from the harness's `AQUADIVE_DATABASE_URL` and is parsed outside `ServerConfig`, so it never reaches the gateway. This leaves the separate-role decision (S-1) open.
 - **Verification:** focused run 168 passed / 16 skipped (PostgreSQL) over nine files; compiled scratch-build startup probe OK; mutants M1 – M9 killed, comment-only control survived, M10 (pool left open after a refused start) survives without PostgreSQL. **Real PostgreSQL runtime qualification NOT RUN.** Full suites not rerun.
 - **Risks:** `/health/ready` ignores the identity database; with the default empty Origin allow-list every identity POST is refused (403); no standalone migration command; real role enforcement and connection cleanup not qualified; all earlier P8-8 open decisions stay open (docs/09 §53.7). No production activation, no deployment, no final acceptance; play money only.
+
+**2026-12-08 · P8-8 Git checkpoint and post-checkpoint documentation — COMMITTED LOCALLY; NOT PUSHED; P8-8 PARTIAL, NOT ACCEPTED.**
+
+- **Task ID:** P8-8 Controlled Development Git Checkpoint (owner authorization D1 – D4) and the P8-8 post-checkpoint documentation correction. **Date:** 2026-12-08.
+- **Summary:** P8-8 is committed locally in two commits on `develop`. C2 `1910959438cfe2bdc6ab7164c5304e62a714d0df` (`feat(server): checkpoint P8-8 guest identity and runtime integration`, parent `7edca6b`) holds the 45 implementation paths, including migration `0005` (`5dac575c…`, applied to no database) and the four runtime-integration paths. C3 `24ff55f492b3bada40ede6f3a32cd9d943cbe473` (`docs(phase8): reconcile P8-7 and P8-8 development status`, parent C2) holds the five canonical documents. Neither is pushed; `origin/develop` is still `fcdc165`. This correction then replaced the "uncommitted" current-state statements in the same five documents, keeping the earlier wording as dated history.
+- **Files modified (this correction):** docs/04 (Phase 8 note), docs/09 (§53 status, §53.1, §53.4, §53.7, §53.9), docs/14, docs/15, docs/16. No source, test, migration, manifest or dependency change.
+- **Verification:** Git and preservation checks only. The staged set was exactly these five documents, and the ten unrelated working-tree paths (docs/08, docs/19, the seven `src/ui` audio-diagnostics files and `server/test/round/round10k-probe.cjs`) are byte-identical and unstaged. No test suite, build, Linux or PostgreSQL run.
+- **Risks:** a commit is not an acceptance. P8-8 stays **PARTIAL and NOT FINALLY ACCEPTED**. PostgreSQL qualification of the current implementation is **NOT RUN**, and the final fundamental QA (Stage 4) stays **DEFERRED**. Runtime identity integration is for local development only and disabled by default. Pushing, production activation, P8-9 and the final QA each need separate owner authorization.
 
 This document tracks the evolution of the AQUADIVE project.
 
