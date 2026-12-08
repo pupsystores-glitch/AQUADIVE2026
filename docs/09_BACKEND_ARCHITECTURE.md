@@ -2497,4 +2497,141 @@ Approve, amend or reject each item separately: PERF-1, PERF-2, PERF-3 (including
 
 No decision in §52.2 is ratified. P8-4 stays **INCOMPLETE**; Authority Stage 2 stays **OPEN**; P8-5 stays **BLOCKED** (OD-5, Stage 2, SD-9); D7 (§38.1) and P8-4-PERF stay **NOT VERIFIED**; precompute stays **PROVISIONAL**; OD-9 stays deferred and D10 / OD-11 open. Classic V1.0 stays play-money only; D-1 and D-0 are unchanged. Operational details: server README §23.
 
+## 53. P8-7 and P8-8 development record (OD-18.8 – OD-18.18; documentation reconciliation, 2026-12-08)
+
+**Status of this section.** Documentation only (OD-18.18 Stage 5, owner-authorized 2026-12-08). It records what was built and verified under the owner directives OD-18.8 … OD-18.18 and what is still open. **It ratifies no decision, accepts no work package and authorizes nothing.** The operational detail stays in `server/README.md` §24 (P8-7) and §25 (P8-8); this section is the canonical summary. **P8-7 = PARTIAL (committed and pushed). P8-8 = PARTIAL (uncommitted; not accepted). Classic V1.0 is not accepted.** PLAY MONEY ONLY; loopback only; no deployment, cloud resource or network exposure is authorized.
+
+*"OD-18.x" are the owner's directive numbers for this series of work packages. They are not the float-determinism decision OD-18 of §16.9 and §31.3, which is unchanged and open (labels: §53.8).*
+
+### 53.1 Git checkpoints after §51.1
+
+| Work | Commit | Git state (2026-12-08) | Canonical record |
+|---|---|---|---|
+| P8-4 Authority performance diagnostics | `e57b5b3` | Committed 2026-12-02; pushed in the recorded 2026-12-03 fast-forward `32c13b4..e84ccae` | Not reconciled here |
+| P8-4d-0 documentation snapshot | `0a6028b` | As above | §52 |
+| Node.js 24.21.0 reference-runtime pin and probe reaping (OD-18.1 R1 / R2) | `a804f43` | As above | Not reconciled here (its commit message records that it supersedes the PERF-1 runtime text of §52.2) |
+| Loopback Classic spectator mode (commit label "M1"; OD-18.6 / OD-18.7) | `e84ccae` | As above | Not reconciled here |
+| P8-7 checkpoint (OD-18.8 – OD-18.12) | `fcdc165` | Committed 2026-12-03; pushed (OD-18.13); the local `origin/develop` ref is `fcdc165` | §53.2 |
+| FIX1 (OD-18.18 Stage 0B) | `7edca6b97b44e327c4e8c616d7249b9ad5e0b54d` | Committed 2026-12-07 (tree `5ee1a98b…`); **local, not pushed** (`develop` one commit ahead) | §53.3 |
+| P8-8 (OD-18.14 – OD-18.18, then the runtime identity integration of 2026-12-08) | — | **Uncommitted** working tree: 45 P8-8 paths (the 41 recorded at Stage 5 plus the 4 runtime-integration paths, §53.4), plus 10 unrelated preserved paths (the nine I-07 / Q14 files and `server/test/round/round10k-probe.cjs`), plus the five Stage 5 documents: 60 paths in all | §53.4 |
+
+The rows marked "not reconciled here" are listed so that the sequence is complete; their canonical records need a separate documentation step.
+
+### 53.2 P8-7 — PostgreSQL persistence and the fenced authority lease (PARTIAL; committed `fcdc165`)
+
+- **Authorization.** OD-18.8 (first increment on `e84ccae`, 2026-12-03); OD-18.9 (hardening; `pg@8.23.1` pinned exactly and `server/src/persistence/` approved as the location); OD-18.10 (protected drain and publication gate, built in an isolated copy); OD-18.11 Stage B (integration; trusted manifest `1380a2b0…` and the E0 pin installed); OD-18.12 (one local checkpoint commit, `fcdc165`, 48 paths, tree `cb2259d3…`); OD-18.13 (push).
+- **Content.** Migrations `0001` – `0004`: database-enforced boundaries F-1 epoch fence (`AQ001`), F-2 forward-only round states (`AQ004`), F-3 reveal only after the round ended and the seed matches (`AQ005`), F-4 append-only reveals and audit (`AQ002`); observed-stale takeover; least-privilege roles `aquadive_migrator` / `aquadive_app` / `aquadive_reader`; single-trip fenced ingest (`aquadive_assert`, `AQ006`). `server/src/persistence/`: lease with monotonic and wall-clock deadlines and a clock-discontinuity check, round store with recovery, fenced spectate source, publication gate, drain controller, readiness, metrics. Protected change: Authority IPC **v4** `drain` operation (trusted manifest `1380a2b0…`, 46 files; engine bundle `2d1e5bf8…` unchanged). Development harness `dev/authority-pg-dev.cjs`. At `fcdc165` the server's `main.ts` reaches neither the Authority nor the database. (Since the uncommitted P8-8 runtime identity integration, §53.4, `main.ts` opens the identity database when `AQUADIVE_IDENTITY_ENABLED=true`; it still never reaches the Authority, the lease or round state.)
+- **File-scope deviation from §29.** The lease lives in `server/src/persistence/lease.ts`, not `server/src/round/lease.ts`, because `src/round/` is a protected manifest directory.
+- **Verification at the checkpoint** (isolated copy of the staged tree; Windows, Node 24.21.0, AC power, PostgreSQL 16.15 in WSL2): build and integrity verify OK; server 55 files, 1,223 passed, 0 failed; client 110 files, 2,715 passed. Linux evidence for the P8-7 PostgreSQL files exists only from the OD-18.16 run, which also carried the earlier P8-8 overlay (§53.5).
+- **Open (unchanged).** Fenced round insert p99 < 5 ms is **not met** on the development hardware (5.75 – 6.19 ms on battery; ≈ 4.7 ms on AC) and has no reference-host qualification; OD-4 key custody for durable chain secrets is not decided (reveals of a failed Authority's ended rounds stay `lost`); D10 / OD-11 interrupted-round disposition; Linux suspend and clock behaviour on a reference host; assumptions A-1 (hypervisor pause freezing both clocks) and A-4 (kernel socket buffers); infrastructure-level publisher fencing; P8-11 chaos testing. **P8-7 stays PARTIAL and is not production-ready.**
+
+### 53.3 FIX1 — Linux hard kill in the Authority end-to-end test (committed `7edca6b`)
+
+`server/test/persistence/authority-e2e.test.ts` (test-only, +5 / −3): `B.proc.kill()` became `kill("SIGKILL")`, with comments. On Linux the default signal is SIGTERM, which the harness maps to a **planned drain** (the open round completes and the lease is released), so the test's expected interrupted round never occurred (Linux run 94 / 95, failure at line 258). On Windows `kill()` already terminates the process. This was a test defect, not a persistence or fencing defect. The Linux 95 / 95 rerun (§53.5) ran `fcdc165` + FIX1 + the earlier P8-8 overlay, not `fcdc165` + FIX1 alone. Committed as one path on 2026-12-07 (OD-18.18 Stage 0B), after the Stage 0A local backup; not pushed.
+
+### 53.4 P8-8 — guest identity and WebSocket authentication (PARTIAL; uncommitted; not accepted)
+
+**Authorization.** OD-18.14 (2026-12-03: P8-8 on `fcdc165`, guest accounts only); OD-18.15 (2026-12-07: option A, the draft-protocol amendment `auth.ok { playerId?, player? }` and the WebSocket wiring); OD-18.16 (2026-12-07: Linux transfer and PostgreSQL run on an owner-operated host); OD-18.17 (2026-12-07: independent read-only audit, **ACCEPT WITH CONDITIONS** scoped to guest-only, loopback, `buildApp(config, { identity })` only; findings S-1 … S-4 and a test-title nit); OD-18.18 (2026-12-07 – 12-08: completion plan in Stages 0 – 5, each stage authorized separately).
+
+**What exists (§9.2 – §9.5, §19.2).** Migration `0005_p8_8_identity.sql` (`players`, `sessions`, `ws_tickets`; current SHA-256 `5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c`); `server/src/identity/*`; `server/src/persistence/identity-store.ts`; routes `server/src/http/auth.ts` and `ws-ticket.ts`; gateway `auth.resume`. The routes and the gateway identity are registered **only** when `buildApp(config, { identity })` receives an `IdentityService`; the default app and the spectator mode are unchanged. Until the 2026-12-08 runtime identity integration (below) `main.ts` never passed one; it now does so only when identity is explicitly enabled. Guest accounts only (§9.2 model I-1); OAuth, password and operator methods are not built. Protocol: the OD-18.15 `auth.ok` amendment only (`src/protocol/README.md` §21; the P8-2 welcome pin is unchanged). No engine, RNG, fairness, wallet, ledger, scheduler, Authority, manifest, E0 or dependency change; the trusted manifest `1380a2b0…` is unchanged.
+
+**OD-18.18 completion plan — what each stage did.**
+
+| Stage | Item | Result | State |
+|---|---|---|---|
+| 0A | Full local backup of the working tree and a Git bundle | PASS; evidence outside the repository | — |
+| 0B | FIX1 commit (§53.3) | `7edca6b` | Committed, local |
+| 1 | **S-2 Option C** (audit finding S-2): the three guard functions run `BEFORE INSERT OR UPDATE` with `TG_OP` branches. I-7: rows are born trusted (guest kind only; `created_at` and a session's first `last_seen_at` equal `now()`; no session born revoked, no ticket born used). I-8: a moving timestamp must equal `now()`. `aquadive_app` gets column-scoped INSERT grants. The lifetime caps stay CHECK constraints | Implemented. The preservation gate for editing `0005` in place was **INCONCLUSIVE** (the state of the earlier qualification clusters was unrecorded). The owner authorized proceeding on an owner-decision basis: no qualification database needs preserving. `migrate.ts` refuses a changed checksum, so a residual database migrated with the old `0005` is refused, never altered | Uncommitted |
+| 1 | **S-2 DST correction:** the session cap `interval '7 days'` became `interval '168 hours'`, an absolute 604,800 s that matches what the service writes; the calendar interval changed length across DST in the session TimeZone. `store.test.ts` gained 5 PostgreSQL tests over 5 time zones | `0005` → `5dac575c…` | Uncommitted |
+| 1 | **S-3 logout** (audit finding S-3): lockout-exempt `revokeByToken` (one statement on the unique token digest; never writes `last_seen_at`); logout budget 10 / 60 s per address (PROVISIONAL); 204 and cookie clear only when no live session remains; 400 for an unreadable cookie (a behaviour change: it was 204), 429 past the budget, 503 on a store failure, all three keeping the cookie | 14 local tests; 5 PostgreSQL tests **not run**; 6 / 6 mutants killed | Uncommitted |
+| 2 | **S-4 address keying** (audit finding S-4, first half): `addressKey()` keys IPv4 as itself, IPv4-mapped IPv6 as its IPv4, any other IPv6 by its /64, and every malformed value under one shared `invalid` key (fail closed). Applies to the identity limiters only | 24 tests; 13 / 13 mutants killed | Uncommitted |
+| 2 | **S-5 limiter capacity** (audit finding S-4, second half): at most 100,000 keys per limiter; on overflow the oldest counter below its limit is max-merged into one of 131,072 secret-keyed shadow slots (count and window end kept), so eviction never restarts a window; a counter at its limit is never evicted; when every counter is at its limit, new keys are refused (fail closed); `record()` charges failures to the slot instead of dropping them | 24 tests; 16 / 17 mutants killed (the survivor only adds restriction). **Conditionally accepted by the owner for play-money local development only (2026-12-08); not a production security acceptance.** The deviation from the plan's "evict non-blocked first" (shadow slots, 131,072 slots, `record()`) is ratified for development only | Uncommitted |
+| 2 | **N-1 sweep-failure logging** (plan item R-10): a failed revocation sweep is counted (`SessionBindings.sweepFailures`) and logged at error level with the error name and count only (never the message); the timer keeps running. Fail closed is not implemented (R-10: decide before money commands, P8-9) | 7 tests; 5 / 5 mutants killed | Uncommitted |
+| 3 | **Cleanup:** mojibake in three `http.test.ts` titles (lines 98, 129, 242); `server/README.md` §25 status and SQLSTATE split (`AQ020` guards, `23514` CHECKs, `42501` privileges); two strengthened `store.test.ts` assertions | Identity tests 129 passed / 53 skipped (PostgreSQL), identical before and after | Uncommitted |
+| 4 | Full regression, Linux PostgreSQL qualification, performance and security testing | **DEFERRED by the owner to the final fundamental QA milestone. Not run and not passed** (§53.6) | — |
+| 5 | This documentation reconciliation | docs 04 / 09 §53 / 14 / 15 / 16 | Uncommitted |
+
+Audit finding S-1 (one role, `aquadive_app`, writes both identity rows and P8-7 round and lease rows) is **not addressed**; it maps to the open decision on a separate identity database role (§53.7).
+
+**Runtime identity integration (owner directive "P8-8 Runtime Identity Integration", 2026-12-08, after Stage 5; not an OD-18.18 stage). IMPLEMENTED for local development; uncommitted; not accepted.** Four paths: `server/src/main.ts` and `server/src/config.ts` (modified), `server/src/identity-runtime.ts` and `server/test/identity/runtime.test.ts` (new).
+
+- **Disabled by default.** Identity starts only with `AQUADIVE_IDENTITY_ENABLED=true`. Without it `main.ts` builds exactly `buildApp(config)`: no P8-8 route is served and `auth.resume` stays `server-busy`. `parseIdentityConfig` is separate from `ServerConfig`, so the database URL never reaches the gateway (it is redacted when serialized). It refuses `AQUADIVE_IDENTITY_DATABASE_URL` without the switch, and the switch with `NODE_ENV=production`, with a non-loopback server bind or without a URL.
+- **Database URL.** `AQUADIVE_IDENTITY_DATABASE_URL` is deliberately distinct from the development harness's `AQUADIVE_DATABASE_URL`. It is checked by `persistence/db.ts`: `postgres://`, loopback host only, no host override. It is a secret and never appears in a log line or an error.
+- **Startup checks, fail closed, in order.** `migrations-directory` (the server package's `migrations/` is readable and not empty); `database-url`; `database` (the database answers within the pool's 5 s connect and statement timeouts); `migrations` (`schema_migrations` holds exactly the server's migration files, by version **and** checksum, the P8-7 readiness rule; a database never migrated, behind, ahead or changed is refused; migrations are **never applied** at startup); `role` (`assertLeastPrivilege`: no owner, superuser, DELETE, TRUNCATE or DDL rights). A failure exits with code 1 and one JSON line `identity startup failed` with the stage and a value-free detail (a SQLSTATE, a Node error code or an error name; never a driver message, URL, user name or password). The server never listens.
+- **Pool and shutdown.** The runtime owns its pool (at most 4 connections, `application_name` `aquadive-identity`). The app's `onClose` hook stops the revocation sweep and then ends the pool, after every socket and request has finished. A refused startup ends the pool before the process exits; if the app cannot be built, the runtime is closed.
+- **Verification (Windows, no PostgreSQL).** Focused run: 168 passed, 16 skipped (PostgreSQL) over nine test files, of which `runtime.test.ts` has 44 passed and 3 PostgreSQL tests skipped. A compiled scratch-build startup probe passed. Mutants M1 – M9 were killed and the comment-only control survived. M10 (pool left open after a refused start) survives without PostgreSQL; only the PostgreSQL test catches it. **Real PostgreSQL runtime qualification: NOT RUN.** No production activation, no deployment and no final acceptance.
+- **Unresolved runtime limitations:** recorded in §53.7, not decided.
+
+### 53.5 Qualification evidence — earlier bytes versus the current bytes
+
+| Run | Bytes tested | Environment | Result | Evidence for the current tree? |
+|---|---|---|---|---|
+| OD-18.14 (2026-12-03) | First P8-8 increment | Windows Node.js → PostgreSQL 16.15 in local WSL2 (since removed by the owner) | Server 58 files, 1,267 passed with PostgreSQL; `/ws-ticket` p99 8.8 – 11.2 ms; 8 / 8 mutants killed | No |
+| OD-18.15 (2026-12-07) | + WebSocket authentication | Windows, no PostgreSQL | Root 2,754 passed; server 1,238 passed / 83 skipped / 5 todo; 12 / 13 mutants killed (survivor equivalent) | No |
+| OD-18.16 (2026-12-07) | `fcdc165` + P8-8 overlay (36 paths, `0005` SHA-256 `81d0b0ab…`) + FIX1 | Owner-operated Ubuntu 24.04 host, Linux Node.js 24.21.0, private PostgreSQL 16 cluster on 127.0.0.1 | The ten PostgreSQL test files only (not the 61-file suite): 94 / 95 before FIX1, **95 / 95 with FIX1**; `/ws-ticket` p99 9.66 ms measured, not asserted; evidence archive `1a8e7104…` | **No.** Migration `0005` and the S-2 … N-1 code changed afterwards |
+| OD-18.18 S-2 DST correction (2026-12-08) | S-2 + DST correction | Windows, no PostgreSQL | Server 1,238 passed / 94 skipped / 5 todo; root 2,754 / 2,754 at `--maxWorkers=4` (at default concurrency on battery two DOM tests time out; they pass alone); build integrity OK, engine `2d1e5bf8…` | No PostgreSQL; predates S-3 … Stage 3 |
+| OD-18.18 S-3 … Stage 3 (2026-12-08) | Current | Windows, no PostgreSQL | Identity tests only: 129 passed / 53 skipped (PostgreSQL); `tsc` and Prettier clean; ESLint clean apart from one pre-existing finding (§53.7) | Identity directory only; full server and root suites and the build not rerun |
+| Runtime identity integration (2026-12-08) | Current (adds `main.ts`, `config.ts`, `identity-runtime.ts`, `runtime.test.ts`) | Windows, no PostgreSQL | Focused run: 168 passed / 16 skipped (PostgreSQL) over nine files; compiled scratch-build startup probe OK; mutants M1 – M9 killed, M10 survives without PostgreSQL | Focused files only; full server and root suites, the production build and PostgreSQL not run |
+
+**Current PostgreSQL qualification: NOT RUN.** No PostgreSQL test has run against migration `0005` `5dac575c…`, against S-2 … N-1 or against the runtime identity integration. The host used by OD-18.16 has been deleted (owner declaration), the local WSL2 cluster was removed by the owner and must not be reinstalled, and **no authorized Linux host exists** (blocker B-1). The OD-18.18 transfer package prepared for the S-2 qualification (`c6e2b826…`) is **stale** since S-3 and must be rebuilt from the tree that is to be qualified.
+
+### 53.6 Outstanding test obligations (Stage 4 — DEFERRED to the final fundamental QA milestone; NOT PASSED)
+
+The owner deferred Stage 4 on 2026-12-08. It is **not** passed, waived or replaced by any earlier run. Before P8-8 can be accepted:
+
+1. **Environment.** An owner-authorized Linux host (B-1); a transfer package rebuilt from the tree to be qualified, with verified hashes; Node.js 24.21.0; PostgreSQL 16; a loopback superuser test URL; `log_statement = none` (and `log_min_error_statement` raised above `error`) while the roles are bootstrapped, so that no role password is logged.
+2. **PostgreSQL qualification of the current bytes.** Every PostgreSQL-gated server test file: for P8-8, `store.test.ts` (25), `http.test.ts` (14), `ws-auth.pg.test.ts` (10), the 5 PostgreSQL tests of `logout.test.ts` and the 3 of `runtime.test.ts`; for P8-7, the persistence test files. The expected counts must be derived again from the tree at that time: the earlier expectations (10 files / 106 tests; full server suite 1,332 passed / 0 skipped / 5 todo) predate S-3 … Stage 3. Behaviour that has **never** run on a real database: the S-2 guards and column grants (including whether a self-GRANT answers `42501` or a warning), the `168 hours` CHECK under non-UTC time zones, the `revokeByToken` statement, the Stage 3 dead-pool assertions, the `schema_migrations` checksum of `0005` (expected `5dac575c…`), and the runtime identity startup against a real database (migration checksum refusal, `assertLeastPrivilege` role enforcement, release of the identity pool after a refused start and at shutdown, mutant M10).
+3. **Full regression.** Full server suite with PostgreSQL on Linux; full root suite; full-project ESLint; production build with integrity verification (manifest `1380a2b0…`, engine `2d1e5bf8…`) and the E0 pins.
+4. **Performance.** `/ws-ticket` p99 < 20 ms (§29 P8-8 item 7) asserted (`AQUADIVE_PERF_ASSERT=1`) on the reference environment; the P8-7 persistence target (§53.2).
+5. **Security.** S-5 load and adversarial tests (long distinct-key floods, slot saturation, collateral restriction); the §29 P8-8 security tests (token in URL, ticket reuse, CSRF on `/ws-ticket`, session fixation, brute-force limits) against PostgreSQL; an independent acceptance audit of the final bytes.
+
+### 53.7 Open decisions, risks and known limitations (carried forward)
+
+**Owner decisions — OPEN.**
+
+- **OD-13** (identity methods): **OPEN.** Only guests exist.
+- **OD-21** (data protection and log retention): **OPEN.** No row is ever purged; request logs carry the peer address (`remoteAddress`), so OD-21 must cover logs too. The plan proposals R-7 (retention 24 h / 30 d / 90 d, logs ≤ 14 d) and R-8 (a maintenance role in a migration `0006`) are not ratified.
+- **R-12** (OD-18.18 plan ratification item): **UNCONFIRMED.** No owner-confirmed text or ratification is recorded.
+- **Provisional rate limits** (not owner-approved policy; §9.5): guest creation 5 / 10 min per address; 20 failed credentials / min per address, then a lockout for the window; 10 logout statements / min per address. Only `/ws-ticket` 10 / min per session is approved. All limiter state is per process and resets on restart.
+- A separate database role for identity (audit finding S-1).
+- One session per player and close code 4009 "superseded" (§8.4 OD-default): not built.
+- Whether `auth.ok.playerId` becomes required before release.
+- The fail-closed threshold for failing revocation sweeps (R-10): before money commands (P8-9).
+- **Runtime `main.ts` identity wiring:** **IMPLEMENTED for local development** (owner directive of 2026-12-08; uncommitted; §53.4), disabled by default. Real PostgreSQL runtime qualification is **NOT RUN**; production activation is **not authorized**. _(Until 2026-12-08, runtime identity integration, this read: "Runtime `main.ts` identity wiring: not implemented and not authorized. §29 P8-8 names no `main.ts` or configuration scope, and the executable serves no P8-8 route.")_
+
+**Runtime identity integration — unresolved limitations (2026-12-08; recorded, not decided).**
+
+- **`/health/ready` ignores the identity database.** With identity enabled the server reports `ready` while the identity database is unreachable; identity requests then fail with store errors.
+- **Empty browser Origin allow-list.** `AQUADIVE_WS_ALLOWED_ORIGINS` defaults to empty. Identity still starts, but every identity POST (`/auth/guest`, `/auth/logout`, `/ws-ticket`) needs an allow-listed `Origin` and is refused with 403, from a browser or not.
+- **No standalone migration command.** The runtime never applies migrations, and the server package has no migration script; today only the development harness `dev/authority-pg-dev.cjs` and the test helpers apply them.
+- **Separate identity database role (audit finding S-1): OPEN.** The runtime accepts any role that passes `assertLeastPrivilege`; in practice that is `aquadive_app`, which the P8-7 Authority also uses.
+- **Not qualified on a real database:** role enforcement, migration-checksum refusal and connection cleanup (M10).
+- Every other open P8-8 security and policy decision above stays open.
+
+**Risks and known limitations.**
+
+- **S-5 availability and collision risks.** Keys that share one of the 131,072 shadow slots share its restriction. Under a long flood of distinct keys, slot counts ratchet upward, so new keys arrive already at their limit; the limiter then degrades to fail closed (never fail open), which is an availability (denial-of-service) risk. Restriction can outlast a flood by up to one window, and evicted keys' windows grow longer. A whole IPv6 /64 and every CGNAT user behind one IPv4 address share one key. State is per process.
+- **R-2 database enforcement gap (remaining).** Plan item R-2 asked `0005` to restrict `players` INSERT to `kind = 'guest'`, `status = 'active'` and `external_ref IS NULL`. The database enforces `kind = 'guest'` (guard, `AQ020`) and, for guests, `external_ref IS NULL` (CHECK, `23514`). **`status = 'active'` at INSERT is not a database rule:** for `aquadive_app` it holds only because its column grant omits `status` (default `'active'`); a role with table-level INSERT (the schema owner `aquadive_migrator`, or a superuser) can create a disabled guest. The table owner and a superuser can also disable the guards.
+- **ESLint.** A pre-existing `no-explicit-any` finding at `server/test/identity/http.test.ts:20` (`json: () => any`) is not fixed (outside the Stage 3 scope).
+- **Session sweep: timeout and failure policy.** `db.ts` sets a server-side `statement_timeout` (5 s default) but no client-side query timeout. A network partition could therefore hang a sweep query; while it hangs, later sweep ticks are skipped without a log line. Not fixed (P8-11 chaos territory). The failure policy is log-and-count only: while sweeps fail, sessions ended by another process, by expiry or by idleness stay connected.
+- **WebSocket-only activity does not refresh the session.** Only HTTP cookie authentication (`GET /auth/session`, `POST /ws-ticket`) advances `last_seen_at`. A player active only over the socket reaches the 24 h idle limit, and the sweep then closes the connection (`auth-expired`, 4003).
+- **Gateway connection registry.** The per-address concurrent WebSocket cap and the spectate path key on the raw `request.ip`; the S-4 normalization is not applied there, so addresses rotated inside one IPv6 /64 count separately.
+- **Earlier evidence.** The OD-18.14 – OD-18.16 PostgreSQL and Linux results are not evidence for the current bytes (§53.5).
+
+### 53.8 Colliding labels (adds to §51.2)
+
+| Label | Meanings |
+|---|---|
+| OD-18 vs OD-18.1 … OD-18.18 | OD-18: the float-determinism decision (§16.9, §31.3), unchanged and open. OD-18.x: the owner's directive numbers for the P8-4 closeout, spectator, P8-7 and P8-8 work packages |
+| R-1 … R-12 | (a) The risk register (§32, §34.13; there R-12 = event-loop lag decides cashouts). (b) The P8-4b-2 R-1 / R-1b remediations (§46). (c) The P8-7 residuals R-1 … R-5 (server README §24.1). (d) The OD-18.18 plan ratification items (R-2 `players` INSERT restriction, R-3 logout, R-6 limiter, R-7 retention, R-8 maintenance role, R-10 sweep failures, R-11 README placement, R-12 unconfirmed) |
+| S-1 … S-5, N-1 | OD-18.17 audit findings S-1 … S-4 and the OD-18.18 work items S-2 … S-5 and N-1; unrelated to Stage S1, the repository layouts S1 / S2 (§6.2) and SD-1 … SD-10 |
+| Stage 0 … 5 | The OD-18.18 plan stages. Its Stage 1 is not Stage 1 — Isolated Authority Host (§47); its Stage 2 is not Authority Stage 2, which stays open |
+| I-1 … I-8 vs I-1 … I-4 vs I-07 | The `0005` database invariants (server README §25) vs the identity models of §9.2 (I-1 guest … I-4 operator) vs the iPhone lock-audio issue I-07 (docs/19) |
+| D-1 … D-9, D-1 … D-8 | The OD-18.18 plan directions and the S-2 reassessment gaps; unrelated to the owner product decisions D-0 / D-1 (docs/04) and the P8-4-0 decisions D-1 – D-3 (§41) |
+| M1 | Money Integrity (docs/07 §23) vs the loopback Classic spectator commit `e84ccae` |
+
+### 53.9 Unchanged by this reconciliation
+
+No source, test, migration, manifest, E0 pin or dependency changed. The decision register (§31.3) and the milestone definitions (§29) are unchanged; OD-13 and OD-21 stay open. The §52 statements (P8-4 INCOMPLETE, Authority Stage 2 OPEN, P8-5 BLOCKED) are kept as written. Phase 7 stays **In Progress** under D-1; Endless V2 stays deferred under D-0; Classic V1.0 stays **play-money only** and is not accepted. Committing or pushing P8-8 or these documents, runtime integration, P8-9 and the final QA each require separate owner authorization. _(Added 2026-12-08: the runtime identity integration was then authorized and implemented for local development, §53.4; the other items still need separate authorization, as does any production activation.)_
+
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*
