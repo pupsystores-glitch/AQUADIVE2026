@@ -44,10 +44,14 @@
 // starts nothing. A sweep pending longer than `verificationFreshnessMs` is reported ONCE to
 // `onSweepError` as a `SweepOverdueError` (counted in `overdueSweeps`, not in `sweepFailures`,
 // because it may still answer) and its sessions are not eligible by then anyway. Nothing is
-// cancelled or retried here. PostgreSQL's statement_timeout (5 s, persistence/db.ts) ends a slow
-// statement; a connection that never answers at all keeps the sweep pending (no client-side query
-// timeout is set): eligibility stays refused and sockets of sessions ended elsewhere stay open
-// until it settles (open, server/README.md §25).
+// cancelled, abandoned or retried here: a query is never raced against a timer, because the work
+// behind an abandoned promise would keep running and pile up. Bounding the wait is the store's
+// job, where the connection can be released: PgIdentityStore gives the sweep query a client-side
+// timeout (R-10 D2, persistence/identity-store.ts) that REJECTS it and destroys its connection, so
+// a pending sweep settles as an ordinary failure (counted in `sweepFailures`, refreshing nothing)
+// and the next tick can verify again. PostgreSQL's statement_timeout (5 s, persistence/db.ts)
+// still ends the statement on the server. A store without such a bound keeps the sweep pending
+// while it hangs: eligibility then stays refused.
 //
 // A connection is anything with `closeForIdentity(code, reason)`; the gateway's connection
 // (gateway/connection.ts) implements it and binds itself after a redeemed `auth.resume` ticket

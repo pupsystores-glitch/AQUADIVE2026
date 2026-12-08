@@ -21,8 +21,28 @@
 // Identity writes are NOT fenced by the authority lease: identity is not round state, any gateway
 // process may serve it, and it never writes a fenced table. The lease and fencing of P8-7 are
 // unchanged.
+//
+// Sweep query timeout (R-10 D2). `liveSessions` is the revocation sweep's query (bindings.ts runs
+// one at a time and waits for it to settle before starting another), so it carries a CLIENT-side
+// bound, `liveSessionsTimeoutMs` (default 1,500 ms, PROVISIONAL), passed to the driver as
+// `query_timeout`. What pg@8.23.1 / pg-pool@3.14.0 then do (checked in their sources; the fake
+// wire server in test/identity/sweep-timeout.test.ts exercises this exact path):
+//   - The timer starts when the pool hands the query to a client (waiting for a client is bounded
+//     separately by the pool's connectionTimeoutMillis, persistence/db.ts). When it fires, the
+//     query's promise rejects with "Query read timeout" and its callback is replaced by a no-op:
+//     a late answer on that connection is never delivered to anyone.
+//   - pool.query releases the client WITH the error, so the pool removes it from its count at once
+//     and ends it; Client.end() with a query still active destroys the socket (no graceful
+//     Terminate wait). The connection is never reused and the pool slot is free again.
+//   - Nothing is cancelled on the server: the backend is expected to keep running the statement
+//     until it notices the closed socket or the server-side statement_timeout / lock_timeout
+//     (5 s / 2 s, persistence/db.ts; unchanged) ends it. Because the sweep never overlaps itself,
+//     ceil(statement_timeout / liveSessionsTimeoutMs) orphaned statements at once is a theoretical
+//     ESTIMATE, not a proven maximum: the server-side lifecycle is not exercised by the fake wire
+//     server and still requires real PostgreSQL qualification.
+// Every other statement here is unchanged (no client-side timeout).
 
-import type { Pool } from "pg";
+import type { Pool, QueryConfig } from "pg";
 import type { PlayerKind, SessionRecord } from "../identity/port";
 import type { IdentityStore, NewGuest, RevokeReason, TokenRevocation } from "../identity/store";
 
@@ -53,8 +73,30 @@ const idleArg = (idleSeconds: number) => {
   return idleSeconds;
 };
 
+/** Default client-side bound on the sweep query, in ms (R-10 D2; PROVISIONAL). */
+export const LIVE_SESSIONS_QUERY_TIMEOUT_MS = 1_500;
+
+export interface PgIdentityStoreOptions {
+  /** Client-side bound on `liveSessions` (the revocation sweep), in ms; 1 – 60,000. */
+  readonly liveSessionsTimeoutMs?: number;
+}
+
+/** `query_timeout` is a pg@8 query option that @types/pg's QueryConfig does not declare. */
+type TimedQuery = QueryConfig & { readonly query_timeout: number };
+
 export class PgIdentityStore implements IdentityStore {
-  constructor(private readonly pool: Pool) {}
+  private readonly liveSessionsTimeoutMs: number;
+
+  constructor(
+    private readonly pool: Pool,
+    options: PgIdentityStoreOptions = {},
+  ) {
+    const t = options.liveSessionsTimeoutMs ?? LIVE_SESSIONS_QUERY_TIMEOUT_MS;
+    if (!Number.isSafeInteger(t) || t < 1 || t > 60_000) {
+      throw new RangeError("liveSessionsTimeoutMs");
+    }
+    this.liveSessionsTimeoutMs = t;
+  }
 
   async createGuest(guest: NewGuest): Promise<{ readonly expiresAt: Date }> {
     const r = await this.pool.query(
@@ -139,11 +181,15 @@ export class PgIdentityStore implements IdentityStore {
     idleSeconds: number,
   ): Promise<ReadonlySet<string>> {
     if (sessionIds.length === 0) return new Set();
-    const r = await this.pool.query(
-      `SELECT s.id FROM sessions s JOIN players p ON p.id = s.player_id
+    // Bounded on the client (see the file comment): a timeout REJECTS, so the sweep counts a
+    // failure and refreshes nothing; the timed-out connection is destroyed, not reused.
+    const query: TimedQuery = {
+      text: `SELECT s.id FROM sessions s JOIN players p ON p.id = s.player_id
         WHERE s.id = ANY($1::uuid[]) AND ${LIVE("$2")}`,
-      [sessionIds, idleArg(idleSeconds)],
-    );
+      values: [sessionIds, idleArg(idleSeconds)],
+      query_timeout: this.liveSessionsTimeoutMs,
+    };
+    const r = await this.pool.query(query);
     return new Set((r.rows as { id: string }[]).map((x) => x.id));
   }
 }
