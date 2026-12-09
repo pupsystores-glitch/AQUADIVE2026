@@ -16,6 +16,7 @@ import {
 } from "../../src/persistence/lease";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
 import { describePg, freshDatabase, MIGRATIONS, sleep, type TestDatabase } from "../helpers/pg";
+import { takeLease } from "../helpers/pg-ledger";
 
 // Short timings so expiry tests stay fast; the ratios match the defaults (1 : 3 : 5).
 // Ratios as the defaults; a 1.5 s stall tolerance (fence − renew) survives the full parallel suite
@@ -80,6 +81,42 @@ const lease = async () =>
 /** A frozen monotonic clock: the local gate never trips, so only the DATABASE fence can refuse. */
 const frozen = () => 0;
 
+/**
+ * Runs `statements` in one transaction on one connection: the SQLSTATE ("ok" on success) of each
+ * statement and then of COMMIT, ending at the first failure (rolled back). A statement-time
+ * refusal (0008's transition guard, AQ040) thus ends early; a commit-time one (its deferred
+ * acquisition-audit check, AQ041) is the last entry after every statement succeeded.
+ */
+async function txTrace(pool: Pool, statements: readonly string[]): Promise<string[]> {
+  const c = await pool.connect();
+  const trace: string[] = [];
+  try {
+    await c.query("BEGIN");
+    for (const s of [...statements, "COMMIT"]) {
+      try {
+        await c.query(s);
+        trace.push("ok");
+      } catch (e: unknown) {
+        trace.push(sqlState(e) ?? "no-sqlstate");
+        await c.query("ROLLBACK").catch(() => undefined);
+        return trace;
+      }
+    }
+    return trace;
+  } finally {
+    c.release();
+  }
+}
+
+/** lease.ts tryAcquire's UPDATE for `holder` (no audit row: that is the caller's choice). */
+const acquireSql = (holder: string, epoch = "epoch + 1", renewals = "renewals + 1") =>
+  `UPDATE authority_lease SET holder = '${holder}', epoch = ${epoch}, renewals = ${renewals},
+          acquired_at = now(), expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`;
+/** An 'authority.acquired' audit row (lease.ts tryAcquire's INSERT shape). */
+const auditSql = (actor: string, writeEpoch: number, subject = "aquadive") =>
+  `INSERT INTO audit_log (actor, write_epoch, action, subject)
+   VALUES ('${actor}', ${writeEpoch}, 'authority.acquired', '${subject}')`;
+
 describePg("P8-7 migrations", () => {
   it("are recorded once, are idempotent, serialize concurrent runners and refuse changed files", async () => {
     const other = await freshDatabase({ migrate: false });
@@ -94,6 +131,7 @@ describePg("P8-7 migrations", () => {
         "0005_p8_8_identity",
         "0006_p8_9b_ledger",
         "0007_p8_9d_fencing",
+        "0008_p8_9d_lease_integrity",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -120,16 +158,14 @@ describePg("P8-7 migrations", () => {
   });
 });
 
-/** Migration 0007's catalog self-check (its DO block), to run alone against a changed catalog. */
-function selfCheck0007(): string {
-  const sql = readFileSync(join(MIGRATIONS, "0007_p8_9d_fencing.sql"), "utf8").replace(
-    /\r\n/g,
-    "\n",
-  );
-  const m = /^DO \$\$\n[\s\S]*?^END \$\$;$/m.exec(sql);
-  if (m === null) throw new Error("0007 self-check not found");
-  return m[0];
+/** A migration's catalog self-check (its one DO block), to run alone against a changed catalog. */
+function selfCheckOf(version: string): string {
+  const sql = readFileSync(join(MIGRATIONS, `${version}.sql`), "utf8").replace(/\r\n/g, "\n");
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  if (blocks.length !== 1) throw new Error(`${version}: expected exactly one self-check`);
+  return blocks[0]!;
 }
+const selfCheck0007 = () => selfCheckOf("0007_p8_9d_fencing");
 
 const LEASE_CATALOG = `
   SELECT c.conname, c.contype::text AS contype, c.condeferrable, c.condeferred, c.convalidated,
@@ -199,11 +235,13 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const migrator = other.rolePool("migrator", { max: 1 });
       const admin = other.pool({ max: 1 });
       const files = readMigrations(MIGRATIONS);
-      expect(files.map((f) => f.version).at(-1)).toBe("0007_p8_9d_fencing");
-      for (const f of files.slice(0, -1)) {
-        copyFileSync(join(MIGRATIONS, `${f.version}.sql`), join(dir, `${f.version}.sql`));
-      }
+      const versions = files.map((f) => f.version);
+      expect(versions.slice(-2)).toEqual(["0007_p8_9d_fencing", "0008_p8_9d_lease_integrity"]);
+      const stage = (version: string) =>
+        copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
+      for (const v of versions.slice(0, -2)) stage(v);
       expect((await migrate(migrator, dir)).applied).toHaveLength(6);
+      // Before 0008 no transition guard exists: the superuser seeds a held lease directly.
       await admin.query(
         `UPDATE authority_lease SET holder = 'p89d3-upgrade', epoch = 41, renewals = 7,
                 acquired_at = now(), expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`,
@@ -215,7 +253,15 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       });
       const before = await snapshot();
       expect(before.lease).toHaveLength(1);
-      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0007_p8_9d_fencing"]);
+      stage("0007_p8_9d_fencing");
+      expect((await migrate(migrator, dir)).applied).toEqual(["0007_p8_9d_fencing"]);
+      expect(await snapshot()).toEqual(before);
+      expect((await admin.query(LEASE_CATALOG)).rows.map((x) => x.conname)).toEqual([
+        "authority_lease_epoch_key",
+        "authority_lease_pkey",
+      ]);
+      // P8-9d-4: 0008 on top of 0007 writes no data and changes no table or column grant either.
+      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0008_p8_9d_lease_integrity"]);
       expect(await snapshot()).toEqual(before);
       expect((await admin.query(LEASE_CATALOG)).rows.map((x) => x.conname)).toEqual([
         "authority_lease_epoch_key",
@@ -273,10 +319,8 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const admin = other.pool({ max: 1 });
       const fencePool = other.rolePool("app", { max: 1, idleInTransactionMs: 30_000 });
       const direct = other.rolePool("app", { max: 1, lockTimeoutMs: 500 });
-      await admin.query(
-        `UPDATE authority_lease SET holder = 'p89d3-a', epoch = 5, acquired_at = now(),
-                expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`,
-      );
+      // Epoch 5 by five audited acquisitions (migration 0008 accepts no other epoch change).
+      for (let e = 1n; e <= 5n; e += 1n) expect(await takeLease(admin, "p89d3-a")).toBe(e);
       const code = (sql: string) =>
         direct.query(sql).then(
           () => "ok",
@@ -317,23 +361,391 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       expect(
         await code("UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive'"),
       ).toBe("55P03");
-      // Open obligation (OD-H2), characterized, not endorsed: a holder-only change is non-key.
+      // OD-H2 (closed by migration 0008): a holder-only change is non-key, so it does not wait on
+      // the fence, but the transition guard refuses it (AQ040).
       expect(
         await code("UPDATE authority_lease SET holder = 'p89d3-x' WHERE game = 'aquadive'"),
-      ).toBe("ok");
+      ).toBe("AQ040");
       await fence.query("COMMIT");
       fence.release();
       fence = null;
-      // Once no fenced transaction is open, the epoch may change again.
+      // Once no fenced transaction is open, the epoch no longer waits. A bare bump is still refused
+      // by the transition guard (AQ040), a well-formed acquisition without its audit row by the
+      // deferred audit check at COMMIT (AQ041); only the audited acquisition moves the epoch.
       expect(
         await code("UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive'"),
-      ).toBe("ok");
+      ).toBe("AQ040");
+      expect(await txTrace(direct, [acquireSql("p89d3-b")])).toEqual(["ok", "AQ041"]);
+      expect(await epoch()).toBe("5");
+      expect(await takeLease(direct, "p89d3-b")).toBe(6n);
       expect(await epoch()).toBe("6");
     } finally {
       if (fence !== null) {
         await fence.query("ROLLBACK").catch(() => undefined);
         fence.release();
       }
+      await other.drop();
+    }
+  }, 60_000);
+});
+
+const LEASE_TRIGGERS = `
+  SELECT t.tgname, p.proname, t.tgtype::int AS tgtype, t.tgenabled::text AS enabled,
+         t.tgconstraint <> 0 AS is_constraint, t.tgdeferrable, t.tginitdeferred
+    FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+   WHERE t.tgrelid = 'authority_lease'::regclass AND NOT t.tgisinternal
+   ORDER BY t.tgname`;
+
+describePg("P8-9d-4 migration 0008: lease transitions and the acquisition audit", () => {
+  it("catalog: four lease triggers, two guard functions (runtime role only), the partial audit index", async () => {
+    const plain = {
+      enabled: "O",
+      is_constraint: false,
+      tgdeferrable: false,
+      tginitdeferred: false,
+    };
+    expect((await probe.query(LEASE_TRIGGERS)).rows).toEqual([
+      {
+        tgname: "authority_lease_acquisition_audit",
+        proname: "lease_acquisition_audited",
+        tgtype: 17,
+        enabled: "O",
+        is_constraint: true,
+        tgdeferrable: true,
+        tginitdeferred: true,
+      },
+      {
+        tgname: "authority_lease_no_insert_delete",
+        proname: "lease_transition_guard",
+        tgtype: 13,
+        ...plain,
+      },
+      { tgname: "authority_lease_no_truncate", proname: "append_only", tgtype: 34, ...plain },
+      {
+        tgname: "authority_lease_transition",
+        proname: "lease_transition_guard",
+        tgtype: 17,
+        ...plain,
+      },
+    ]);
+    const fns = await probe.query(
+      `SELECT p.proname, p.prosecdef, p.proconfig,
+              has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+              has_function_privilege('aquadive_app', p.oid, 'EXECUTE') AS app_exec,
+              has_function_privilege('aquadive_reader', p.oid, 'EXECUTE') AS reader_exec
+         FROM pg_proc p WHERE p.proname IN ('lease_transition_guard', 'lease_acquisition_audited')
+        ORDER BY p.proname`,
+    );
+    const fn = {
+      prosecdef: false,
+      proconfig: ["search_path=pg_catalog, pg_temp"],
+      public_exec: false,
+      app_exec: true,
+      reader_exec: false,
+    };
+    expect(fns.rows).toEqual([
+      { proname: "lease_acquisition_audited", ...fn },
+      { proname: "lease_transition_guard", ...fn },
+    ]);
+    const idx = await probe.query(
+      `SELECT pg_get_indexdef(i.indexrelid) AS def, i.indisunique, i.indisvalid
+         FROM pg_index i WHERE i.indexrelid = 'audit_log_acquired_epoch_idx'::regclass`,
+    );
+    expect(idx.rows).toEqual([
+      {
+        def: "CREATE INDEX audit_log_acquired_epoch_idx ON public.audit_log USING btree (write_epoch) WHERE (action = 'authority.acquired'::text)",
+        indisunique: false,
+        indisvalid: true,
+      },
+    ]);
+    const f = readMigrations(MIGRATIONS).find((m) => m.version === "0008_p8_9d_lease_integrity")!;
+    const rec = await probe.query("SELECT sha256 FROM schema_migrations WHERE version = $1", [
+      f.version,
+    ]);
+    expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
+  });
+
+  it("refuses every transition but an audited acquisition, a renewal, a release or a no-op (AQ040 / AQ041)", async () => {
+    const other = await freshDatabase();
+    try {
+      const admin = other.pool({ max: 1 });
+      const app = other.rolePool("app", { max: 1 });
+      const code = (pool: Pool, sql: string) =>
+        pool.query(sql).then(
+          () => "ok",
+          (e: unknown) => sqlState(e) ?? "no-sqlstate",
+        );
+      const row = async () =>
+        (await admin.query("SELECT to_jsonb(l) AS l FROM authority_lease l")).rows[0].l as Record<
+          string,
+          unknown
+        >;
+      const acquiredAudits = async () =>
+        (
+          await admin.query(
+            `SELECT actor, subject, write_epoch::text AS e FROM audit_log
+              WHERE action = 'authority.acquired' ORDER BY id`,
+          )
+        ).rows;
+
+      // The never-acquired lease (epoch 0, no holder, '-infinity') cannot be renewed into life.
+      expect(
+        await code(
+          app,
+          "UPDATE authority_lease SET renewals = renewals + 1, expires_at = now() + interval '1 hour'",
+        ),
+      ).toBe("AQ040");
+      // Positive control: lease.ts tryAcquire's audited acquisition, by the runtime role.
+      expect(await takeLease(app, "g-a")).toBe(1n);
+      expect(await acquiredAudits()).toEqual([{ actor: "g-a", subject: "aquadive", e: "1" }]);
+      const held = await row();
+      expect(held).toMatchObject({ holder: "g-a", epoch: 1, renewals: 1 });
+
+      // Statement-time refusals by the transition guard (AQ040), for the runtime role AND the
+      // superuser (the guard is a trigger, not a privilege).
+      const set = (s: string) => `UPDATE authority_lease SET ${s} WHERE game = 'aquadive'`;
+      const hour = "expires_at = now() + interval '1 hour'";
+      for (const [what, sql] of [
+        ["epoch regression", set("epoch = epoch - 1")],
+        ["epoch regression shaped as an acquisition", acquireSql("g-b", "epoch - 1")],
+        ["unapproved epoch transition: a jump of two", acquireSql("g-b", "epoch + 2")],
+        ["unapproved epoch transition: a bare bump", set("epoch = epoch + 1")],
+        ["acquisition without renewals + 1", acquireSql("g-b", "epoch + 1", "renewals")],
+        ["acquisition with renewals + 2", acquireSql("g-b", "epoch + 1", "renewals + 2")],
+        [
+          "acquisition without a holder",
+          set(
+            `holder = NULL, epoch = epoch + 1, renewals = renewals + 1, acquired_at = now(), ${hour}`,
+          ),
+        ],
+        [
+          "acquisition without an acquisition time",
+          set(
+            `holder = 'g-b', epoch = epoch + 1, renewals = renewals + 1, acquired_at = NULL, ${hour}`,
+          ),
+        ],
+        [
+          "acquisition with an infinite expiry",
+          set(
+            "holder = 'g-b', epoch = epoch + 1, renewals = renewals + 1, acquired_at = now(), expires_at = 'infinity'",
+          ),
+        ],
+        ["holder-only substitution", set("holder = 'g-x'")],
+        [
+          "holder substitution shaped as a renewal",
+          set(`holder = 'g-x', renewals = renewals + 1, ${hour}`),
+        ],
+        ["acquisition time rewritten", set("acquired_at = now() - interval '1 day'")],
+        ["malformed renewal: counter + 2", set(`renewals = renewals + 2, ${hour}`)],
+        ["malformed renewal: counter decreased", set(`renewals = renewals - 1, ${hour}`)],
+        [
+          "malformed renewal: expiry moved without the counter",
+          set("expires_at = now() + interval '2 hours'"),
+        ],
+        [
+          "malformed renewal: infinite expiry",
+          set("renewals = renewals + 1, expires_at = 'infinity'"),
+        ],
+        [
+          "invalid release: also moves the counter",
+          set("renewals = renewals + 1, expires_at = '-infinity'"),
+        ],
+        ["invalid release: also drops the holder", set("holder = NULL, expires_at = '-infinity'")],
+        [
+          "invalid release: also moves the epoch",
+          set("epoch = epoch - 1, expires_at = '-infinity'"),
+        ],
+      ] as const) {
+        expect([what, await code(app, sql)]).toEqual([what, "AQ040"]);
+        expect([what, await code(admin, sql)]).toEqual([what, "AQ040"]);
+      }
+      // An audit row does not make an unapproved transition legal: refused at the statement.
+      expect(await txTrace(app, [acquireSql("g-b", "epoch + 2"), auditSql("g-b", 3)])).toEqual([
+        "AQ040",
+      ]);
+      // The single lease row: never re-created, deleted, truncated or renamed (runtime role: no
+      // privilege at all; superuser: the guard).
+      for (const [what, sql, appCode, adminCode] of [
+        [
+          "a second lease row",
+          "INSERT INTO authority_lease (game, epoch, expires_at) VALUES ('other', 0, now())",
+          "42501",
+          "AQ040",
+        ],
+        ["the lease row deleted", "DELETE FROM authority_lease", "42501", "AQ040"],
+        ["the lease table truncated", "TRUNCATE authority_lease", "42501", "AQ002"],
+        ["the game identity changed", set("game = 'other'"), "42501", "AQ040"],
+      ] as const) {
+        expect([what, await code(app, sql)]).toEqual([what, appCode]);
+        expect([what, await code(admin, sql)]).toEqual([what, adminCode]);
+      }
+      expect(await row()).toEqual(held);
+
+      // Commit-time refusals by the deferred acquisition-audit check (AQ041): each UPDATE is a
+      // well-formed acquisition (the guard lets it through), its audit row is missing or wrong.
+      for (const [what, statements] of [
+        ["no acquisition audit", [acquireSql("g-b")]],
+        ["audit by another actor", [acquireSql("g-b"), auditSql("g-z", 2)]],
+        ["audit for another subject", [acquireSql("g-b"), auditSql("g-b", 2, "other")]],
+        [
+          "audit at the previous epoch (before the acquisition)",
+          [auditSql("g-b", 1), acquireSql("g-b")],
+        ],
+        ["two acquisition audits", [acquireSql("g-b"), auditSql("g-b", 2), auditSql("g-b", 2)]],
+        [
+          "an audit row of another action",
+          [
+            acquireSql("g-b"),
+            `INSERT INTO audit_log (actor, write_epoch, action, subject)
+             VALUES ('g-b', 2, 'authority.released', 'aquadive')`,
+          ],
+        ],
+        [
+          "audit in a rolled-back savepoint",
+          [acquireSql("g-b"), "SAVEPOINT s", auditSql("g-b", 2), "ROLLBACK TO SAVEPOINT s"],
+        ],
+        // Fail closed (d4-feas): the binding is to the TOP-LEVEL transaction id, so even a released
+        // savepoint's row does not count. lease.ts writes no savepoint.
+        [
+          "audit in a released savepoint",
+          [acquireSql("g-b"), "SAVEPOINT s", auditSql("g-b", 2), "RELEASE SAVEPOINT s"],
+        ],
+      ] as const) {
+        expect([what, await txTrace(app, statements)]).toEqual([
+          what,
+          [...statements.map(() => "ok"), "AQ041"],
+        ]);
+      }
+      expect(await txTrace(admin, [acquireSql("g-b")])).toEqual(["ok", "AQ041"]);
+      // An audit row for an epoch that is not the current one never gets written (fence, AQ001).
+      expect(await txTrace(app, [acquireSql("g-b"), auditSql("g-b", 3)])).toEqual(["ok", "AQ001"]);
+      expect(await row()).toEqual(held);
+      expect(await acquiredAudits()).toEqual([{ actor: "g-a", subject: "aquadive", e: "1" }]);
+
+      // Legal transitions (lease.ts's own statements) are accepted.
+      expect(await code(app, set("epoch = epoch, holder = holder, renewals = renewals"))).toBe(
+        "ok",
+      );
+      expect(
+        await code(
+          app,
+          `UPDATE authority_lease SET ${hour}, renewals = renewals + 1
+            WHERE game = 'aquadive' AND holder = 'g-a' AND epoch = 1`,
+        ),
+      ).toBe("ok");
+      expect(
+        await code(
+          app,
+          "UPDATE authority_lease SET expires_at = '-infinity' WHERE game = 'aquadive' AND holder = 'g-a' AND epoch = 1",
+        ),
+      ).toBe("ok");
+      // A released lease cannot be renewed back to life …
+      expect(await code(app, set(`renewals = renewals + 1, ${hour}`))).toBe("AQ040");
+      // … only acquired again, audited.
+      expect(await takeLease(app, "g-b")).toBe(2n);
+      // renewals: acquisition 1, renewal 2, release 2, acquisition 3.
+      expect(await row()).toMatchObject({ holder: "g-b", epoch: 2, renewals: 3 });
+      expect(await acquiredAudits()).toEqual([
+        { actor: "g-a", subject: "aquadive", e: "1" },
+        { actor: "g-b", subject: "aquadive", e: "2" },
+      ]);
+    } finally {
+      await other.drop();
+    }
+  }, 60_000);
+
+  it("the self-check refuses a missing, extra, re-timed, narrowed or widened object (AQ011)", async () => {
+    const other = await freshDatabase();
+    const check = selfCheckOf("0008_p8_9d_lease_integrity");
+    const c = await other.rolePool("migrator", { max: 1 }).connect();
+    const recreate = (name: string, ddl: string) =>
+      `DROP TRIGGER ${name} ON authority_lease; ${ddl}`;
+    try {
+      await c.query(check); // the real schema passes
+      for (const [what, ddl] of [
+        [
+          "audit trigger missing",
+          "DROP TRIGGER authority_lease_acquisition_audit ON authority_lease",
+        ],
+        ["transition guard missing", "DROP TRIGGER authority_lease_transition ON authority_lease"],
+        [
+          "insert/delete guard missing",
+          "DROP TRIGGER authority_lease_no_insert_delete ON authority_lease",
+        ],
+        ["truncate guard missing", "DROP TRIGGER authority_lease_no_truncate ON authority_lease"],
+        [
+          "an extra trigger",
+          "CREATE TRIGGER authority_lease_extra AFTER UPDATE ON authority_lease FOR EACH ROW EXECUTE FUNCTION lease_transition_guard()",
+        ],
+        [
+          "the guard re-timed BEFORE",
+          recreate(
+            "authority_lease_transition",
+            "CREATE TRIGGER authority_lease_transition BEFORE UPDATE ON authority_lease FOR EACH ROW EXECUTE FUNCTION lease_transition_guard()",
+          ),
+        ],
+        [
+          "the guard narrowed to UPDATE OF holder",
+          recreate(
+            "authority_lease_transition",
+            "CREATE TRIGGER authority_lease_transition AFTER UPDATE OF holder ON authority_lease FOR EACH ROW EXECUTE FUNCTION lease_transition_guard()",
+          ),
+        ],
+        [
+          "the audit check made immediate",
+          recreate(
+            "authority_lease_acquisition_audit",
+            "CREATE CONSTRAINT TRIGGER authority_lease_acquisition_audit AFTER UPDATE ON authority_lease DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW WHEN (OLD.epoch IS DISTINCT FROM NEW.epoch) EXECUTE FUNCTION lease_acquisition_audited()",
+          ),
+        ],
+        [
+          "the audit check without its WHEN clause",
+          recreate(
+            "authority_lease_acquisition_audit",
+            "CREATE CONSTRAINT TRIGGER authority_lease_acquisition_audit AFTER UPDATE ON authority_lease DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lease_acquisition_audited()",
+          ),
+        ],
+        [
+          "PUBLIC may execute the guard",
+          "GRANT EXECUTE ON FUNCTION lease_transition_guard() TO PUBLIC",
+        ],
+        [
+          "the audit check SECURITY DEFINER",
+          "ALTER FUNCTION lease_acquisition_audited() SECURITY DEFINER",
+        ],
+        [
+          "the guard's search_path changed",
+          "ALTER FUNCTION lease_transition_guard() SET search_path = public",
+        ],
+        ["the audit index missing", "DROP INDEX audit_log_acquired_epoch_idx"],
+        [
+          "the audit index not partial",
+          "DROP INDEX audit_log_acquired_epoch_idx; CREATE INDEX audit_log_acquired_epoch_idx ON audit_log (write_epoch)",
+        ],
+        [
+          "the audit index on another column",
+          "DROP INDEX audit_log_acquired_epoch_idx; CREATE INDEX audit_log_acquired_epoch_idx ON audit_log (actor) WHERE action = 'authority.acquired'",
+        ],
+        [
+          "the 0007 key constraint missing",
+          "ALTER TABLE authority_lease DROP CONSTRAINT authority_lease_epoch_key",
+        ],
+      ] as const) {
+        await c.query("BEGIN");
+        try {
+          await c.query(ddl);
+          const code = await c.query(check).then(
+            () => "ok",
+            (e: unknown) => sqlState(e) ?? "no-sqlstate",
+          );
+          expect(code, what).toBe("AQ011");
+        } finally {
+          await c.query("ROLLBACK");
+        }
+      }
+      await c.query(check); // every variant was rolled back
+    } finally {
+      c.release();
       await other.drop();
     }
   }, 60_000);

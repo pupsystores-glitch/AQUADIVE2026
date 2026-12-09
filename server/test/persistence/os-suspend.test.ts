@@ -107,13 +107,25 @@ function start(name: string) {
   };
 }
 
+// The owning Process object stays referenced until NtResumeProcess has run: `.Handle` is a raw
+// IntPtr, and once its owner is unreachable the GC may finalize the SafeHandle (CloseHandle)
+// mid-sleep, so the resume fails with STATUS_INVALID_HANDLE and the harness stays frozen.
+// Any non-zero NTSTATUS exits non-zero; the caller resolves only on "resumed 0".
 const PS_SUSPEND = `
 param([int]$p, [int]$ms)
 Add-Type -Name N -Namespace W -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h);'
-$h = (Get-Process -Id $p).Handle
+$proc = Get-Process -Id $p -ErrorAction Stop
+$h = $proc.Handle
 $s = [W.N]::NtSuspendProcess($h); [Console]::Out.WriteLine("suspended $s"); [Console]::Out.Flush()
-Start-Sleep -Milliseconds $ms
-$r = [W.N]::NtResumeProcess($h); [Console]::Out.WriteLine("resumed $r"); [Console]::Out.Flush()
+if ($s -ne 0) { exit 2 }
+try {
+  Start-Sleep -Milliseconds $ms
+} finally {
+  $r = [W.N]::NtResumeProcess($h); [Console]::Out.WriteLine("resumed $r"); [Console]::Out.Flush()
+  [GC]::KeepAlive($proc)
+  $proc.Dispose()
+}
+if ($r -ne 0) { exit 3 }
 `;
 
 /**

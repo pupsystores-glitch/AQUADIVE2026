@@ -33,7 +33,8 @@ const LEDGER_RECONCILER = join(SERVER_SRC, "persistence", "ledger-reconciler.ts"
 const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
 /**
  * migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's; 0007 is
- * P8-9d-3 Stage A's (authority epoch fencing hardening).
+ * P8-9d-3 Stage A's (authority epoch fencing hardening); 0008 is P8-9d-4 Stage A1's (OD-H2 lease
+ * transition guard, acquisition-audit constraint trigger, partial audit index).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -43,6 +44,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0005_p8_8_identity": "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
   "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
   "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
+  "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
 };
 
 const walk = (dir: string): string[] =>
@@ -227,7 +229,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0007 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0006 unchanged", () => {
+  it("migration inventory: 0008 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0007 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -239,6 +241,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0005_p8_8_identity.sql",
       "0006_p8_9b_ledger.sql",
       "0007_p8_9d_fencing.sql",
+      "0008_p8_9d_lease_integrity.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -301,6 +304,90 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       /contype = 'p' AND conkey = ARRAY\[game_att\]::smallint\[\]\) <> 1/,
     ]) {
       expect(sql).toMatch(check);
+    }
+  });
+
+  it("P8-9d-4 migration 0008: the lease guard, the deferred audit check and index only; no data, clock or widened grant", () => {
+    const raw = readFileSync(join(MIGRATIONS_DIR, "0008_p8_9d_lease_integrity.sql"));
+    expect(raw.includes(0x0d)).toBe(false);
+    const sql = raw
+      .toString("utf8")
+      .split("\n")
+      .map((line) => line.replace(/--.*$/, ""))
+      .join("\n");
+    const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+    // The self-check (one DO block, last) is checked apart: its string literals quote DDL.
+    expect(sql.match(/^DO \$\$$/gm)).toHaveLength(1);
+    const at = sql.indexOf("\nDO $$\n");
+    const ddl = sql.slice(0, at);
+    const check = sql.slice(at);
+    expect(check.trimEnd().endsWith("END $$;")).toBe(true);
+
+    // Exactly two trigger functions: PL/pgSQL, SECURITY INVOKER, fixed search_path.
+    expect(
+      [...ddl.matchAll(/\bCREATE\s+(OR\s+REPLACE\s+)?FUNCTION\s+(\w+)/gi)].map((m) => m[2]),
+    ).toEqual(["lease_transition_guard", "lease_acquisition_audited"]);
+    expect(ddl).not.toMatch(/\bOR\s+REPLACE\b|SECURITY\s+DEFINER/i);
+    expect(
+      ddl.match(
+        /RETURNS trigger\n {2}LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS \$\$/g,
+      ),
+    ).toHaveLength(2);
+    // Exactly these four triggers: AFTER (not BEFORE) row guard on UPDATE, INSERT/DELETE refused,
+    // TRUNCATE refused, and the deferred audit check only when the epoch changes.
+    expect((ddl.match(/\bCREATE\s+(?:CONSTRAINT\s+)?TRIGGER\b[^;]*;/gi) ?? []).map(norm)).toEqual([
+      "CREATE TRIGGER authority_lease_transition AFTER UPDATE ON authority_lease FOR EACH ROW EXECUTE FUNCTION lease_transition_guard();",
+      "CREATE TRIGGER authority_lease_no_insert_delete AFTER INSERT OR DELETE ON authority_lease FOR EACH ROW EXECUTE FUNCTION lease_transition_guard();",
+      "CREATE TRIGGER authority_lease_no_truncate BEFORE TRUNCATE ON authority_lease FOR EACH STATEMENT EXECUTE FUNCTION append_only();",
+      "CREATE CONSTRAINT TRIGGER authority_lease_acquisition_audit AFTER UPDATE ON authority_lease DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.epoch IS DISTINCT FROM NEW.epoch) EXECUTE FUNCTION lease_acquisition_audited();",
+    ]);
+    // Exactly one index: partial, on the acquisition audit rows' epoch.
+    expect((ddl.match(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*;/gi) ?? []).map(norm)).toEqual([
+      "CREATE INDEX audit_log_acquired_epoch_idx ON audit_log (write_epoch) WHERE action = 'authority.acquired';",
+    ]);
+    // Function EXECUTE only, to the runtime role; PUBLIC's default revoked. No other grant.
+    expect((ddl.match(/^(?:GRANT|REVOKE)\b[^;]*;/gm) ?? []).map(norm)).toEqual([
+      "REVOKE ALL ON FUNCTION lease_transition_guard(), lease_acquisition_audited() FROM PUBLIC;",
+      "GRANT EXECUTE ON FUNCTION lease_transition_guard(), lease_acquisition_audited() TO aquadive_app;",
+    ]);
+    // No data, no other DDL, no bypass, no other role; clock-agnostic (no database clock).
+    expect(ddl).not.toMatch(/^\s*(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP|COPY|SET|RESET)\b/im);
+    expect(ddl).not.toMatch(
+      /\b(ALTER|DROP|COPY|OWNER|DISABLE|session_replication_role|aquadive_reader|aquadive_migrator|ledger_|AQC)\b/i,
+    );
+    expect(ddl).not.toMatch(
+      /\bnow\s*\(|clock_timestamp|current_timestamp|statement_timestamp|transaction_timestamp|localtimestamp/i,
+    );
+    // The transition rules (AQ040) and the acquisition-audit rule (AQ041), as qualified (d4-feas).
+    expect(ddl.match(/ERRCODE = 'AQ040'/g)).toHaveLength(3);
+    expect(ddl.match(/ERRCODE = 'AQ041'/g)).toHaveLength(1);
+    for (const rule of [
+      /IF TG_OP <> 'UPDATE' THEN/,
+      /IF \(to_jsonb\(NEW\) - moving\) IS DISTINCT FROM \(to_jsonb\(OLD\) - moving\) THEN/,
+      /ELSIF NEW\.epoch = OLD\.epoch \+ 1 THEN/,
+      /IF NEW\.renewals = OLD\.renewals \+ 1 AND NEW\.holder IS NOT NULL\s+AND NEW\.acquired_at IS NOT NULL AND isfinite\(NEW\.expires_at\) THEN/,
+      /ELSIF epoch_same AND holder_same AND acq_same AND NEW\.renewals = OLD\.renewals \+ 1 THEN/,
+      /IF OLD\.holder IS NOT NULL AND OLD\.expires_at <> '-infinity' AND isfinite\(NEW\.expires_at\) THEN/,
+      /ELSIF epoch_same AND holder_same AND acq_same AND ren_same AND NEW\.expires_at = '-infinity' THEN/,
+      /WHERE a\.xmin = pg_current_xact_id\(\)::xid\s+AND a\.action = 'authority\.acquired'\s+AND a\.write_epoch = NEW\.epoch;/,
+      /count\(\*\) FILTER \(WHERE a\.actor = NEW\.holder AND a\.subject = NEW\.game\)/,
+      /IF n_all <> 1 OR n_match <> 1 THEN/,
+    ]) {
+      expect(ddl).toMatch(rule);
+    }
+    // The catalog self-check fails closed (AQ011) and covers the triggers' enabled state, the
+    // functions' privileges, the partial index and 0007's key constraint.
+    expect(check.match(/ERRCODE = 'AQ011'/g)).toHaveLength(7);
+    for (const covered of [
+      /has_function_privilege\('public', guard_fn, 'EXECUTE'\)/,
+      /NOT has_function_privilege\('aquadive_app', audit_fn, 'EXECUTE'\)/,
+      /WHERE tgrelid = lease AND NOT tgisinternal\) <> 4/,
+      /t\.tgenabled IS DISTINCT FROM 'O'/,
+      /c\.contype = 't' AND c\.condeferrable AND c\.condeferred/,
+      /pg_get_expr\(i\.indpred, i\.indrelid\) IS DISTINCT FROM '\(action = ''authority\.acquired''::text\)'/,
+      /conname = 'authority_lease_epoch_key' AND contype = 'u'/,
+    ]) {
+      expect(check).toMatch(covered);
     }
   });
 });

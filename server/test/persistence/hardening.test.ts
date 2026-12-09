@@ -30,6 +30,7 @@ import {
   sleep,
   type TestDatabase,
 } from "../helpers/pg";
+import { takeLease } from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -299,6 +300,15 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
       "INSERT INTO authority_lease (game, epoch, expires_at) VALUES ('other', 0, now())",
       "INSERT INTO schema_migrations (version, sha256) VALUES ('9999_x', repeat('0', 64))",
       "DELETE FROM schema_migrations",
+      // P8-9d-4 (migration 0008): the lease guard, its audit trigger and index stay out of reach.
+      "DELETE FROM authority_lease",
+      "TRUNCATE authority_lease",
+      "ALTER TABLE authority_lease DISABLE TRIGGER authority_lease_transition",
+      "ALTER TABLE authority_lease DISABLE TRIGGER authority_lease_acquisition_audit",
+      "DROP TRIGGER authority_lease_acquisition_audit ON authority_lease",
+      "CREATE OR REPLACE FUNCTION lease_transition_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+      "CREATE OR REPLACE FUNCTION lease_acquisition_audited() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+      "DROP INDEX audit_log_acquired_epoch_idx",
     ]) {
       expect([sql, await code(app, sql)]).toEqual([sql, "42501"]);
     }
@@ -759,13 +769,10 @@ describePg(
       });
       const run = drain.run();
       await sleep(200);
-      // Another holder took the lease (a takeover as the database sees it): the next renewal is
-      // refused and the keeper self-fences.
-      await db
-        .pool({ max: 1 })
-        .query(
-          "UPDATE authority_lease SET holder = 'intruder', epoch = epoch + 1, renewals = renewals + 1",
-        );
+      // Another holder took the lease (a takeover as the database sees it: an audited acquisition,
+      // the only epoch change migration 0008 accepts): the next renewal is refused and the keeper
+      // self-fences.
+      await takeLease(db.pool({ max: 1 }), "intruder");
       expect(await k.renewOnce()).toBe(false);
       expect(k.lostReason).toBe("renew-refused");
       const report = await run;

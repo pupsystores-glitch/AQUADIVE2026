@@ -16,7 +16,7 @@
 // Both look the same to the client (a lost connection with no SQLSTATE): an indeterminate COMMIT.
 import { randomBytes, randomUUID } from "node:crypto";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import type { Pool } from "pg";
+import type { ClientBase, Pool } from "pg";
 import { freshDatabase, type TestDatabase } from "./pg";
 
 export const AQC = "AQC";
@@ -47,15 +47,121 @@ export async function addPlayers(admin: Pool, n: number): Promise<string[]> {
   return ids;
 }
 
-/** Makes `epoch` the current lease epoch, valid for an hour (or already expired). */
-export async function setLease(admin: Pool, epoch: bigint, expired = false): Promise<void> {
-  await admin.query(
-    `UPDATE authority_lease SET holder = 'ledger-test', epoch = $1::bigint, acquired_at = now(),
-            renewals = renewals + 1,
-            expires_at = CASE WHEN $2 THEN now() - interval '1 second' ELSE now() + interval '1 hour' END
-      WHERE game = $3`,
-    [epoch.toString(), expired, GAME],
+/** The holder every ledger fixture acquires the lease as. */
+export const LEDGER_HOLDER = "ledger-test";
+
+/**
+ * One audited authority acquisition, the only epoch change migration 0008 accepts (P8-9d-4 OD-H2),
+ * in the caller's OPEN transaction on `tx`. It runs lease.ts tryAcquire's statements: lock the
+ * row FOR UPDATE, set epoch + 1, renewals + 1, the holder, acquired_at = now() and an expiry one
+ * hour out (finite; the audit row's fence needs an unexpired lease), then append the matching
+ * 'authority.acquired' audit row (actor = holder, subject = the game, write_epoch = the new
+ * epoch). 0008's deferred check (AQ041) verifies that row at COMMIT. The helper checks its own
+ * post-conditions and throws on any difference; it never commits.
+ */
+export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bigint> {
+  const before = await tx.query(
+    `SELECT epoch::text AS epoch, renewals::text AS renewals FROM authority_lease
+      WHERE game = $1 FOR UPDATE`,
+    [GAME],
   );
+  if (before.rowCount !== 1) throw new Error("auditedAcquire: no lease row");
+  const prev = before.rows[0] as { epoch: string; renewals: string };
+  const moved = await tx.query(
+    `UPDATE authority_lease
+        SET holder = $2, epoch = epoch + 1, renewals = renewals + 1,
+            expires_at = now() + interval '1 hour', acquired_at = now()
+      WHERE game = $1
+      RETURNING epoch::text AS epoch, renewals::text AS renewals, holder,
+                acquired_at = now() AS acquired_now, isfinite(expires_at) AS finite,
+                expires_at > now() AS live`,
+    [GAME, holder],
+  );
+  const row = moved.rows[0] as {
+    epoch: string;
+    renewals: string;
+    holder: string;
+    acquired_now: boolean;
+    finite: boolean;
+    live: boolean;
+  };
+  const epoch = BigInt(row.epoch);
+  if (
+    moved.rowCount !== 1 ||
+    epoch !== BigInt(prev.epoch) + 1n ||
+    BigInt(row.renewals) !== BigInt(prev.renewals) + 1n ||
+    row.holder !== holder ||
+    !row.acquired_now ||
+    !row.finite ||
+    !row.live
+  ) {
+    throw new Error("auditedAcquire: the lease row is not the acquisition it should be");
+  }
+  const audit = await tx.query(
+    `INSERT INTO audit_log (actor, write_epoch, action, subject, detail)
+     VALUES ($1, $2::bigint, 'authority.acquired', $3, $4)
+     RETURNING actor, write_epoch::text AS e, subject, xmin = pg_current_xact_id()::xid AS same_tx`,
+    [holder, epoch.toString(), GAME, JSON.stringify({ previousEpoch: prev.epoch, fixture: true })],
+  );
+  const a = audit.rows[0] as { actor: string; e: string; subject: string; same_tx: boolean };
+  if (a.actor !== holder || a.e !== epoch.toString() || a.subject !== GAME || !a.same_tx) {
+    throw new Error("auditedAcquire: the acquisition audit row is not the expected one");
+  }
+  return epoch;
+}
+
+/** One audited acquisition (auditedAcquire) in its own committed transaction; the new epoch. */
+export async function takeLease(pool: Pool, holder: string): Promise<bigint> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const epoch = await auditedAcquire(client, holder);
+    await client.query("COMMIT");
+    return epoch;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Makes `epoch` the current lease epoch, held by LEDGER_HOLDER, valid for an hour (or already
+ * expired), by legal transitions only (migration 0008):
+ *   epoch above the current one: consecutive audited acquisitions (takeLease), +1 each;
+ *   epoch equal to the current one: a renewal (renewals + 1, holder and acquired_at unchanged);
+ *     it requires the lease to be held by LEDGER_HOLDER and not released, else it throws;
+ *   epoch below the current one: throws (an epoch regression is refused; fail closed).
+ * `expired` ends with a renewal whose finite expiry is one second in the past (still held, not
+ * released): the fence then refuses the epoch, exactly as for a lapsed holder.
+ */
+export async function setLease(admin: Pool, epoch: bigint, expired = false): Promise<void> {
+  const r = await admin.query(
+    `SELECT epoch::text AS epoch, holder, expires_at = '-infinity' AS released
+       FROM authority_lease WHERE game = $1`,
+    [GAME],
+  );
+  const cur = r.rows[0] as { epoch: string; holder: string | null; released: boolean };
+  const current = BigInt(cur.epoch);
+  if (epoch < current) {
+    throw new Error(`setLease: epoch regression ${current} → ${epoch} refused`);
+  }
+  if (epoch === current && (cur.holder !== LEDGER_HOLDER || cur.released)) {
+    throw new Error(`setLease: epoch ${epoch} is not held by ${LEDGER_HOLDER}; no renewal`);
+  }
+  for (let e = current; e < epoch; e += 1n) await takeLease(admin, LEDGER_HOLDER);
+  if (epoch === current || expired) {
+    const renewed = await admin.query(
+      `UPDATE authority_lease
+          SET renewals = renewals + 1,
+              expires_at = CASE WHEN $4 THEN now() - interval '1 second'
+                                ELSE now() + interval '1 hour' END
+        WHERE game = $1 AND holder = $2 AND epoch = $3::bigint AND expires_at <> '-infinity'`,
+      [GAME, LEDGER_HOLDER, epoch.toString(), expired],
+    );
+    if (renewed.rowCount !== 1) throw new Error(`setLease: renewal of epoch ${epoch} refused`);
+  }
 }
 
 let chainRound = 0;

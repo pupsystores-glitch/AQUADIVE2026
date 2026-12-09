@@ -8,6 +8,7 @@ import { afterAll, expect, it } from "vitest";
 import { LeaseKeeper, type LeaseOptions } from "../../src/persistence/lease";
 import { RoundStore } from "../../src/persistence/round-store";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
+import { auditedAcquire, takeLease } from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -188,9 +189,8 @@ describePg("P8-7 one-round-trip ingest (real PostgreSQL)", () => {
     try {
       await acquirer.query("BEGIN");
       await acquirer.query("SELECT 1 FROM authority_lease WHERE game = 'aquadive' FOR UPDATE");
-      await acquirer.query(
-        "UPDATE authority_lease SET holder = 'next', epoch = epoch + 1, renewals = renewals + 1",
-      );
+      // The audited acquisition (migration 0008), left uncommitted in the acquirer's transaction.
+      await auditedAcquire(acquirer, "next");
       let settled = false;
       const write = store
         .ingest(chainId, events.slice(2, 3))
@@ -217,12 +217,9 @@ describePg("P8-7 one-round-trip ingest (real PostgreSQL)", () => {
     const events = stream([hex(), hex(), hex(), hex()]);
     await store.registerChain({ chainId, chainLength: 100, fv: 1 });
     await store.ingest(chainId, events.slice(0, 2)); // cursor known: next batch is one-trip
-    // A takeover as the database sees it (the frozen local clock never trips the gate).
-    await db
-      .pool({ max: 1 })
-      .query(
-        "UPDATE authority_lease SET holder = 'next', epoch = epoch + 1, renewals = renewals + 1",
-      );
+    // A takeover as the database sees it (the frozen local clock never trips the gate): an
+    // audited acquisition, the only epoch change migration 0008 accepts.
+    await takeLease(db.pool({ max: 1 }), "next");
     await expect(store.ingest(chainId, events.slice(2, 3))).rejects.toMatchObject({
       code: "lease-lost",
       reason: "fenced",

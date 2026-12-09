@@ -17,7 +17,7 @@
 //   1  set_config: statement_timeout, lock_timeout, idle_in_transaction_session_timeout (LOCAL)
 //   2  verify: transaction_isolation = repeatable read, transaction_read_only = on, the two
 //      timeouts as set, no transaction id assigned                      otherwise → incomplete
-//   3  schema_migrations = exactly 0001–0007, in order, with their pinned checksums
+//   3  schema_migrations = exactly 0001–0008, in order, with their pinned checksums
 //                                                                       otherwise → incomplete
 //   4  row counts of every table read below, BEFORE any row is loaded; above a cap → incomplete
 //   5  keyset pages (ORDER BY key LIMIT pageSize) of currencies, accounts, transactions, entries
@@ -115,6 +115,8 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
   // P8-9d-3: UNIQUE (game, epoch) on authority_lease (epoch becomes a row-lock key column).
   "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
+  // P8-9d-4 (OD-H2): lease transition guard, deferred acquisition-audit check, partial audit index.
+  "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
 });
 
 export type CountedTable =

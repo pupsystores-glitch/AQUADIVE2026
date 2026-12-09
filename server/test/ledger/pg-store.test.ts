@@ -317,25 +317,57 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
   });
 
   describe("authority fencing", () => {
+    // P8-9d-4 (migration 0008): an epoch never moves back, so this case advances the lease on its
+    // OWN disposable database; the shared fixture above stays at epoch 1 for every other case.
     it("a stale or expired epoch applies nothing; grants are not fenced", async () => {
-      const p = await funded(100n);
-      const b = randomUUID();
-      expect(await stake(p, 10n, b, 2n)).toEqual({ status: "stale-epoch" });
-      await setLease(admin, 2n);
-      expect(await stake(p, 10n, b, 1n)).toEqual({ status: "stale-epoch" });
-      expect((await stake(p, 10n, b, 2n)).status).toBe("ok");
-      await setLease(admin, 2n, true);
-      expect(await wallet.settleLoss({ betId: b, authorityEpoch: 2n })).toEqual({
-        status: "stale-epoch",
-      });
-      expect(
-        (await wallet.grant({ playerId: player(), currency: AQC, amountMinor: 1n })).status,
-      ).toBe("ok");
-      await setLease(admin, 1n);
-      expect(
-        await count("SELECT count(*)::text AS n FROM ledger_transactions WHERE bet_id = $1", [b]),
-      ).toBe(1n);
-    });
+      const own = await ledgerDatabase();
+      try {
+        const ownStore = new PgLedgerStore(own.rolePool("app", { max: 2 }));
+        const ownWallet = new InternalLedgerWallet(ownStore);
+        const [p, q] = await addPlayers(own.admin, 2);
+        await setLease(own.admin, 1n);
+        const ownRound = await addRound(own.admin, 1n);
+        const ownStake = (betId: string, authorityEpoch: bigint) =>
+          ownWallet.reserveStake({
+            betId,
+            playerId: p!,
+            currency: AQC,
+            stakeMinor: 10n,
+            roundNumber: ownRound,
+            authorityEpoch,
+          });
+        expect(
+          (await ownWallet.grant({ playerId: p!, currency: AQC, amountMinor: 100n })).status,
+        ).toBe("ok");
+        const b = randomUUID();
+        expect(await ownStake(b, 2n)).toEqual({ status: "stale-epoch" });
+        await setLease(own.admin, 2n);
+        expect(await ownStake(b, 1n)).toEqual({ status: "stale-epoch" });
+        expect((await ownStake(b, 2n)).status).toBe("ok");
+        await setLease(own.admin, 2n, true);
+        expect(await ownWallet.settleLoss({ betId: b, authorityEpoch: 2n })).toEqual({
+          status: "stale-epoch",
+        });
+        expect(
+          (await ownWallet.grant({ playerId: q!, currency: AQC, amountMinor: 1n })).status,
+        ).toBe("ok");
+        // The former restore to epoch 1 is an epoch regression: the fixture refuses it.
+        await expect(setLease(own.admin, 1n)).rejects.toThrow(/epoch regression/);
+        await setLease(own.admin, 2n);
+        expect(
+          (
+            await own.admin.query(
+              "SELECT count(*)::text AS n FROM ledger_transactions WHERE bet_id = $1",
+              [b],
+            )
+          ).rows[0],
+        ).toEqual({ n: "1" });
+        const report = reconcile(await ownStore.snapshot());
+        expect(report.findings).toEqual([]);
+      } finally {
+        await own.drop();
+      }
+    }, 120_000);
 
     it("a unit past its fence check blocks a takeover's FOR UPDATE until it ends (G-2)", async () => {
       const p = await funded(100n);

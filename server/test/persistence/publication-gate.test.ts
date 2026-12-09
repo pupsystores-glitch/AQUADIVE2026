@@ -15,6 +15,7 @@ import {
   type RevokeReason,
 } from "../../src/persistence/publication-gate";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
+import { auditedAcquire, takeLease } from "../helpers/pg-ledger";
 
 class ScriptedLease implements GateLease {
   fenceAfterMs = 2_000;
@@ -199,12 +200,9 @@ async function keeper(name: string, extra: Partial<LeaseOptions> = {}) {
   return { db, k, leasePool };
 }
 
-const takeover = (db: TestDatabase) =>
-  db
-    .pool({ max: 1 })
-    .query(
-      "UPDATE authority_lease SET holder = 'standby-x', epoch = epoch + 1, renewals = renewals + 1",
-    );
+// A takeover as the database sees it: an audited acquisition (lock, epoch + 1, renewals + 1, the
+// 'authority.acquired' row in the same transaction), the only epoch change migration 0008 accepts.
+const takeover = (db: TestDatabase) => takeLease(db.pool({ max: 1 }), "standby-x");
 
 describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
   it("each batch costs one matched confirmation that bumps `renewals` (resets a standby's observation)", async () => {
@@ -236,9 +234,7 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
       gate.wrap((f) => sent.push(f))("queued-before-takeover");
       await sleep(300); // the confirmation UPDATE now waits for the row lock
       expect(sent).toEqual([]);
-      await blocker.query(
-        "UPDATE authority_lease SET holder = 'standby-x', epoch = epoch + 1, renewals = renewals + 1",
-      );
+      await auditedAcquire(blocker, "standby-x"); // within the blocker's open transaction
       await blocker.query("COMMIT"); // the confirmation re-checks the row: holder/epoch differ
       await gate.idle();
       expect(sent).toEqual([]);
