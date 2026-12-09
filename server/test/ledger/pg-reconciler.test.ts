@@ -674,16 +674,37 @@ describeCorruption(
     }, 120_000);
 
     it("detectable authority epoch inconsistencies: above the lease, below the round, a regression", async () => {
+      // The regression stake: a settled stake whose bet is not the bet of FIRST("loss") (re-labelled
+      // to epoch 9 below, which would leave that settlement above its stake). Seeding is concurrent,
+      // so seq order alone does not keep the two on distinct bets.
+      const REGRESSION_STAKE = `(SELECT s.seq FROM ledger_transactions s
+                        JOIN ledger_transactions t ON t.bet_id = s.bet_id AND t.kind <> 'stake'
+                       WHERE s.kind = 'stake'
+                         AND s.bet_id <> (SELECT bet_id FROM ledger_transactions
+                                           WHERE seq = ${FIRST("loss")})
+                       ORDER BY s.seq LIMIT 1)`;
       await corruption(
         async (db) => {
           await setLease(db.admin, 3n);
+          // Pre-mutation: the stake (epoch 1) has exactly one settlement, at epoch 1, on a bet
+          // other than the re-labelled loss's; epoch 3 on the stake is then a regression.
+          const r = await db.admin.query(
+            `SELECT s.authority_epoch::text AS stake_epoch,
+                    (SELECT count(*) FROM ledger_transactions t
+                      WHERE t.bet_id = s.bet_id AND t.kind <> 'stake')::text AS settlements,
+                    (SELECT max(t.authority_epoch) FROM ledger_transactions t
+                      WHERE t.bet_id = s.bet_id AND t.kind <> 'stake')::text AS settlement_epoch,
+                    (SELECT l.bet_id IS NOT NULL AND l.bet_id <> s.bet_id FROM ledger_transactions l
+                      WHERE l.seq = ${FIRST("loss")}) AS distinct_bets
+               FROM ledger_transactions s WHERE s.seq = ${REGRESSION_STAKE}`,
+          );
+          expect(r.rows).toEqual([
+            { stake_epoch: "1", settlements: "1", settlement_epoch: "1", distinct_bets: true },
+          ]);
         },
         [
           // A stake re-labelled with epoch 3: its settlement (epoch 1) now precedes it in epoch.
-          `UPDATE ledger_transactions SET authority_epoch = 3
-          WHERE seq = (SELECT s.seq FROM ledger_transactions s
-                        JOIN ledger_transactions t ON t.bet_id = s.bet_id AND t.kind <> 'stake'
-                       WHERE s.kind = 'stake' ORDER BY s.seq LIMIT 1)`,
+          `UPDATE ledger_transactions SET authority_epoch = 3 WHERE seq = ${REGRESSION_STAKE}`,
           // An epoch the lease never reached.
           `UPDATE ledger_transactions SET authority_epoch = 9 WHERE seq = ${FIRST("loss")}`,
           // The second round claims a later admitting epoch than its transactions carry.

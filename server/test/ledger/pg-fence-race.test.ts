@@ -13,10 +13,16 @@
 // order with barriers the test controls plus reads from an independent session (what is visible
 // BEFORE a COMMIT is sent, and after). Sleeps only diversify T5's interleavings; they prove nothing.
 //
-// Scenario order: T1, T2, T3, T5, then T4 LAST. T4 is a security characterization of a direct
-// epoch UPDATE that skips the acquisition protocol (SELECT … FOR UPDATE); if it demonstrates a
-// bypass, nothing else qualifies after it. Observations are printed as `P89D1-OBS {json}` lines
-// (epochs, SQLSTATEs, statuses, pids, counts: no URL, password or holder secret).
+// Scenario order: T1, T2, T3, T5, then T4 LAST. T4 is a security test of a direct epoch UPDATE
+// that skips the acquisition protocol (SELECT … FOR UPDATE); if it demonstrates a bypass, nothing
+// else qualifies after it. Observations are printed as `P89D1-OBS {json}` lines (epochs, SQLSTATEs,
+// statuses, pids, counts: no URL, password or holder secret).
+//
+// P8-9d-3: under P8-9d-1 (migrations 0001–0006) T4 REPRODUCED the bypass: the direct UPDATE did not
+// wait for the fenced unit, committed E+1, and the old epoch-E unit then committed (evidence of
+// that run is kept unchanged under its own label, d1). Migration 0007 makes the epoch a key column
+// (UNIQUE (game, epoch)), so T4 is now a regression test of the secured contract: the direct
+// UPDATE must wait on the unit and fail with lock_timeout (55P03); a reproduced bypass FAILS.
 import { randomUUID } from "node:crypto";
 import { Client, type ClientBase, type Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -1123,8 +1129,8 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
     }
   }, 900_000);
 
-  // T4 LAST: a security characterization, not an endorsement of a direct epoch UPDATE.
-  it("T4 direct epoch UPDATE without the acquisition protocol (security characterization)", async () => {
+  // T4 LAST: a security regression test, not an endorsement of a direct epoch UPDATE.
+  it("T4 direct epoch UPDATE without the acquisition protocol waits for the fenced unit (P8-9d-3)", async () => {
     const S = "T4";
     const { db, admin } = await raceDatabase(S);
     const keepers: LeaseKeeper[] = [];
@@ -1159,6 +1165,15 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         admin,
         "SELECT has_column_privilege('aquadive_app', 'authority_lease', 'epoch', 'UPDATE')::text",
       );
+      // Precondition (P8-9d-3): migration 0007's key constraint is present and immediate.
+      const keyConstraint = await scalar(
+        admin,
+        `SELECT count(*)::text FROM pg_constraint c JOIN pg_index i ON i.indexrelid = c.conindid
+          WHERE c.conrelid = 'authority_lease'::regclass AND c.conname = 'authority_lease_epoch_key'
+            AND c.contype = 'u' AND NOT c.condeferrable AND i.indimmediate AND i.indnkeyatts = 2
+            AND i.indexprs IS NULL AND i.indpred IS NULL`,
+      );
+      expect(keyConstraint).toBe("1");
       const bet = randomUUID();
       const key = betKey("stake", bet);
 
@@ -1172,6 +1187,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       let dcOpen = false;
       let direct: Outcome<{ rows: { epoch: string }[] }> | null = null;
       let sawWaitOnUnit = false;
+      let waitSeen: Backend | null = null;
       let updateMs = -1;
       let commitCode = "not-sent";
       try {
@@ -1192,7 +1208,10 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
           const w = (await backends(admin, db.name, APP_DIRECT)).find(
             (x) => x.waitEventType === "Lock" && x.blockers.includes(unit.pid),
           );
-          if (w !== undefined) sawWaitOnUnit = true;
+          if (w !== undefined) {
+            sawWaitOnUnit = true;
+            waitSeen ??= w;
+          }
         }
         direct ??= (await pending) as Outcome<{ rows: { epoch: string }[] }>;
         updateMs = Math.round(performance.now() - t0);
@@ -1214,12 +1233,17 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       const unitOpen = (await backends(admin, db.name, APP_UNIT)).find((x) => x.pid === unit.pid);
       const keyVisibleBeforeUnitCommit = await epochsOfKey(admin, key);
       obs(S, "direct-update", {
+        contract: "p8-9d-3",
         runtimeRoleHasUpdateOnEpoch: privilege,
+        epochKeyConstraint: keyConstraint === "1",
         epoch: E,
         unitPid: unit.pid,
         updateSqlstate: directCode,
         updateMs,
         sawWaitOnUnit,
+        waitEventType: waitSeen?.waitEventType ?? null,
+        waitEvent: waitSeen?.waitEvent ?? null,
+        waitBlockers: waitSeen?.blockers ?? null,
         commit: commitCode,
         committedEpochVisible: lease1.epoch,
         holderAfter: lease1.holder,
@@ -1227,12 +1251,22 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         unitKeyVisibleBeforeUnitCommit: keyVisibleBeforeUnitCommit,
       });
 
-      // 3. Only now (after E+1 was observed committed from an independent session, if it was)
-      //    is the old unit allowed to send its COMMIT.
+      // The secured contract: the direct UPDATE waited on the fenced unit, timed out (lock_timeout,
+      // 55P03), was rolled back, and the epoch did not move while the unit was open.
+      expect(sawWaitOnUnit).toBe(true);
+      expect(waitSeen?.blockers).toContain(unit.pid);
+      expect(directCode).toBe("55P03");
+      expect(commitCode).toBe("not-sent");
+      expect(lease1).toMatchObject({ holder: "p89d1-T4-A", epoch: E });
+      expect(unitOpen?.state).toBe("idle in transaction");
+      expect(keyVisibleBeforeUnitCommit).toEqual([]);
+
+      // 3. The old unit sends its COMMIT while E is still the committed epoch.
       held.release();
       const u = await held.outcome;
       const unitResult = codeOf(u);
       const keyAfter = await epochsOfKey(admin, key);
+      const leaseAfterUnit = await leaseRow(admin);
       const bumped = directCode === "ok" && commitCode === "ok" && lease1.epoch === E + 1n;
       const bypass =
         bumped &&
@@ -1241,8 +1275,39 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         unitResult === "ok" &&
         keyAfter.length === 1 &&
         keyAfter[0] === E.toString();
+      expect(bypass).toBe(false);
+      expect(unitResult).toBe("ok");
+      expect(keyAfter).toEqual([E.toString()]);
+      expect(leaseAfterUnit.epoch).toBe(E);
 
-      // 4. What the fence still does: a NEW epoch-E unit, and the old holder's renewal.
+      // 4. A subsequent epoch transition, now that no fenced transaction is open: the same direct
+      //    UPDATE no longer waits and commits E+1 (a characterization of the still-open value and
+      //    privilege obligations, OD-H2; not an endorsement of the path). Committed-state order:
+      //    the unit's epoch-E commit was visible BEFORE E+1 existed.
+      let nextCode = "not-run";
+      let nextMs = -1;
+      const dc2 = await directPool.connect();
+      try {
+        const t1 = performance.now();
+        const r2 = await settle(
+          dc2.query(
+            "UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive' RETURNING epoch::text AS epoch",
+          ),
+        );
+        nextMs = Math.round(performance.now() - t1);
+        nextCode = codeOf(r2);
+        if (r2.ok) expect(r2.value.rows).toEqual([{ epoch: (E + 1n).toString() }]);
+      } finally {
+        dc2.release();
+      }
+      expect(nextCode).toBe("ok");
+      const leaseAfterTransition = await leaseRow(admin);
+      expect(leaseAfterTransition).toMatchObject({ holder: "p89d1-T4-A", epoch: E + 1n });
+      expect(await keysAtEpoch(admin, E)).toEqual([key]);
+      expect(await keysAtEpoch(admin, E + 1n)).toEqual([]);
+
+      // 5. What the fence does after the transition: a NEW epoch-E unit is stale, and the old
+      //    holder's renewal is refused.
       const lateBet = randomUUID();
       const late = await wallet.reserveStake({
         betId: lateBet,
@@ -1253,34 +1318,33 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         authorityEpoch: E,
       });
       const oldRenew = await a.renewOnce();
+      const consistency = (await admin.query(CONSISTENCY_SQL)).rows[0];
       const report = reconcile(await new PgLedgerStore(data).snapshot());
       const finalLease = await leaseRow(admin);
       obs(S, "characterization", {
+        contract: "p8-9d-3",
         classification: bypass
           ? "OPEN FENCING HARDENING FINDING: direct epoch UPDATE bypasses the ledger fence"
           : "no direct-UPDATE bypass reproduced",
         directUpdateBlockedByFencedUnit: sawWaitOnUnit,
-        oldUnitCommitAfterNewEpochCommitted: unitResult,
+        oldUnitCommitWhileEpochE: unitResult,
         oldUnitKeyCommittedEpochs: keyAfter,
+        epochAfterUnitCommit: leaseAfterUnit.epoch,
+        subsequentTransition: nextCode,
+        subsequentTransitionMs: nextMs,
         finalLeaseEpoch: finalLease.epoch,
         finalLeaseHolder: finalLease.holder,
-        newEpochEUnitAfterBump: late.status,
-        oldHolderRenewalAfterBump: oldRenew,
+        newEpochEUnitAfterTransition: late.status,
+        oldHolderRenewalAfterTransition: oldRenew,
+        consistency,
         reconcileFindings: report.findings.length,
       });
 
-      // Postconditions of the characterization (whichever behaviour PostgreSQL showed).
-      if (bumped) {
-        expect(sawWaitOnUnit).toBe(false);
-        expect(late).toEqual({ status: "stale-epoch" });
-        expect(await epochsOfKey(admin, betKey("stake", lateBet))).toEqual([]);
-        expect(oldRenew).toBe(false);
-        expect(finalLease).toMatchObject({ holder: "p89d1-T4-A", epoch: E + 1n });
-      } else {
-        expect(directCode).toBe("55P03");
-        expect(sawWaitOnUnit).toBe(true);
-        expect(finalLease.epoch).toBe(E);
-      }
+      expect(late).toEqual({ status: "stale-epoch" });
+      expect(await epochsOfKey(admin, betKey("stake", lateBet))).toEqual([]);
+      expect(oldRenew).toBe(false);
+      expect(finalLease).toMatchObject({ holder: "p89d1-T4-A", epoch: E + 1n });
+      expect(consistency).toEqual(CONSISTENT);
       expect(report.findings).toEqual([]);
     } finally {
       held?.release();

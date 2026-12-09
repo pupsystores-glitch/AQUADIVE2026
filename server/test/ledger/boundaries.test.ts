@@ -31,7 +31,10 @@ const LEDGER_ADAPTER = join(SERVER_SRC, "persistence", "ledger-store.ts");
 /** P8-9c-1: the read-only reconciliation reader, the only other module outside the ledger that may use it. */
 const LEDGER_RECONCILER = join(SERVER_SRC, "persistence", "ledger-reconciler.ts");
 const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
-/** migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's. */
+/**
+ * migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's; 0007 is
+ * P8-9d-3 Stage A's (authority epoch fencing hardening).
+ */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
   "0002_p8_7_lease_observation": "59ecefee724e6bec7789171de22bc829cbe089634b5bfdba0d9a868ad31a248d",
@@ -39,6 +42,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0004_p8_7_single_trip": "1650581e1a5f8d00c6c43c7c29e86c584e4e1912871343db70b959682290eee9",
   "0005_p8_8_identity": "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
   "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
+  "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
 };
 
 const walk = (dir: string): string[] =>
@@ -223,7 +227,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0006 is the last, LF-only, seeds no currency (D-1 B); 0001–0005 unchanged", () => {
+  it("migration inventory: 0007 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0006 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -234,6 +238,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0004_p8_7_single_trip.sql",
       "0005_p8_8_identity.sql",
       "0006_p8_9b_ledger.sql",
+      "0007_p8_9d_fencing.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -259,6 +264,44 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
     expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
     expect(sql).not.toMatch(/aquadive_reader|\bTO\s+PUBLIC\b/i);
+  });
+
+  it("P8-9d-3 migration 0007: exactly one non-deferrable UNIQUE (game, epoch); no data, grant or other DDL", () => {
+    const raw = readFileSync(join(MIGRATIONS_DIR, "0007_p8_9d_fencing.sql"));
+    expect(raw.includes(0x0d)).toBe(false);
+    const sql = raw
+      .toString("utf8")
+      .split("\n")
+      .map((line) => line.replace(/--.*$/, ""))
+      .join("\n");
+    // The one schema change: a key-column constraint on the lease, immediate (never deferred).
+    const alters = sql.match(/\bALTER\s+TABLE\b[^;]*;/gi) ?? [];
+    expect(alters).toHaveLength(1);
+    expect(alters[0]!.replace(/\s+/g, " ")).toBe(
+      "ALTER TABLE authority_lease ADD CONSTRAINT authority_lease_epoch_key UNIQUE (game, epoch) NOT DEFERRABLE INITIALLY IMMEDIATE;",
+    );
+    expect(sql).not.toMatch(/\bINCLUDE\b|\bUSING\s+INDEX\b|\bSET\s+CONSTRAINTS\b/i);
+    // Nothing else: no data, no grant / role / ownership change, no other object, no drop.
+    expect(sql).not.toMatch(
+      /\b(INSERT|UPDATE|DELETE|TRUNCATE|GRANT|REVOKE|DROP|CREATE|COPY|OWNER|SECURITY\s+DEFINER)\b/i,
+    );
+    expect(sql).not.toMatch(/aquadive_(app|reader|migrator)|\bPUBLIC\b|ledger_|\bAQC\b/i);
+    // The catalog self-check runs in the same migration transaction and fails closed (AQ011).
+    expect(sql.match(/\bDO\s+\$\$/g)).toHaveLength(1);
+    expect(sql.match(/RAISE EXCEPTION[^;]*ERRCODE = 'AQ011'/g)).toHaveLength(3);
+    for (const check of [
+      /c\.contype IS DISTINCT FROM 'u'/,
+      /c\.condeferrable IS DISTINCT FROM false/,
+      /c\.condeferred IS DISTINCT FROM false/,
+      /c\.conkey IS DISTINCT FROM ARRAY\[game_att, epoch_att\]::smallint\[\]/,
+      /i\.indisunique IS DISTINCT FROM true/,
+      /i\.indimmediate IS DISTINCT FROM true/,
+      /i\.indnkeyatts IS DISTINCT FROM 2::smallint/,
+      /i\.indexprs IS NOT NULL OR i\.indpred IS NOT NULL/,
+      /contype = 'p' AND conkey = ARRAY\[game_att\]::smallint\[\]\) <> 1/,
+    ]) {
+      expect(sql).toMatch(check);
+    }
   });
 });
 

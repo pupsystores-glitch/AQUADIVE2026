@@ -2,7 +2,10 @@
 // Skipped (not passed) without AQUADIVE_PG_TEST_URL. Keepers connect as the least-privilege runtime
 // role aquadive_app (migration 0003). Since OD-18.9 a lease that was not released is taken over
 // only after the standby has SEEN it unchanged for a full TTL on its own monotonic clock.
-import type { Pool } from "pg";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Pool, PoolClient } from "pg";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { checkDatabaseUrl, PersistenceError, sqlState } from "../../src/persistence/db";
 import {
@@ -90,6 +93,7 @@ describePg("P8-7 migrations", () => {
         "0004_p8_7_single_trip",
         "0005_p8_8_identity",
         "0006_p8_9b_ledger",
+        "0007_p8_9d_fencing",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -114,6 +118,225 @@ describePg("P8-7 migrations", () => {
     expect(() => checkDatabaseUrl("mysql://127.0.0.1/db")).toThrow(/postgres/);
     expect(checkDatabaseUrl("postgres://u:p@127.0.0.1:55432/db").port).toBe("55432");
   });
+});
+
+/** Migration 0007's catalog self-check (its DO block), to run alone against a changed catalog. */
+function selfCheck0007(): string {
+  const sql = readFileSync(join(MIGRATIONS, "0007_p8_9d_fencing.sql"), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const m = /^DO \$\$\n[\s\S]*?^END \$\$;$/m.exec(sql);
+  if (m === null) throw new Error("0007 self-check not found");
+  return m[0];
+}
+
+const LEASE_CATALOG = `
+  SELECT c.conname, c.contype::text AS contype, c.condeferrable, c.condeferred, c.convalidated,
+         (SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+            FROM unnest(c.conkey) WITH ORDINALITY AS k(att, ord)
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.att) AS cols,
+         i.indisunique, i.indimmediate, i.indisvalid, i.indnatts::int AS natts,
+         i.indnkeyatts::int AS nkeyatts, i.indexprs IS NULL AS no_exprs, i.indpred IS NULL AS no_pred
+    FROM pg_constraint c LEFT JOIN pg_index i ON i.indexrelid = c.conindid
+   WHERE c.conrelid = 'authority_lease'::regclass AND c.contype IN ('p', 'u', 'f', 'x')
+   ORDER BY c.conname`;
+
+const LEASE_PRIVILEGES = `
+  SELECT 'table' AS kind, grantee, privilege_type, '' AS col FROM information_schema.table_privileges
+   WHERE table_schema = 'public' AND table_name = 'authority_lease'
+  UNION ALL
+  SELECT 'column', grantee, privilege_type, column_name FROM information_schema.column_privileges
+   WHERE table_schema = 'public' AND table_name = 'authority_lease'
+   ORDER BY 1, 2, 3, 4`;
+
+describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key column", () => {
+  it("catalog: PRIMARY KEY (game) kept, plus one immediate UNIQUE (game, epoch) on a plain key index", async () => {
+    const r = await probe.query(LEASE_CATALOG);
+    const key = {
+      indisunique: true,
+      indimmediate: true,
+      indisvalid: true,
+      no_exprs: true,
+      no_pred: true,
+    };
+    const plain = { condeferrable: false, condeferred: false, convalidated: true };
+    expect(r.rows).toEqual([
+      {
+        conname: "authority_lease_epoch_key",
+        contype: "u",
+        cols: "game,epoch",
+        natts: 2,
+        nkeyatts: 2,
+        ...plain,
+        ...key,
+      },
+      {
+        conname: "authority_lease_pkey",
+        contype: "p",
+        cols: "game",
+        natts: 1,
+        nkeyatts: 1,
+        ...plain,
+        ...key,
+      },
+    ]);
+    const indexes = await probe.query(
+      "SELECT count(*)::int AS n FROM pg_index WHERE indrelid = 'authority_lease'::regclass",
+    );
+    expect(indexes.rows[0].n).toBe(2);
+    const f = readMigrations(MIGRATIONS).find((m) => m.version === "0007_p8_9d_fencing")!;
+    const rec = await probe.query("SELECT sha256 FROM schema_migrations WHERE version = $1", [
+      f.version,
+    ]);
+    expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
+  });
+
+  it("applies on top of a database migrated through 0006: lease values and grants unchanged", async () => {
+    const other = await freshDatabase({ migrate: false });
+    const dir = mkdtempSync(join(tmpdir(), "aqd-0006-"));
+    try {
+      const migrator = other.rolePool("migrator", { max: 1 });
+      const admin = other.pool({ max: 1 });
+      const files = readMigrations(MIGRATIONS);
+      expect(files.map((f) => f.version).at(-1)).toBe("0007_p8_9d_fencing");
+      for (const f of files.slice(0, -1)) {
+        copyFileSync(join(MIGRATIONS, `${f.version}.sql`), join(dir, `${f.version}.sql`));
+      }
+      expect((await migrate(migrator, dir)).applied).toHaveLength(6);
+      await admin.query(
+        `UPDATE authority_lease SET holder = 'p89d3-upgrade', epoch = 41, renewals = 7,
+                acquired_at = now(), expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`,
+      );
+      const snapshot = async () => ({
+        lease: (await admin.query("SELECT to_jsonb(l) AS l FROM authority_lease l ORDER BY game"))
+          .rows,
+        privileges: (await admin.query(LEASE_PRIVILEGES)).rows,
+      });
+      const before = await snapshot();
+      expect(before.lease).toHaveLength(1);
+      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0007_p8_9d_fencing"]);
+      expect(await snapshot()).toEqual(before);
+      expect((await admin.query(LEASE_CATALOG)).rows.map((x) => x.conname)).toEqual([
+        "authority_lease_epoch_key",
+        "authority_lease_pkey",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await other.drop();
+    }
+  }, 60_000);
+
+  it("the self-check refuses a deferrable, reordered, widened, missing or PK-changing variant (AQ011)", async () => {
+    const other = await freshDatabase();
+    const check = selfCheck0007();
+    const c = await other.rolePool("migrator", { max: 1 }).connect();
+    const swap = (to: string) =>
+      `ALTER TABLE authority_lease DROP CONSTRAINT authority_lease_epoch_key, ADD CONSTRAINT authority_lease_epoch_key ${to}`;
+    try {
+      await c.query(check); // the real schema passes
+      for (const [what, ddl] of [
+        ["deferrable", swap("UNIQUE (game, epoch) DEFERRABLE INITIALLY IMMEDIATE")],
+        ["initially deferred", swap("UNIQUE (game, epoch) DEFERRABLE INITIALLY DEFERRED")],
+        ["reordered columns", swap("UNIQUE (epoch, game)")],
+        ["a different column", swap("UNIQUE (game, holder)")],
+        ["an INCLUDE column", swap("UNIQUE (game, epoch) INCLUDE (holder)")],
+        ["missing", "ALTER TABLE authority_lease DROP CONSTRAINT authority_lease_epoch_key"],
+        [
+          "primary key changed",
+          "ALTER TABLE authority_lease DROP CONSTRAINT authority_lease_pkey, ADD PRIMARY KEY (game, epoch)",
+        ],
+      ] as const) {
+        await c.query("BEGIN");
+        try {
+          await c.query(ddl);
+          const code = await c.query(check).then(
+            () => "ok",
+            (e: unknown) => sqlState(e) ?? "no-sqlstate",
+          );
+          expect(code, what).toBe("AQ011");
+        } finally {
+          await c.query("ROLLBACK");
+        }
+      }
+      await c.query(check); // every variant was rolled back
+    } finally {
+      c.release();
+      await other.drop();
+    }
+  }, 60_000);
+
+  it("an epoch change waits for an open FOR KEY SHARE fence; non-key updates still do not", async () => {
+    const other = await freshDatabase();
+    let fence: PoolClient | null = null;
+    try {
+      const admin = other.pool({ max: 1 });
+      const fencePool = other.rolePool("app", { max: 1, idleInTransactionMs: 30_000 });
+      const direct = other.rolePool("app", { max: 1, lockTimeoutMs: 500 });
+      await admin.query(
+        `UPDATE authority_lease SET holder = 'p89d3-a', epoch = 5, acquired_at = now(),
+                expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`,
+      );
+      const code = (sql: string) =>
+        direct.query(sql).then(
+          () => "ok",
+          (e: unknown) => sqlState(e) ?? "no-sqlstate",
+        );
+      const epoch = async () =>
+        (await admin.query("SELECT epoch::text AS e FROM authority_lease WHERE game = 'aquadive'"))
+          .rows[0].e as string;
+
+      fence = await fencePool.connect();
+      await fence.query("BEGIN");
+      const f = await fence.query(
+        `SELECT 1 FROM authority_lease
+          WHERE game = 'aquadive' AND epoch = 5 AND expires_at > now() FOR KEY SHARE`,
+      );
+      expect(f.rowCount).toBe(1);
+      // Key changes (any new epoch value, by the runtime role, with or without other columns):
+      // the FOR UPDATE row lock conflicts with the fence → lock_timeout.
+      for (const sql of [
+        "UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive'",
+        "UPDATE authority_lease SET epoch = 4 WHERE game = 'aquadive'",
+        `UPDATE authority_lease SET holder = 'p89d3-b', epoch = epoch + 1, renewals = renewals + 1,
+                expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`,
+      ]) {
+        expect(await code(sql), sql).toBe("55P03");
+      }
+      expect(await epoch()).toBe("5");
+      // Non-key updates do not wait (as before 0007): a renewal, and an unchanged epoch value.
+      expect(
+        await code(
+          "UPDATE authority_lease SET renewals = renewals + 1, expires_at = now() + interval '1 hour' WHERE game = 'aquadive'",
+        ),
+      ).toBe("ok");
+      expect(await code("UPDATE authority_lease SET epoch = epoch WHERE game = 'aquadive'")).toBe(
+        "ok",
+      );
+      // The fence survives the renewal's new row version: the epoch change still waits.
+      expect(
+        await code("UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive'"),
+      ).toBe("55P03");
+      // Open obligation (OD-H2), characterized, not endorsed: a holder-only change is non-key.
+      expect(
+        await code("UPDATE authority_lease SET holder = 'p89d3-x' WHERE game = 'aquadive'"),
+      ).toBe("ok");
+      await fence.query("COMMIT");
+      fence.release();
+      fence = null;
+      // Once no fenced transaction is open, the epoch may change again.
+      expect(
+        await code("UPDATE authority_lease SET epoch = epoch + 1 WHERE game = 'aquadive'"),
+      ).toBe("ok");
+      expect(await epoch()).toBe("6");
+    } finally {
+      if (fence !== null) {
+        await fence.query("ROLLBACK").catch(() => undefined);
+        fence.release();
+      }
+      await other.drop();
+    }
+  }, 60_000);
 });
 
 describePg("P8-7 authority lease and fencing (real PostgreSQL)", () => {

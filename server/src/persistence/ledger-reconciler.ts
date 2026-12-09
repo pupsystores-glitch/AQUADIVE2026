@@ -17,7 +17,8 @@
 //   1  set_config: statement_timeout, lock_timeout, idle_in_transaction_session_timeout (LOCAL)
 //   2  verify: transaction_isolation = repeatable read, transaction_read_only = on, the two
 //      timeouts as set, no transaction id assigned                      otherwise → incomplete
-//   3  schema_migrations = exactly 0001–0006 with their pinned checksums  otherwise → incomplete
+//   3  schema_migrations = exactly 0001–0007, in order, with their pinned checksums
+//                                                                       otherwise → incomplete
 //   4  row counts of every table read below, BEFORE any row is loaded; above a cap → incomplete
 //   5  keyset pages (ORDER BY key LIMIT pageSize) of currencies, accounts, transactions, entries
 //      and the referenced rounds, all inside the same snapshot: a page never crosses snapshots,
@@ -112,6 +113,8 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0004_p8_7_single_trip": "1650581e1a5f8d00c6c43c7c29e86c584e4e1912871343db70b959682290eee9",
   "0005_p8_8_identity": "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
   "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
+  // P8-9d-3: UNIQUE (game, epoch) on authority_lease (epoch becomes a row-lock key column).
+  "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
 });
 
 export type CountedTable =
@@ -431,13 +434,13 @@ export class LedgerReconciler {
         throw incomplete("isolation-unverified");
       }
 
-      // 3: the exact schema.
+      // 3: the exact schema, position by position (SCHEMA orders by version).
       const schema = await q(SCHEMA);
       const expected = Object.entries(EXPECTED_MIGRATIONS);
       if (
         schema.length !== expected.length ||
-        !expected.every(([version, sha]) =>
-          schema.some((r) => r.version === version && r.sha256 === sha),
+        !expected.every(
+          ([version, sha], i) => schema[i]?.version === version && schema[i]?.sha256 === sha,
         )
       ) {
         throw incomplete("schema-mismatch");

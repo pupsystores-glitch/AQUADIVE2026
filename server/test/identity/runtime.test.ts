@@ -187,12 +187,13 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0006_p8_9b_ledger");
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0007_p8_9d_fencing");
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
+    // A database migrated only through 0006 (before P8-9d-3) is behind, never current.
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -1)))).toBe("behind");
     expect(migrationState(EXPECTED, [])).toBe("behind");
     expect(
-      migrationState(EXPECTED, [...appliedRows(), { version: "0007_x", sha256: "0".repeat(64) }]),
+      migrationState(EXPECTED, [...appliedRows(), { version: "0008_x", sha256: "0".repeat(64) }]),
     ).toBe("ahead");
     const changed = appliedRows().map((r, i) => (i === 4 ? { ...r, sha256: "f".repeat(64) } : r));
     expect(migrationState(EXPECTED, changed)).toBe("changed");
@@ -227,7 +228,7 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
       { stage: "migrations", detail: "behind" },
     ],
     [
-      { migrations: () => [...appliedRows(), { version: "0007_x", sha256: "0".repeat(64) }] },
+      { migrations: () => [...appliedRows(), { version: "0008_x", sha256: "0".repeat(64) }] },
       { stage: "migrations", detail: "ahead" },
     ],
     [
