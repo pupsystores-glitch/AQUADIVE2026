@@ -34,7 +34,8 @@ const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
 /**
  * migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's; 0007 is
  * P8-9d-3 Stage A's (authority epoch fencing hardening); 0008 is P8-9d-4 Stage A1's (OD-H2 lease
- * transition guard, acquisition-audit constraint trigger, partial audit index).
+ * transition guard, acquisition-audit constraint trigger, partial audit index); 0009 is P8-9
+ * Security & Roles Stage A's (aquadive_identity and aquadive_auditor, grants only).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -45,6 +46,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0006_p8_9b_ledger": "0626c1ef4cee78152a36ce9aa8e73424e0df54a7ae3253ae08484a747f9444ba",
   "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
   "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
+  "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
 };
 
 const walk = (dir: string): string[] =>
@@ -229,7 +231,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0008 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0007 unchanged", () => {
+  it("migration inventory: 0009 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0008 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -242,6 +244,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0006_p8_9b_ledger.sql",
       "0007_p8_9d_fencing.sql",
       "0008_p8_9d_lease_integrity.sql",
+      "0009_p8_9_security_roles.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -388,6 +391,142 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       /conname = 'authority_lease_epoch_key' AND contype = 'u'/,
     ]) {
       expect(check).toMatch(covered);
+    }
+  });
+});
+
+describe("P8-9 Security & Roles migration 0009 (static contract; the catalog is qualified on PostgreSQL)", () => {
+  const raw = readFileSync(join(MIGRATIONS_DIR, "0009_p8_9_security_roles.sql"));
+  const sql = raw
+    .toString("utf8")
+    .split("\n")
+    .map((line) => line.replace(/--.*$/, ""))
+    .join("\n");
+  const norm = (x: string) => x.replace(/\s+/g, " ").trim();
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  const statements = blocks
+    .reduce((rest, block) => rest.replace(block, ""), sql)
+    .split(";")
+    .map(norm)
+    .filter((x) => x !== "");
+  const IDENTITY = [
+    "GRANT EXECUTE ON FUNCTION identity_players_guard(), identity_sessions_guard(), identity_tickets_guard() TO aquadive_identity",
+    "GRANT SELECT ON players, sessions, ws_tickets TO aquadive_identity",
+    "GRANT INSERT (id, kind) ON players TO aquadive_identity",
+    "GRANT INSERT (id, player_id, token_hash, expires_at) ON sessions TO aquadive_identity",
+    "GRANT INSERT (ticket_hash, session_id, expires_at) ON ws_tickets TO aquadive_identity",
+    "GRANT UPDATE (last_seen_at, revoked_at, revoked_reason) ON sessions TO aquadive_identity",
+    "GRANT UPDATE (used_at) ON ws_tickets TO aquadive_identity",
+  ];
+  const AUDITOR = [
+    "GRANT SELECT ON ledger_currencies, ledger_accounts, ledger_transactions, ledger_entries TO aquadive_auditor",
+    "GRANT SELECT (round_number, authority_epoch) ON rounds TO aquadive_auditor",
+    "GRANT SELECT (game, epoch) ON authority_lease TO aquadive_auditor",
+    "GRANT SELECT (id) ON players TO aquadive_auditor",
+    "GRANT SELECT (version, sha256) ON schema_migrations TO aquadive_auditor",
+  ];
+
+  it("LF only; one precondition and one self-check block; grants only, exactly these, to the two new roles", () => {
+    expect(raw.includes(0x0d)).toBe(false);
+    expect(blocks).toHaveLength(2);
+    expect(sql.match(/^DO \$\$$/gm)).toHaveLength(2);
+    expect(sql.trimEnd().endsWith("END $$;")).toBe(true);
+    expect(statements).toEqual([
+      "GRANT USAGE ON SCHEMA public TO aquadive_identity, aquadive_auditor",
+      ...IDENTITY,
+      "GRANT SELECT (version, sha256) ON schema_migrations TO aquadive_identity",
+      ...AUDITOR,
+    ]);
+    // Expand only (D-1, D-4): no revoke, no object, no data, no ownership, no role or membership
+    // change, nothing to PUBLIC or with a grant / admin option, no existing role named as grantee.
+    const ddl = statements.join(";\n");
+    expect(ddl).not.toMatch(
+      /\b(REVOKE|CREATE|ALTER|DROP|DELETE|TRUNCATE|COPY|OWNER|DEFINER|INTO|SET|RESET)\b/i,
+    );
+    expect(ddl).not.toMatch(/\bTO\s+PUBLIC\b|\bWITH\s+(GRANT|ADMIN|INHERIT|SET)\b/i);
+    expect(ddl).not.toMatch(/aquadive_(app|reader|migrator)|\bAQC\b/);
+    // The auditor reads only.
+    for (const g of AUDITOR) expect(g).toMatch(/^GRANT SELECT\b/);
+    // No block grants, revokes, creates, alters or writes either.
+    for (const block of blocks) {
+      expect(block).not.toMatch(
+        /^\s*(GRANT|REVOKE|CREATE|ALTER|DROP|INSERT|UPDATE|DELETE|TRUNCATE|COPY|SET|RESET|PERFORM|EXECUTE)\b/im,
+      );
+    }
+  });
+
+  it("D-3: the identity grants mirror migration 0005's grants to the runtime role exactly", () => {
+    const m0005 = readFileSync(join(MIGRATIONS_DIR, "0005_p8_8_identity.sql"), "utf8")
+      .split("\n")
+      .map((line) => line.replace(/--.*$/, ""))
+      .join("\n");
+    const appGrants = (m0005.match(/^GRANT [^;]*;/gm) ?? [])
+      .map((g) => norm(g.slice(0, -1)))
+      .filter((g) => g.endsWith(" TO aquadive_app"));
+    expect(appGrants).toHaveLength(IDENTITY.length);
+    expect(appGrants.map((g) => g.replace(/ TO aquadive_app$/, " TO aquadive_identity"))).toEqual(
+      IDENTITY,
+    );
+  });
+
+  it("the precondition (AQ010) and the self-check (AQ011) cover roles, memberships, ownership and every grant", () => {
+    const [pre, check] = blocks as [string, string];
+    expect(pre.match(/ERRCODE = 'AQ010'/g)).toHaveLength(2);
+    expect(pre).toMatch(/rolname IN \('aquadive_identity', 'aquadive_auditor'\)\) <> 2/);
+    expect(pre).toMatch(
+      /has_database_privilege\('aquadive_auditor', current_database\(\), 'CONNECT'\)/,
+    );
+    expect(check.match(/ERRCODE = 'AQ011'/g)).toHaveLength(10);
+    for (const covered of [
+      /rolcanlogin AND NOT rolinherit AND NOT rolsuper\s+AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls\) <> 2/,
+      /WHERE member = ANY \(roles\) OR roleid = ANY \(roles\)/,
+      /refclassid = 'pg_authid'::regclass AND refobjid = ANY \(roles\) AND deptype = 'o'/,
+      /has_database_privilege\(auditor_oid, current_database\(\), 'TEMPORARY'\)/,
+      /has_database_privilege\(auditor_oid, current_database\(\), 'CREATE'\)/,
+      /has_schema_privilege\(auditor_oid, n\.oid, 'CREATE'\)/,
+      /CROSS JOIN LATERAL aclexplode\(c\.relacl\) a JOIN pg_roles r ON r\.oid = a\.grantee/,
+      /CROSS JOIN LATERAL aclexplode\(t\.attacl\) a JOIN pg_roles r ON r\.oid = a\.grantee/,
+      /IF NOT \(got @> want AND got <@ want\) OR cardinality\(got\) <> cardinality\(want\) THEN/,
+      /a\.grantee = ANY \(roles\) AND a\.is_grantable/,
+      /has_table_privilege\(auditor_oid, c\.oid,\s+'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'\)/,
+      /has_any_column_privilege\(auditor_oid, c\.oid, 'INSERT, UPDATE, REFERENCES'\)/,
+      /has_function_privilege\(auditor_oid, p\.oid, 'EXECUTE'\)/,
+      /NOT has_column_privilege\('aquadive_app', 'authority_lease', 'epoch', 'UPDATE'\)/,
+      /has_function_privilege\('public', 'lease_transition_guard\(\)', 'EXECUTE'\)/,
+      /tgrelid = 'authority_lease'::regclass AND NOT tgisinternal\) <> 4/,
+      /conname = 'authority_lease_epoch_key'\s+AND contype = 'u' AND NOT condeferrable AND NOT condeferred AND convalidated\) <> 1/,
+    ]) {
+      expect(check).toMatch(covered);
+    }
+    // Every grant of the migration is listed in the self-check's exact table or column inventory.
+    for (const [role, cols] of [
+      [
+        "aquadive_auditor",
+        [
+          "rounds.round_number",
+          "rounds.authority_epoch",
+          "authority_lease.game",
+          "authority_lease.epoch",
+          "players.id",
+          "schema_migrations.version",
+          "schema_migrations.sha256",
+        ],
+      ],
+      [
+        "aquadive_identity",
+        [
+          "players.id",
+          "players.kind",
+          "sessions.last_seen_at",
+          "ws_tickets.used_at",
+          "schema_migrations.sha256",
+        ],
+      ],
+    ] as const) {
+      for (const col of cols)
+        expect(check, `${role} ${col}`).toMatch(
+          new RegExp(`'${role} [A-Z]+ public\\.${col.replace(".", "\\.")}'`),
+        );
     }
   });
 });

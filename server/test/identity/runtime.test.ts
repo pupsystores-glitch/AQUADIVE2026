@@ -187,15 +187,17 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0008_p8_9d_lease_integrity");
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0009_p8_9_security_roles");
+    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0008_p8_9d_lease_integrity");
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
-    // A database migrated only through 0007 (before P8-9d-4) or 0006 (before P8-9d-3) is behind,
-    // never current.
+    // A database migrated only through 0008 (before P8-9 Security & Roles), 0007 (before
+    // P8-9d-4) or 0006 (before P8-9d-3) is behind, never current.
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -1)))).toBe("behind");
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -2)))).toBe("behind");
+    expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -3)))).toBe("behind");
     expect(migrationState(EXPECTED, [])).toBe("behind");
     expect(
-      migrationState(EXPECTED, [...appliedRows(), { version: "0009_x", sha256: "0".repeat(64) }]),
+      migrationState(EXPECTED, [...appliedRows(), { version: "0010_x", sha256: "0".repeat(64) }]),
     ).toBe("ahead");
     const changed = appliedRows().map((r, i) => (i === 4 ? { ...r, sha256: "f".repeat(64) } : r));
     expect(migrationState(EXPECTED, changed)).toBe("changed");

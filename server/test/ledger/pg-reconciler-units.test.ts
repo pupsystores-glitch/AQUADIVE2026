@@ -1,7 +1,7 @@
 // P8-9c-1: LedgerReconciler control flow WITHOUT PostgreSQL. A scripted fake connection answers the
 // reader's statements (with real keyset paging over an in-memory row set), so these tests prove the
 // reader's own decisions: statement order, ROLLBACK and never COMMIT, verification of isolation and
-// read-only state, the schema gate, counts and caps before any row is loaded, page bounds and key
+// read-only state, the auditor role check (P8-9 D-5), the schema gate, counts and caps before any row is loaded, page bounds and key
 // order, error classification, deadline, disposal of doubtful connections, and that the pure
 // computation runs only after the connection was released. They are NOT database evidence: the
 // database's behaviour is proven only by pg-reconciler.test.ts on a real PostgreSQL.
@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { digestOf, grantKey } from "../../src/ledger/keys";
 import { grantEntries } from "../../src/ledger/posting";
 import {
+  AUDITOR_ROLE,
   capsOf,
   classifyReadError,
   EXPECTED_MIGRATIONS,
@@ -16,11 +17,13 @@ import {
   RECONCILER_LIMITS,
   RECONCILER_STATEMENTS,
   reconcilerLimits,
+  roleVerified,
   type ReconcilerClient,
   type ReconcilerOptions,
   type ReconcilerPool,
   type ReconcilerQueryResult,
 } from "../../src/persistence/ledger-reconciler";
+import { ROLES } from "../../src/persistence/roles";
 
 type Row = Record<string, unknown>;
 const pgError = (code?: string) =>
@@ -31,6 +34,7 @@ for (const [i, name] of [
   "begin",
   "settings",
   "verify",
+  "role",
   "schema",
   "counts",
   "currencies",
@@ -105,6 +109,22 @@ function ledger(n: number) {
   };
 }
 
+/** The role check's row for a correctly provisioned aquadive_auditor (migration 0009). */
+const AUDITOR_ROW: Readonly<Row> = Object.freeze({
+  session_role: "aquadive_auditor",
+  current_role: "aquadive_auditor",
+  elevated: false,
+  inherits: false,
+  memberships: "0",
+  owned: "0",
+  owned_relations: "0",
+  database_create: false,
+  schema_create: "0",
+  relation_grants: "0",
+  column_grants: "0",
+  functions: "0",
+});
+
 type Reply = Row[] | Error | undefined;
 class FakeClient implements ReconcilerClient {
   readonly log: string[] = [];
@@ -165,11 +185,13 @@ class FakeClient implements ReconcilerClient {
             read_only: "on",
             statement_timeout: this.settings[0],
             lock_timeout: this.settings[1],
-            role: "aquadive_app",
+            role: AUDITOR_ROLE,
             pid: "4242",
             no_xid: true,
           },
         ];
+      case "role":
+        return [{ ...AUDITOR_ROW }];
       case "schema":
         return Object.entries(EXPECTED_MIGRATIONS).map(([version, sha256]) => ({
           version,
@@ -264,6 +286,7 @@ describe("statements and their bounds", () => {
       "begin",
       "settings",
       "verify",
+      "role",
       "schema",
       "counts",
       "currencies",
@@ -292,7 +315,8 @@ describe("statements and their bounds", () => {
     expect(r.evidence).toMatchObject({
       isolation: "repeatable read",
       readOnly: true,
-      role: "aquadive_app",
+      role: "aquadive_auditor",
+      roleVerified: true,
       backendPid: "4242",
       noTransactionId: true,
       rolledBack: true,
@@ -586,6 +610,7 @@ describe("verification of the transaction", () => {
       expect(r).toMatchObject({ status: "incomplete", reason: "isolation-unverified" });
       expect(r.discrepancies).toEqual([]);
       expect(c.log).toEqual(["begin", "settings", "verify", "rollback"]);
+      expect(r.evidence.roleVerified).toBeNull();
       expect(c.released).toBe(false);
     });
   }
@@ -601,21 +626,165 @@ describe("verification of the transaction", () => {
   });
 });
 
+describe("auditor role verification (P8-9 D-5; fake rows, NOT PostgreSQL evidence)", () => {
+  it("the role statement reads only the catalog: one SELECT, no write, lock or role switch", () => {
+    const sql = RECONCILER_STATEMENTS.find((s) => LABELS[s] === "role")!;
+    expect(RECONCILER_STATEMENTS.indexOf(sql)).toBe(
+      RECONCILER_STATEMENTS.findIndex((s) => LABELS[s] === "verify") + 1,
+    );
+    expect(sql).toMatch(
+      /^SELECT session_user::text AS session_role, current_user::text AS current_role,/,
+    );
+    expect(sql).toMatch(/FROM pg_roles r WHERE r\.rolname = current_user$/);
+    for (const covered of [
+      /r\.rolsuper OR r\.rolcreaterole OR r\.rolcreatedb OR r\.rolreplication OR r\.rolbypassrls AS elevated/,
+      /r\.rolinherit AS inherits/,
+      /WHERE m\.member = r\.oid OR m\.roleid = r\.oid\)::text AS memberships/,
+      /d\.refobjid = r\.oid AND d\.deptype = 'o'\)::text AS owned/,
+      /has_database_privilege\(current_database\(\), 'TEMPORARY'\) AS database_create/,
+      /has_schema_privilege\(n\.oid, 'CREATE'\)/,
+      /aclexplode\(c\.relacl\) a[\s\S]+a\.grantee IN \(r\.oid, 0::oid\) AND a\.privilege_type <> 'SELECT'\)::text\s+AS relation_grants/,
+      /aclexplode\(t\.attacl\) a[\s\S]+a\.grantee IN \(r\.oid, 0::oid\) AND a\.privilege_type <> 'SELECT'\)::text\s+AS column_grants/,
+      /has_function_privilege\(p\.oid, 'EXECUTE'\)\)::text AS functions/,
+    ]) {
+      expect(sql).toMatch(covered);
+    }
+    expect(sql).not.toMatch(/\bSET\s+ROLE\b|\bRESET\b|set_config/i);
+  });
+
+  it("the accepted role is migration 0009's auditor, nothing else", () => {
+    expect(AUDITOR_ROLE).toBe(ROLES.auditor);
+    expect(AUDITOR_ROLE).toBe("aquadive_auditor");
+    expect(roleVerified({ ...AUDITOR_ROW })).toBe(true);
+    expect(roleVerified(undefined)).toBe(false);
+    expect(roleVerified({})).toBe(false);
+  });
+
+  const cases: [string, Row | null][] = [
+    ["the runtime role aquadive_app", { session_role: ROLES.app, current_role: ROLES.app }],
+    ["aquadive_reader", { session_role: ROLES.reader, current_role: ROLES.reader }],
+    [
+      "the migrator (schema owner)",
+      {
+        session_role: ROLES.migrator,
+        current_role: ROLES.migrator,
+        owned: "40",
+        owned_relations: "40",
+      },
+    ],
+    ["aquadive_identity", { session_role: ROLES.identity, current_role: ROLES.identity }],
+    ["a superuser", { session_role: "postgres", current_role: "postgres", elevated: true }],
+    ["a superuser that SET ROLE to the auditor", { session_role: "postgres" }],
+    ["the auditor that SET ROLE to another role", { current_role: ROLES.reader }],
+    ["an elevated attribute (CREATEROLE …)", { elevated: true }],
+    ["INHERIT", { inherits: true }],
+    ["a membership (either direction: a SET ROLE path)", { memberships: "1" }],
+    ["an owned object elsewhere in the cluster", { owned: "1" }],
+    ["an owned relation here", { owned_relations: "1" }],
+    ["CREATE or TEMPORARY on the database", { database_create: true }],
+    ["CREATE on a schema", { schema_create: "1" }],
+    [
+      "a non-SELECT table grant (write, TRUNCATE, REFERENCES, TRIGGER; lease or posting)",
+      { relation_grants: "1" },
+    ],
+    ["a column write grant (e.g. UPDATE (epoch) on the lease)", { column_grants: "1" }],
+    ["EXECUTE on a function", { functions: "1" }],
+    ["a count as a number, not text", { memberships: 0 }],
+    ["a flag as text, not boolean", { elevated: "false" }],
+    ["a missing column", { functions: undefined }],
+    ["no row", null],
+  ];
+  for (const [what, patch] of cases) {
+    it(`${what} → incomplete (role-unverified) before any read; nothing partial; ROLLBACK; kept`, async () => {
+      const c = new FakeClient(ledger(3));
+      c.override.role = () => (patch === null ? [] : [{ ...AUDITOR_ROW, ...patch }]);
+      const r = await reconcile(c);
+      expect(r).toMatchObject({
+        status: "incomplete",
+        reason: "role-unverified",
+        sqlState: null,
+        counted: null,
+        totals: null,
+      });
+      expect(r.discrepancies).toEqual([]);
+      expect(r.evidence.roleVerified).toBe(false);
+      expect(c.log).toEqual(["begin", "settings", "verify", "role", "rollback"]);
+      expect(c.log.some((n) => DATA_PAGES.includes(n) || n === "counts" || n === "schema")).toBe(
+        false,
+      );
+      expect(c.released).toBe(false);
+    });
+  }
+
+  it("two role rows → incomplete (role-unverified)", async () => {
+    const c = new FakeClient();
+    c.override.role = () => [{ ...AUDITOR_ROW }, { ...AUDITOR_ROW }];
+    expect(await reconcile(c)).toMatchObject({ status: "incomplete", reason: "role-unverified" });
+  });
+
+  it("a refused or failed role check (42501, 42883) is unverified; an unavailable server stays unavailable", async () => {
+    for (const code of ["42501", "42883", "42P01"]) {
+      const c = new FakeClient();
+      c.override.role = () => pgError(code);
+      const r = await reconcile(c);
+      expect(r, code).toMatchObject({
+        status: "incomplete",
+        reason: "role-unverified",
+        sqlState: code,
+        counted: null,
+      });
+      expect(c.log.at(-1)).toBe("rollback");
+    }
+    const d = new FakeClient();
+    d.override.role = () => pgError("57P01");
+    expect(await reconcile(d)).toMatchObject({
+      status: "unavailable",
+      reason: "query",
+      sqlState: "57P01",
+      counted: null,
+    });
+    expect(d.released).toBe(true);
+  });
+
+  it("a ledger read by the wrong role is never consistent, even when the data are", async () => {
+    // A complete, balanced ledger that the default fake would report consistent.
+    const ok = await reconcile(new FakeClient(ledger(4)));
+    expect(ok.status).toBe("consistent");
+    for (const role of [ROLES.app, ROLES.reader, ROLES.migrator, "postgres"]) {
+      const c = new FakeClient(ledger(4));
+      c.override.role = () => [{ ...AUDITOR_ROW, session_role: role, current_role: role }];
+      const r = await reconcile(c);
+      expect(r.status, role).toBe("incomplete");
+      expect(r.reason, role).toBe("role-unverified");
+      expect(r.totals, role).toBeNull();
+    }
+  });
+});
+
 describe("schema gate", () => {
   const all = Object.entries(EXPECTED_MIGRATIONS).map(([version, sha256]) => ({ version, sha256 }));
+  const without = (i: number) => all.filter((_, j) => j !== i);
+  const replaced = (i: number, row: { version: string; sha256: string }) =>
+    all.map((r, j) => (j === i ? row : r));
   for (const [what, rows] of [
-    ["0008 missing (a database migrated only through 0007)", all.slice(0, 7)],
-    ["0007 and 0008 missing (a database migrated only through 0006)", all.slice(0, 6)],
-    ["0007 missing", [...all.slice(0, 6), all[7]!]],
-    ["0006 missing", [...all.slice(0, 5), ...all.slice(6)]],
-    ["an unexpected 0009", [...all, { version: "0009_x", sha256: "0".repeat(64) }]],
+    ["0009 missing (a database migrated only through 0008)", all.slice(0, 8)],
+    ["0008 and 0009 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0007, 0008 and 0009 missing (a database migrated only through 0006)", all.slice(0, 6)],
+    ["0008 missing", without(7)],
+    ["0007 missing", without(6)],
+    ["0006 missing", without(5)],
+    ["an unexpected 0010", [...all, { version: "0010_x", sha256: "0".repeat(64) }]],
     [
       "a foreign 0007 in place of 0007_p8_9d_fencing",
-      [...all.slice(0, 6), { version: "0007_x", sha256: all[6]!.sha256 }, all[7]!],
+      replaced(6, { version: "0007_x", sha256: all[6]!.sha256 }),
     ],
     [
       "a foreign 0008 in place of 0008_p8_9d_lease_integrity",
-      [...all.slice(0, 7), { version: "0008_x", sha256: all[7]!.sha256 }],
+      replaced(7, { version: "0008_x", sha256: all[7]!.sha256 }),
+    ],
+    [
+      "a foreign 0009 in place of 0009_p8_9_security_roles",
+      replaced(8, { version: "0009_x", sha256: all[8]!.sha256 }),
     ],
     [
       "a changed 0006 checksum",
@@ -629,9 +798,14 @@ describe("schema gate", () => {
       "a changed 0008 checksum",
       all.map((r, i) => (i === 7 ? { ...r, sha256: "f".repeat(64) } : r)),
     ],
-    ["0006 and 0007 swapped (order)", [...all.slice(0, 5), all[6]!, all[5]!, all[7]!]],
-    ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!]],
-    ["a duplicated row", [...all, all[7]!]],
+    [
+      "a changed 0009 checksum",
+      all.map((r, i) => (i === 8 ? { ...r, sha256: "f".repeat(64) } : r)),
+    ],
+    ["0006 and 0007 swapped (order)", [...all.slice(0, 5), all[6]!, all[5]!, ...all.slice(7)]],
+    ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!, all[8]!]],
+    ["0008 and 0009 swapped (order)", [...all.slice(0, 7), all[8]!, all[7]!]],
+    ["a duplicated row", [...all, all[8]!]],
     ["nothing", []],
   ] as const) {
     it(`${what} → incomplete (schema-mismatch), before any count or row`, async () => {
@@ -639,7 +813,7 @@ describe("schema gate", () => {
       c.override.schema = () => rows as Row[];
       const r = await reconcile(c);
       expect(r).toMatchObject({ status: "incomplete", reason: "schema-mismatch", counted: null });
-      expect(c.log).toEqual(["begin", "settings", "verify", "schema", "rollback"]);
+      expect(c.log).toEqual(["begin", "settings", "verify", "role", "schema", "rollback"]);
     });
   }
 
@@ -657,8 +831,8 @@ describe("schema gate", () => {
     }
   });
 
-  it("the expected checksums are migrate()'s pins, 0001–0008 only, in version order", () => {
-    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(8);
+  it("the expected checksums are migrate()'s pins, 0001–0009 only, in version order", () => {
+    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(9);
     expect(Object.keys(EXPECTED_MIGRATIONS)).toEqual(Object.keys(EXPECTED_MIGRATIONS).sort());
     expect(EXPECTED_MIGRATIONS["0005_p8_8_identity"]).toBe(
       "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
@@ -672,10 +846,13 @@ describe("schema gate", () => {
     expect(EXPECTED_MIGRATIONS["0008_p8_9d_lease_integrity"]).toBe(
       "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
     );
-    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0008_p8_9d_lease_integrity");
+    expect(EXPECTED_MIGRATIONS["0009_p8_9_security_roles"]).toBe(
+      "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
+    );
+    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0009_p8_9_security_roles");
   });
 
-  it("the exact inventory (0001–0008, in order) passes the schema gate", async () => {
+  it("the exact inventory (0001–0009, in order) passes the schema gate", async () => {
     const c = new FakeClient();
     c.override.schema = () => all as unknown as Row[];
     const r = await reconcile(c);
@@ -690,7 +867,7 @@ describe("capacity, page bounds and snapshot counts", () => {
     const r = await reconcile(c, { limits: { maxTransactions: 5 } });
     expect(r).toMatchObject({ status: "incomplete", reason: "capacity" });
     expect(r.counted?.transactions).toBe(6n);
-    expect(c.log).toEqual(["begin", "settings", "verify", "schema", "counts", "rollback"]);
+    expect(c.log).toEqual(["begin", "settings", "verify", "role", "schema", "counts", "rollback"]);
   });
 
   it("every counted table has a cap derived from the limits", async () => {

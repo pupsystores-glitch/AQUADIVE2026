@@ -3,17 +3,21 @@
 // database for them. PLAY MONEY ONLY; LOOPBACK DEVELOPMENT ONLY. Administrator tool: the Authority
 // never runs it and never holds the administrator URL.
 //
-//   1. creates or updates aquadive_migrator / aquadive_app / aquadive_reader (persistence/roles.ts)
-//      with the passwords given in the environment (never argv, never printed);
+//   1. creates or updates aquadive_migrator / aquadive_app / aquadive_reader / aquadive_identity /
+//      aquadive_auditor (persistence/roles.ts) with the passwords given in the environment (never
+//      argv, never printed). AQUADIVE_PG_ADMIN_URL must be a SUPERUSER (P8-9 D-6: no automatic
+//      role membership; roles.ts refuses any other administrator before it changes anything);
 //   2. creates the database if --create 1 and it does not exist;
 //   3. makes aquadive_migrator its owner and the owner of its `public` schema; PUBLIC loses
-//      CONNECT, TEMPORARY and CREATE; the three roles get CONNECT.
+//      CONNECT, TEMPORARY and CREATE; the five roles get CONNECT.
 // Then apply the migrations as aquadive_migrator (dev/authority-pg-dev.cjs --migrate 1 with
-// AQUADIVE_MIGRATION_DATABASE_URL); migration 0003 grants the table privileges.
+// AQUADIVE_MIGRATION_DATABASE_URL); migrations 0003 and 0009 grant the table privileges.
+// aquadive_identity and aquadive_auditor are NOT used by any runtime yet (P8-9 Stage A).
 //
 // Usage (from server/, after `npm run build`):
 //   AQUADIVE_PG_ADMIN_URL=postgres://<admin>:…@127.0.0.1:55432/postgres \
 //   AQUADIVE_MIGRATOR_DB_PASSWORD=… AQUADIVE_APP_DB_PASSWORD=… AQUADIVE_READER_DB_PASSWORD=… \
+//   AQUADIVE_IDENTITY_DB_PASSWORD=… AQUADIVE_AUDITOR_DB_PASSWORD=… \
 //   node dev/pg-roles-dev.cjs --database aquadive [--create 1] [--dist <build>]
 // Keep the server's `log_statement` at `none` while running it (passwords travel in DDL).
 "use strict";
@@ -50,6 +54,8 @@ async function main() {
     migrator: process.env.AQUADIVE_MIGRATOR_DB_PASSWORD,
     app: process.env.AQUADIVE_APP_DB_PASSWORD,
     reader: process.env.AQUADIVE_READER_DB_PASSWORD,
+    identity: process.env.AQUADIVE_IDENTITY_DB_PASSWORD,
+    auditor: process.env.AQUADIVE_AUDITOR_DB_PASSWORD,
   };
   const src = join(args.dist, "server", "src", "persistence");
   const { checkDatabaseUrl } = require(join(src, "db.js"));

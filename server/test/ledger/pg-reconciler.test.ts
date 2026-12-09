@@ -1,6 +1,10 @@
 // P8-9c-1: LedgerReconciler on a REAL PostgreSQL (AQUADIVE_PG_TEST_URL, a disposable loopback test
-// cluster; skipped, never passed, without it). The reader runs as the runtime role aquadive_app
-// (owner decision D-2, option R-B) on ledgers written by the real PgLedgerStore.
+// cluster; skipped, never passed, without it). The reader runs as the least-privilege auditor role
+// aquadive_auditor (migration 0009; P8-9 owner decision D-5, option R-A; it replaced P8-9c-1's R-B
+// runtime-role reader) on ledgers written by the real PgLedgerStore (as aquadive_app). Every other
+// role (aquadive_app, aquadive_reader, aquadive_migrator, aquadive_identity, a superuser, a SET ROLE
+// session, the auditor with any non-SELECT grant) is refused as incomplete (role-unverified)
+// before anything is read; those cases are explicit negative tests below.
 //
 // Corruption cases (owner decision D-3) each get their OWN fresh disposable database. Before any
 // trigger or constraint behaviour is altered (`session_replication_role = replica`, superuser), the
@@ -14,7 +18,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DiscrepancyCode } from "../../src/ledger/reconciliation";
 import { PgLedgerStore } from "../../src/persistence/ledger-store";
 import {
+  AUDITOR_ROLE,
   LedgerReconciler,
+  RECONCILER_STATEMENTS,
   type LedgerReconciliationResult,
   type ReconcilerClient,
   type ReconcilerOptions,
@@ -163,12 +169,34 @@ function expectComplete(r: LedgerReconciliationResult) {
   expect(r.evidence).toMatchObject({
     isolation: "repeatable read",
     readOnly: true,
+    role: AUDITOR_ROLE,
+    roleVerified: true,
     noTransactionId: true,
     rolledBack: true,
   });
 }
 
-describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ ONLY)", () => {
+/**
+ * D-5: a refused role. The run stops right after the role check: BEGIN, the two settings / verify
+ * statements, the role check, ROLLBACK; no schema, count or ledger row is read; nothing partial.
+ */
+async function expectRoleRefused(pool: Pool | ReconcilerPool, role: string | null) {
+  const c = capture(pool as Pool);
+  const r = await reconcileWith(c.pool);
+  expect(r).toMatchObject({
+    status: "incomplete",
+    reason: "role-unverified",
+    counted: null,
+    totals: null,
+  });
+  expect(r.discrepancies).toEqual([]);
+  expect(r.evidence).toMatchObject({ roleVerified: false, rolledBack: true, readOnly: true });
+  if (role !== null) expect(r.evidence.role).toBe(role);
+  expect(c.log.map((x) => x.sql)).toEqual([...RECONCILER_STATEMENTS.slice(0, 4), "ROLLBACK"]);
+  return r;
+}
+
+describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, READ ONLY)", () => {
   let db: LedgerTestDatabase;
   let admin: Pool;
   let seeded: Seeded;
@@ -179,7 +207,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
     db = await ledgerDatabase();
     admin = db.admin;
     seeded = await seed(db, PLAYERS);
-    reader = db.rolePool("app", { max: 2, applicationName: "aqd-reconciler-test" });
+    reader = db.rolePool("auditor", { max: 2, applicationName: "aqd-reconciler-test" });
   }, 180_000);
   afterAll(async () => {
     await db?.drop();
@@ -191,7 +219,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
     expect(r.discrepancies).toEqual([]);
     expect(r.status).toBe("consistent");
     expectComplete(r);
-    expect(r.evidence.role).toBe("aquadive_app");
+    expect(r.evidence.role).toBe("aquadive_auditor");
     expect(r.counted).toMatchObject({
       currencies: 1n,
       accounts: before.accounts,
@@ -249,28 +277,22 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
     expect(ok.status).toBe("consistent");
   });
 
-  it("read-only is enforced inside the reader's own transaction: writes fail with 25006 (app and superuser)", async () => {
+  it("read-only is enforced inside the reader's own transaction: writes fail with 25006 (auditor; and app and superuser on the same BEGIN)", async () => {
     const before = await counts(admin);
     const [player] = await addPlayers(admin, 1);
-    for (const [pool, sql, values] of [
+    const writes = [
+      ["INSERT INTO ledger_accounts (player_id, currency) VALUES ($1::uuid, 'AQC')", [player]],
+      ["UPDATE ledger_accounts SET balance_minor = balance_minor WHERE owner_kind = 'player'", []],
       [
-        reader,
-        "INSERT INTO ledger_accounts (player_id, currency) VALUES ($1::uuid, 'AQC')",
-        [player],
-      ],
-      [
-        reader,
-        "UPDATE ledger_accounts SET balance_minor = balance_minor WHERE owner_kind = 'player'",
-        [],
-      ],
-      [
-        admin,
         "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ('AQZ', 2, true)",
         [],
       ],
-      [admin, "DELETE FROM ledger_entries", []],
-    ] as const) {
-      const c = capture(pool);
+      ["DELETE FROM ledger_entries", []],
+      ["UPDATE authority_lease SET expires_at = expires_at WHERE game = 'aquadive'", []],
+    ] as const;
+    // On the auditor's own connection, mid-run: READ ONLY refuses before privileges are checked.
+    for (const [sql, values] of writes) {
+      const c = capture(reader);
       let code: string | undefined;
       const r = await reconcileWith(c.pool, {
         onPage: async (e) => {
@@ -287,6 +309,25 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
       // The aborted transaction stops the run: nothing partial is reported.
       expect(r).toMatchObject({ status: "unavailable", reason: "query", sqlState: "25P02" });
       expect(r.discrepancies).toEqual([]);
+    }
+    // Roles that DO hold write privileges (the runtime role, a superuser) may not run the reader
+    // at all (D-5, below); the reader's transaction mode alone still refuses their writes.
+    const app = db.rolePool("app", { max: 1 });
+    for (const pool of [app, admin]) {
+      for (const [sql, values] of writes) {
+        const client = await pool.connect();
+        try {
+          await client.query(RECONCILER_STATEMENTS[0]!);
+          const code = await client
+            .query(sql, [...values])
+            .then(() => "ok")
+            .catch((error: { code?: string }) => error.code);
+          expect(code, sql).toBe("25006");
+        } finally {
+          await client.query("ROLLBACK").catch(() => undefined);
+          client.release();
+        }
+      }
     }
     // Nor can the transaction be switched to read-write once it has read.
     const c = capture(reader);
@@ -305,10 +346,9 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
     expect(await counts(admin)).toEqual(before);
     const aqz = await admin.query("SELECT 1 FROM ledger_currencies WHERE code = 'AQZ'");
     expect(aqz.rows).toHaveLength(0);
-    // A superuser run is read-only too (the enforcement is the transaction, not the role).
-    const su = await reconcileWith(admin);
-    expect(su.status).toBe("consistent");
-    expect(su.evidence.role).not.toBe("aquadive_app");
+    // D-5: a superuser run (formerly consistent under R-B) is refused before any read.
+    const su = await expectRoleRefused(admin, null);
+    expect(su.evidence.role).not.toBe("aquadive_auditor");
   });
 
   it("writes committed between pages are invisible to the run (one snapshot), visible to the next", async () => {
@@ -474,30 +514,36 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-B: aquadive_app, READ O
 });
 
 describePg("P8-9c-1 schema gate and privileges (own disposable database)", () => {
-  it("a role without SELECT → incomplete (insufficient-privilege); a changed checksum → incomplete (schema-mismatch)", async () => {
+  it("the auditor without a SELECT → incomplete (insufficient-privilege); a changed checksum → incomplete (schema-mismatch)", async () => {
     const db = await ledgerDatabase();
     try {
-      const r = await reconcileWith(db.rolePool("reader", { max: 1 }));
+      const auditor = db.rolePool("auditor", { max: 1 });
+      expect((await reconcileWith(auditor)).status).toBe("consistent");
+      // Disposable database only: one of the auditor's reads revoked. The role check still passes
+      // (a missing read is no write capability); the read itself is refused.
+      await db.admin.query("REVOKE SELECT ON ledger_entries FROM aquadive_auditor");
+      const r = await reconcileWith(auditor);
       expect(r).toMatchObject({
         status: "incomplete",
         reason: "insufficient-privilege",
         sqlState: "42501",
+        totals: null,
       });
-      expect(r.evidence.role).toBe("aquadive_reader");
-      const app = db.rolePool("app", { max: 1 });
-      expect((await reconcileWith(app)).status).toBe("consistent");
+      expect(r.evidence).toMatchObject({ role: "aquadive_auditor", roleVerified: true });
+      await db.admin.query("GRANT SELECT ON ledger_entries TO aquadive_auditor"); // 0009's grant
+      expect((await reconcileWith(auditor)).status).toBe("consistent");
       // Disposable database only: the migration record no longer matches the pinned checksum.
       await db.admin.query(
         "UPDATE schema_migrations SET sha256 = repeat('0', 64) WHERE version = '0006_p8_9b_ledger'",
       );
-      expect(await reconcileWith(app)).toMatchObject({
+      expect(await reconcileWith(auditor)).toMatchObject({
         status: "incomplete",
         reason: "schema-mismatch",
       });
       await db.admin.query(
         "INSERT INTO schema_migrations (version, sha256) VALUES ('0007_unexpected', repeat('1', 64))",
       );
-      expect(await reconcileWith(app)).toMatchObject({
+      expect(await reconcileWith(auditor)).toMatchObject({
         status: "incomplete",
         reason: "schema-mismatch",
       });
@@ -505,6 +551,142 @@ describePg("P8-9c-1 schema gate and privileges (own disposable database)", () =>
       await db.drop();
     }
   }, 120_000);
+});
+
+describePg("P8-9 D-5: only the auditor role may reconcile (own disposable database)", () => {
+  let db: LedgerTestDatabase;
+  let auditor: Pool;
+  beforeAll(async () => {
+    db = await ledgerDatabase();
+    await seed(db, 6);
+    auditor = db.rolePool("auditor", { max: 2 });
+  }, 120_000);
+  afterAll(async () => {
+    await db?.drop();
+  }, 60_000);
+
+  it("the auditor reconciles the seeded ledger: consistent, verified role", async () => {
+    const r = await reconcileWith(auditor);
+    expect(r.status).toBe("consistent");
+    expectComplete(r);
+  });
+
+  it("aquadive_app, aquadive_reader, aquadive_migrator, aquadive_identity and a superuser are refused (role-unverified); nothing is read", async () => {
+    // aquadive_reader formerly stopped later, at the first ledger read (insufficient-privilege);
+    // aquadive_app and the superuser formerly reported consistent (R-B).
+    await expectRoleRefused(db.rolePool("app", { max: 1 }), "aquadive_app");
+    await expectRoleRefused(db.rolePool("reader", { max: 1 }), "aquadive_reader");
+    await expectRoleRefused(db.rolePool("migrator", { max: 1 }), "aquadive_migrator");
+    await expectRoleRefused(db.rolePool("identity", { max: 1 }), "aquadive_identity");
+    await expectRoleRefused(db.admin, null);
+  });
+
+  it("a role mismatch is refused: a superuser session SET ROLE to the auditor; the auditor cannot switch role", async () => {
+    // current_user = aquadive_auditor, session_user = the superuser: not the auditor's own login.
+    const setRole: ReconcilerPool = {
+      async connect() {
+        const c = await db.admin.connect();
+        await c.query("SET ROLE aquadive_auditor");
+        return {
+          query: (sql: string, values?: unknown[]) => c.query(sql, values),
+          release: () => c.release(true), // never return a switched session to the pool
+          on: (e, l) => c.on(e, l),
+          off: (e, l) => c.off(e, l),
+        };
+      },
+    };
+    const r = await expectRoleRefused(setRole, "aquadive_auditor");
+    expect(r.evidence.roleVerified).toBe(false);
+    // No membership, so no SET ROLE path out of the auditor (42501).
+    for (const target of [
+      "aquadive_app",
+      "aquadive_reader",
+      "aquadive_migrator",
+      "aquadive_identity",
+    ]) {
+      const code = await auditor
+        .query(`SET ROLE ${target}`)
+        .then(() => "ok")
+        .catch((error: { code?: string }) => error.code);
+      expect(code, target).toBe("42501");
+    }
+    expect((await reconcileWith(auditor)).status).toBe("consistent");
+  });
+
+  // Each grant is local to this disposable database (never a cluster-wide membership or ownership,
+  // which would reach parallel suites); each is revoked again before the next case.
+  for (const [what, grant, revoke] of [
+    [
+      "a posting capability (INSERT on ledger_currencies)",
+      "GRANT INSERT ON ledger_currencies TO aquadive_auditor",
+      "REVOKE INSERT ON ledger_currencies FROM aquadive_auditor",
+    ],
+    [
+      "a lease renewal / release capability (UPDATE (expires_at) on authority_lease)",
+      "GRANT UPDATE (expires_at) ON authority_lease TO aquadive_auditor",
+      "REVOKE UPDATE (expires_at) ON authority_lease FROM aquadive_auditor",
+    ],
+    [
+      "a lease acquisition capability (UPDATE on authority_lease)",
+      "GRANT UPDATE ON authority_lease TO aquadive_auditor",
+      "REVOKE UPDATE ON authority_lease FROM aquadive_auditor",
+    ],
+    [
+      "DELETE on ledger_entries",
+      "GRANT DELETE ON ledger_entries TO aquadive_auditor",
+      "REVOKE DELETE ON ledger_entries FROM aquadive_auditor",
+    ],
+    [
+      "TRUNCATE on audit_log",
+      "GRANT TRUNCATE ON audit_log TO aquadive_auditor",
+      "REVOKE TRUNCATE ON audit_log FROM aquadive_auditor",
+    ],
+    [
+      "REFERENCES on a players column",
+      "GRANT REFERENCES (id) ON players TO aquadive_auditor",
+      "REVOKE REFERENCES (id) ON players FROM aquadive_auditor",
+    ],
+    [
+      "TRIGGER on rounds",
+      "GRANT TRIGGER ON rounds TO aquadive_auditor",
+      "REVOKE TRIGGER ON rounds FROM aquadive_auditor",
+    ],
+    [
+      "a write granted to PUBLIC",
+      "GRANT UPDATE (balance_minor) ON ledger_accounts TO PUBLIC",
+      "REVOKE UPDATE (balance_minor) ON ledger_accounts FROM PUBLIC",
+    ],
+    [
+      "EXECUTE on a lease function",
+      "GRANT EXECUTE ON FUNCTION lease_transition_guard() TO aquadive_auditor",
+      "REVOKE EXECUTE ON FUNCTION lease_transition_guard() FROM aquadive_auditor",
+    ],
+    [
+      "CREATE on schema public",
+      "GRANT CREATE ON SCHEMA public TO aquadive_auditor",
+      "REVOKE CREATE ON SCHEMA public FROM aquadive_auditor",
+    ],
+    [
+      "TEMPORARY on the database",
+      "GRANT TEMPORARY ON DATABASE {db} TO aquadive_auditor",
+      "REVOKE TEMPORARY ON DATABASE {db} FROM aquadive_auditor",
+    ],
+    [
+      "CREATE on the database",
+      "GRANT CREATE ON DATABASE {db} TO aquadive_auditor",
+      "REVOKE CREATE ON DATABASE {db} FROM aquadive_auditor",
+    ],
+  ] as const) {
+    it(`the auditor with ${what} → incomplete (role-unverified); nothing is read`, async () => {
+      await db.admin.query(grant.replace("{db}", db.name));
+      try {
+        await expectRoleRefused(auditor, "aquadive_auditor");
+      } finally {
+        await db.admin.query(revoke.replace("{db}", db.name));
+      }
+      expect((await reconcileWith(auditor)).status).toBe("consistent");
+    });
+  }
 });
 
 /** Verifies, on `client`, that it is connected to the disposable database `name` of the private cluster. */
@@ -541,7 +723,7 @@ async function corruption(
   const db = await ledgerDatabase();
   try {
     const s = await seed(db, 12);
-    const reader = db.rolePool("app", { max: 1 });
+    const reader = db.rolePool("auditor", { max: 1 });
     const clean = await reconcileWith(reader);
     expect(clean.status).toBe("consistent");
     if (prepare !== null) await prepare(db, s);

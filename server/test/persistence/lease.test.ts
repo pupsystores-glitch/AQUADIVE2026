@@ -132,6 +132,7 @@ describePg("P8-7 migrations", () => {
         "0006_p8_9b_ledger",
         "0007_p8_9d_fencing",
         "0008_p8_9d_lease_integrity",
+        "0009_p8_9_security_roles",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -228,7 +229,7 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
     expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
   });
 
-  it("applies on top of a database migrated through 0006: lease values and grants unchanged", async () => {
+  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read", async () => {
     const other = await freshDatabase({ migrate: false });
     const dir = mkdtempSync(join(tmpdir(), "aqd-0006-"));
     try {
@@ -236,10 +237,14 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const admin = other.pool({ max: 1 });
       const files = readMigrations(MIGRATIONS);
       const versions = files.map((f) => f.version);
-      expect(versions.slice(-2)).toEqual(["0007_p8_9d_fencing", "0008_p8_9d_lease_integrity"]);
+      expect(versions.slice(-3)).toEqual([
+        "0007_p8_9d_fencing",
+        "0008_p8_9d_lease_integrity",
+        "0009_p8_9_security_roles",
+      ]);
       const stage = (version: string) =>
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
-      for (const v of versions.slice(0, -2)) stage(v);
+      for (const v of versions.slice(0, -3)) stage(v);
       expect((await migrate(migrator, dir)).applied).toHaveLength(6);
       // Before 0008 no transition guard exists: the superuser seeds a held lease directly.
       await admin.query(
@@ -261,12 +266,42 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
         "authority_lease_pkey",
       ]);
       // P8-9d-4: 0008 on top of 0007 writes no data and changes no table or column grant either.
-      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0008_p8_9d_lease_integrity"]);
+      stage("0008_p8_9d_lease_integrity");
+      expect((await migrate(migrator, dir)).applied).toEqual(["0008_p8_9d_lease_integrity"]);
       expect(await snapshot()).toEqual(before);
       expect((await admin.query(LEASE_CATALOG)).rows.map((x) => x.conname)).toEqual([
         "authority_lease_epoch_key",
         "authority_lease_pkey",
       ]);
+      // The 0008 self-check holds at its own boundary (through 0008) …
+      const check0008 = selfCheckOf("0008_p8_9d_lease_integrity");
+      await migrator.query(check0008);
+      // P8-9 Security & Roles: 0009 on top of 0008 writes no data, keeps the lease row, the key
+      // constraints and every existing lease grant, and adds exactly the auditor's column SELECT
+      // on (game, epoch). Nothing for aquadive_identity on the lease; nothing revoked (D-4).
+      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0009_p8_9_security_roles"]);
+      const after = await snapshot();
+      expect(after.lease).toEqual(before.lease);
+      type Priv = { kind: string; grantee: string; privilege_type: string; col: string };
+      const key = (x: Priv) => `${x.kind}|${x.grantee}|${x.privilege_type}|${x.col}`;
+      const rows = (xs: Priv[]) => xs.map(key).sort();
+      const added = (after.privileges as Priv[]).filter((x) => x.grantee === "aquadive_auditor");
+      expect(rows(added)).toEqual([
+        "column|aquadive_auditor|SELECT|epoch",
+        "column|aquadive_auditor|SELECT|game",
+      ]);
+      expect(
+        rows((after.privileges as Priv[]).filter((x) => x.grantee !== "aquadive_auditor")),
+      ).toEqual(rows(before.privileges as Priv[]));
+      expect((after.privileges as Priv[]).some((x) => x.grantee === "aquadive_identity")).toBe(
+        false,
+      );
+      expect((await admin.query(LEASE_CATALOG)).rows.map((x) => x.conname)).toEqual([
+        "authority_lease_epoch_key",
+        "authority_lease_pkey",
+      ]);
+      // … and still holds after 0009 (no lease trigger, function or EXECUTE grant changed).
+      await migrator.query(check0008);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       await other.drop();

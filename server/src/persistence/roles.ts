@@ -1,10 +1,18 @@
 // Least-privilege PostgreSQL roles (P8-7 hardening, OD-18.9). PLAY MONEY ONLY; LOCAL DEVELOPMENT.
 //
-// Administrator steps (a superuser or a CREATEROLE role, never the Authority):
-//   bootstrapRoles   creates or updates the three login roles, cluster-wide, with passwords the
+// Administrator steps (a SUPERUSER, never the Authority):
+//   bootstrapRoles   creates or updates the five login roles, cluster-wide, with passwords the
 //                    operator supplies (never generated, printed or logged here);
-//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the three roles only.
-// Migration 0003 then grants the table privileges (as the schema owner).
+//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the five roles only.
+// Migrations 0003 (migrator, app, reader) and 0009 (identity, auditor) then grant the table
+// privileges (as the schema owner).
+//
+// P8-9 Security & Roles (migration 0009, owner decisions D-1 … D-6): aquadive_identity (the
+// identity service's future role; NOT used by the runtime yet) and aquadive_auditor (the read-only
+// ledger reconciliation role, R-A). D-6: the bootstrap must run as a superuser. Since PostgreSQL 16
+// a non-superuser CREATEROLE role receives an automatic ADMIN membership in every role it creates;
+// migration 0009's self-check refuses any membership of the new roles, so bootstrapRoles refuses a
+// non-superuser administrator before it changes anything.
 //
 // The Authority checks its own connection with `assertLeastPrivilege` before it acquires the
 // lease, and refuses to run (fail closed) as a superuser, as an owner of the schema's tables, or
@@ -22,6 +30,8 @@ export const ROLES = Object.freeze({
   migrator: "aquadive_migrator",
   app: "aquadive_app",
   reader: "aquadive_reader",
+  identity: "aquadive_identity",
+  auditor: "aquadive_auditor",
 } as const);
 
 export type RoleKey = keyof typeof ROLES;
@@ -37,19 +47,35 @@ const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freez
     "idle_in_transaction_session_timeout = '2s'",
   ],
   reader: ["statement_timeout = '5s'", "default_transaction_read_only = on"],
+  // As the runtime role (identity-store.ts was qualified under these limits).
+  identity: [
+    "statement_timeout = '5s'",
+    "lock_timeout = '2s'",
+    "idle_in_transaction_session_timeout = '2s'",
+  ],
+  // As LedgerReconciler's own LOCAL limits; read-only by default as well.
+  auditor: [
+    "statement_timeout = '5s'",
+    "lock_timeout = '1s'",
+    "idle_in_transaction_session_timeout = '5s'",
+    "default_transaction_read_only = on",
+  ],
 });
 /** Default per-role connection limits (one authority uses 6: lease pool 2 + data pool 4). */
 export const CONNECTION_LIMIT: Readonly<Record<RoleKey, number>> = Object.freeze({
   migrator: 4,
   app: 32,
   reader: 16,
+  identity: 16,
+  auditor: 2,
 });
 
 type Admin = Pick<Client, "query" | "escapeLiteral">;
 
 /**
- * Creates or updates the three login roles (idempotent; concurrent runs converge). Each role is
+ * Creates or updates the five login roles (idempotent; concurrent runs converge). Each role is
  * NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT with a connection limit.
+ * The administrator must be a superuser (D-6, see the file comment): otherwise nothing is changed.
  */
 export async function bootstrapRoles(
   admin: Admin,
@@ -71,6 +97,13 @@ export async function bootstrapRoles(
   await admin.query("BEGIN");
   try {
     await admin.query("SELECT pg_advisory_xact_lock(hashtext('aquadive|roles'))");
+    const su = await admin.query("SELECT rolsuper FROM pg_roles WHERE rolname = current_user");
+    if ((su.rows[0] as { rolsuper?: unknown } | undefined)?.rolsuper !== true) {
+      throw new PersistenceError(
+        "not-superuser",
+        "the role bootstrap must run as a superuser (D-6: no automatic role membership)",
+      );
+    }
     for (const key of Object.keys(ROLES) as RoleKey[]) {
       const role = ROLES[key];
       const attrs = `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT ${connectionLimits[key]} PASSWORD ${admin.escapeLiteral(passwords[key])}`;
@@ -89,15 +122,15 @@ export async function bootstrapRoles(
 
 /**
  * Per database (run by the administrator, connected to any database of the cluster): the migrator
- * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the three roles get
- * CONNECT. `dbName` is checked against a strict pattern (it is an identifier in DDL).
+ * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the five roles get
+ * CONNECT (and nothing else: no CREATE, no TEMPORARY). `dbName` is checked against a strict pattern (it is an identifier in DDL).
  */
 export async function prepareDatabase(admin: Admin, dbName: string): Promise<void> {
   if (!DB_NAME.test(dbName)) throw new PersistenceError("invalid-database-name");
   await admin.query(`ALTER DATABASE ${dbName} OWNER TO ${ROLES.migrator}`);
   await admin.query(`REVOKE ALL ON DATABASE ${dbName} FROM PUBLIC`);
   await admin.query(
-    `GRANT CONNECT ON DATABASE ${dbName} TO ${ROLES.migrator}, ${ROLES.app}, ${ROLES.reader}`,
+    `GRANT CONNECT ON DATABASE ${dbName} TO ${ROLES.migrator}, ${ROLES.app}, ${ROLES.reader}, ${ROLES.identity}, ${ROLES.auditor}`,
   );
 }
 

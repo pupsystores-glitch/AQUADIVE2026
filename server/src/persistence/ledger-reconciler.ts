@@ -6,10 +6,14 @@
 // integration; test/ledger/boundaries.test.ts). It is strictly observational: no financial write,
 // no repair, credit, refund, balance rewrite, settlement, void or insertion, ever.
 //
-// Owner decision D-2 (option R-B, local development only): it runs as the existing runtime role
-// (aquadive_app) inside a verified REPEATABLE READ READ ONLY transaction. That is transaction-level
-// read-only enforcement, NOT an independent least-privilege auditor role (option R-A, still an open
-// operational security decision before any unattended or production use).
+// P8-9 Security & Roles (migration 0009, owner decision D-5; replaces P8-9c-1's option R-B): it runs
+// ONLY as the least-privilege auditor role aquadive_auditor (option R-A), inside a verified
+// REPEATABLE READ READ ONLY transaction. Both are enforced: the transaction is read-only, AND the
+// role is verified before anything is read (step 2b). Any other role (the runtime role
+// aquadive_app, aquadive_reader, a superuser, the migrator, a SET ROLE session, a role with a
+// membership, an ownership or any non-SELECT privilege) stops the run as incomplete
+// (role-unverified): no count, no row and no consistency is ever reported for it. There is no
+// option, flag or mode that skips the check.
 //
 // One run = one database transaction on one connection, then a pure computation:
 //
@@ -17,7 +21,13 @@
 //   1  set_config: statement_timeout, lock_timeout, idle_in_transaction_session_timeout (LOCAL)
 //   2  verify: transaction_isolation = repeatable read, transaction_read_only = on, the two
 //      timeouts as set, no transaction id assigned                      otherwise → incomplete
-//   3  schema_migrations = exactly 0001–0008, in order, with their pinned checksums
+//   2b role (D-5): session_user = current_user = aquadive_auditor; not superuser, CREATEROLE,
+//      CREATEDB, REPLICATION or BYPASSRLS; NOINHERIT; no role membership in either direction
+//      (so no SET ROLE path); owns nothing (cluster-wide); no CREATE or TEMPORARY on the database,
+//      no CREATE on any schema; outside the system schemas no table or column grant other than
+//      SELECT to the role or to PUBLIC (no write, TRUNCATE, REFERENCES, TRIGGER, lease or posting
+//      capability), and EXECUTE on no function            otherwise → incomplete (role-unverified)
+//   3  schema_migrations = exactly 0001–0009, in order, with their pinned checksums
 //                                                                       otherwise → incomplete
 //   4  row counts of every table read below, BEFORE any row is loaded; above a cap → incomplete
 //   5  keyset pages (ORDER BY key LIMIT pageSize) of currencies, accounts, transactions, entries
@@ -35,7 +45,7 @@
 //
 // Statuses. consistent / discrepancies: a complete, verified snapshot was examined (no finding /
 // findings). incomplete: a known limit or validation stopped the run (capacity, deadline, schema,
-// isolation, privilege, page bound or order, count mismatch, a write detected). unavailable: the
+// isolation, role, privilege, page bound or order, count mismatch, a write detected). unavailable: the
 // connection, the transaction or a query failed. In both of the last two, whatever was read is
 // discarded: no finding and no consistency is ever reported from a partial read.
 //
@@ -117,7 +127,12 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
   // P8-9d-4 (OD-H2): lease transition guard, deferred acquisition-audit check, partial audit index.
   "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
+  // P8-9 Security & Roles: aquadive_identity and aquadive_auditor (grants only).
+  "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
 });
+
+/** The only role a run accepts (migration 0009; roles.ts ROLES.auditor). */
+export const AUDITOR_ROLE = "aquadive_auditor";
 
 export type CountedTable =
   "currencies" | "accounts" | "transactions" | "entries" | "rounds" | "leases";
@@ -127,6 +142,7 @@ export type IncompleteReason =
   | "deadline"
   | "schema-mismatch"
   | "isolation-unverified"
+  | "role-unverified"
   | "insufficient-privilege"
   | "page-bound"
   | "page-order"
@@ -141,8 +157,10 @@ export interface ReconcilerEvidence {
   readonly isolation: string | null;
   /** transaction_read_only = on, at the start and again at the end. */
   readonly readOnly: boolean | null;
-  /** The database role the run used (R-B: aquadive_app). */
+  /** The database role the run used (current_user; R-A: aquadive_auditor). */
   readonly role: string | null;
+  /** True once the role check (step 2b) passed; false when it failed; null when not reached. */
+  readonly roleVerified: boolean | null;
   /** The server process of the run (for tests and operators). */
   readonly backendPid: string | null;
   /** True when no transaction id was assigned by the end: nothing was written. */
@@ -194,6 +212,36 @@ const VERIFY = `SELECT current_setting('transaction_isolation') AS isolation,
        (SELECT setting FROM pg_settings WHERE name = 'lock_timeout') AS lock_timeout,
        current_user::text AS role, pg_backend_pid()::text AS pid,
        pg_current_xact_id_if_assigned() IS NULL AS no_xid`;
+// Step 2b (D-5). One row (pg_roles of current_user). The privilege conditions are an allowlist:
+// an ACL entry for the role or PUBLIC whose privilege is not SELECT counts, whatever it is. The
+// system schemas are left out (PostgreSQL itself grants PUBLIC more than SELECT on a system view,
+// pg_settings). Ownership: pg_shdepend records it for every object of every database.
+const ROLE = `SELECT session_user::text AS session_role, current_user::text AS current_role,
+       r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS elevated,
+       r.rolinherit AS inherits,
+       (SELECT count(*) FROM pg_auth_members m
+         WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships,
+       (SELECT count(*) FROM pg_shdepend d WHERE d.refclassid = 'pg_authid'::regclass
+           AND d.refobjid = r.oid AND d.deptype = 'o')::text AS owned,
+       (SELECT count(*) FROM pg_class c WHERE c.relowner = r.oid)::text AS owned_relations,
+       has_database_privilege(current_database(), 'CREATE')
+         OR has_database_privilege(current_database(), 'TEMPORARY') AS database_create,
+       (SELECT count(*) FROM pg_namespace n WHERE has_schema_privilege(n.oid, 'CREATE'))::text
+         AS schema_create,
+       (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL aclexplode(c.relacl) a
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND a.grantee IN (r.oid, 0::oid) AND a.privilege_type <> 'SELECT')::text
+         AS relation_grants,
+       (SELECT count(*) FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(t.attacl) a
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND a.grantee IN (r.oid, 0::oid) AND a.privilege_type <> 'SELECT')::text
+         AS column_grants,
+       (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND has_function_privilege(p.oid, 'EXECUTE'))::text AS functions
+  FROM pg_roles r WHERE r.rolname = current_user`;
 const SCHEMA = "SELECT version, sha256 FROM schema_migrations ORDER BY version LIMIT 64";
 const COUNTS = `SELECT (SELECT count(*) FROM ledger_currencies)::text AS currencies,
        (SELECT count(*) FROM ledger_accounts)::text AS accounts,
@@ -245,6 +293,7 @@ export const RECONCILER_STATEMENTS: readonly string[] = Object.freeze([
   BEGIN,
   SETTINGS,
   VERIFY,
+  ROLE,
   SCHEMA,
   COUNTS,
   CURRENCIES,
@@ -259,6 +308,26 @@ export const RECONCILER_STATEMENTS: readonly string[] = Object.freeze([
 
 const COUNT_TEXT = /^[0-9]{1,19}$/;
 const INT64_TEXT = /^-?[0-9]{1,19}$/;
+
+/**
+ * The role check's verdict (step 2b, D-5): true only for exactly aquadive_auditor, as a session and
+ * current role, with every condition met. Anything missing, malformed or different is false.
+ */
+export function roleVerified(row: Record<string, unknown> | undefined): boolean {
+  if (row === undefined) return false;
+  return (
+    row.session_role === AUDITOR_ROLE &&
+    row.current_role === AUDITOR_ROLE &&
+    row.elevated === false &&
+    row.inherits === false &&
+    row.database_create === false &&
+    ["memberships", "owned", "owned_relations", "schema_create", "relation_grants"].every(
+      (k) => row[k] === "0",
+    ) &&
+    row.column_grants === "0" &&
+    row.functions === "0"
+  );
+}
 
 /** Validates and completes caller limits (RangeError: above the default, or not a positive int). */
 export function reconcilerLimits(limits: Partial<ReconcilerLimits> = {}): ReconcilerLimits {
@@ -348,6 +417,7 @@ export class LedgerReconciler {
       isolation: null as string | null,
       readOnly: null as boolean | null,
       role: null as string | null,
+      roleVerified: null as boolean | null,
       backendPid: null as string | null,
       noTransactionId: null as boolean | null,
       rolledBack: false,
@@ -435,6 +505,21 @@ export class LedgerReconciler {
       ) {
         throw incomplete("isolation-unverified");
       }
+
+      // 2b (D-5): the role, before anything is read. A failed check statement is unverified too
+      // (only a lost connection or an unavailable server stays unavailable).
+      let roleRows: Record<string, unknown>[];
+      try {
+        roleRows = await q(ROLE);
+      } catch (error) {
+        if (error instanceof Stop && error.status === "incomplete" && error.reason !== "deadline") {
+          ev.roleVerified = false;
+          throw new Stop("incomplete", "role-unverified", error.sqlState);
+        }
+        throw error;
+      }
+      ev.roleVerified = roleRows.length === 1 && roleVerified(roleRows[0]);
+      if (!ev.roleVerified) throw incomplete("role-unverified");
 
       // 3: the exact schema, position by position (SCHEMA orders by version).
       const schema = await q(SCHEMA);

@@ -1,0 +1,432 @@
+// P8-9 Security & Roles (migration 0009; owner decisions D-1 … D-6): the identity and auditor
+// roles. The first part needs no database (the bootstrap's decisions on a scripted administrator
+// connection: NOT database evidence). The second part runs against a REAL PostgreSQL
+// (AQUADIVE_PG_TEST_URL; skipped, never passed, without it): the exact catalog, the migration's
+// precondition and self-check refusing every widened variant, and both roles' live refusals.
+//
+// Cluster-wide changes (role attributes, memberships, ownership) are made only inside a
+// transaction that is rolled back, so parallel suites sharing the cluster's roles never see them.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Pool, PoolClient } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { sqlState } from "../../src/persistence/db";
+import { PgIdentityStore } from "../../src/persistence/identity-store";
+import { readMigrations } from "../../src/persistence/migrate";
+import {
+  assertLeastPrivilege,
+  bootstrapRoles,
+  CONNECTION_LIMIT,
+  prepareDatabase,
+  ROLES,
+  type RoleKey,
+} from "../../src/persistence/roles";
+import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../helpers/pg";
+
+const VERSION = "0009_p8_9_security_roles";
+
+/** A scripted administrator connection: records every statement. */
+function fakeAdmin(superuser: boolean) {
+  const log: string[] = [];
+  return {
+    log,
+    escapeLiteral: (s: string) => `'${s.replace(/'/g, "''")}'`,
+    async query(text: string) {
+      log.push(text);
+      if (/FROM pg_roles WHERE rolname = current_user/.test(text)) {
+        return { rows: [{ rolsuper: superuser }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+}
+const PASSWORDS = Object.fromEntries(
+  (Object.keys(ROLES) as RoleKey[]).map((k) => [k, `pw-${k}-0123456789abcdef`]),
+) as Record<RoleKey, string>;
+
+describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database evidence)", () => {
+  it("five login roles; the two new ones are 0009's; the auditor is small and read-only by default", () => {
+    expect(ROLES).toEqual({
+      migrator: "aquadive_migrator",
+      app: "aquadive_app",
+      reader: "aquadive_reader",
+      identity: "aquadive_identity",
+      auditor: "aquadive_auditor",
+    });
+    expect(CONNECTION_LIMIT).toEqual({
+      migrator: 4,
+      app: 32,
+      reader: 16,
+      identity: 16,
+      auditor: 2,
+    });
+  });
+
+  it("D-6: a non-superuser administrator is refused before any role is created or altered", async () => {
+    const admin = fakeAdmin(false);
+    await expect(bootstrapRoles(admin as never, PASSWORDS)).rejects.toMatchObject({
+      code: "not-superuser",
+    });
+    expect(admin.log.some((q) => /\b(CREATE|ALTER) ROLE\b/.test(q))).toBe(false);
+    expect(admin.log[0]).toBe("BEGIN");
+    expect(admin.log.at(-1)).toBe("ROLLBACK");
+  });
+
+  it("a superuser creates all five NOINHERIT, unelevated, with their session limits; then COMMIT", async () => {
+    const admin = fakeAdmin(true);
+    await bootstrapRoles(admin as never, PASSWORDS);
+    expect(admin.log.at(-1)).toBe("COMMIT");
+    for (const role of Object.values(ROLES)) {
+      const create = admin.log.filter((q) => q.startsWith(`CREATE ROLE ${role} `));
+      expect(create, role).toHaveLength(1);
+      expect(create[0]).toMatch(
+        /^CREATE ROLE \w+ LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT \d+ PASSWORD '/,
+      );
+      // No membership is ever granted (D-6).
+      expect(admin.log.some((q) => /\bGRANT\b|\bIN ROLE\b|\bROLE\s+\w+\s+ADMIN\b/.test(q))).toBe(
+        false,
+      );
+    }
+    expect(admin.log).toContain(
+      "ALTER ROLE aquadive_auditor SET default_transaction_read_only = on",
+    );
+    expect(admin.log).toContain("ALTER ROLE aquadive_auditor SET lock_timeout = '1s'");
+    expect(admin.log).toContain("ALTER ROLE aquadive_identity SET statement_timeout = '5s'");
+  });
+
+  it("prepareDatabase gives CONNECT, and nothing else, to the five roles", async () => {
+    const admin = fakeAdmin(true);
+    await prepareDatabase(admin as never, "aqd_t_000000000000");
+    expect(admin.log).toEqual([
+      "ALTER DATABASE aqd_t_000000000000 OWNER TO aquadive_migrator",
+      "REVOKE ALL ON DATABASE aqd_t_000000000000 FROM PUBLIC",
+      "GRANT CONNECT ON DATABASE aqd_t_000000000000 TO aquadive_migrator, aquadive_app, aquadive_reader, aquadive_identity, aquadive_auditor",
+    ]);
+  });
+});
+
+/** 0009's two DO blocks: [precondition, self-check]. */
+function blocksOf0009(): [string, string] {
+  const sql = readFileSync(join(MIGRATIONS, `${VERSION}.sql`), "utf8").replace(/\r\n/g, "\n");
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  if (blocks.length !== 2) throw new Error(`${VERSION}: expected a precondition and a self-check`);
+  return [blocks[0]!, blocks[1]!];
+}
+
+const code = (p: Promise<unknown>) =>
+  p.then(
+    () => "ok",
+    (e: unknown) => sqlState(e) ?? "no-sqlstate",
+  );
+
+/** Runs `sql` in its own transaction on `pool` (READ WRITE: the privilege, not the mode, refuses). */
+async function txCode(pool: Pool, sql: string, values: unknown[] = []): Promise<string> {
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN READ WRITE");
+    return await code(c.query(sql, values));
+  } finally {
+    await c.query("ROLLBACK").catch(() => undefined);
+    c.release();
+  }
+}
+
+describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusals", () => {
+  let db: TestDatabase;
+  let admin: Pool;
+  beforeAll(async () => {
+    db = await freshDatabase();
+    admin = db.pool({ max: 2 });
+  }, 60_000);
+  afterAll(async () => {
+    await db?.drop();
+  }, 60_000);
+
+  it("is applied with its LF checksum; both roles login, NOINHERIT, unelevated, with no membership or ownership", async () => {
+    const f = readMigrations(MIGRATIONS).find((m) => m.version === VERSION)!;
+    const rec = await admin.query("SELECT sha256 FROM schema_migrations WHERE version = $1", [
+      VERSION,
+    ]);
+    expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
+    const roles = await admin.query(
+      `SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolcreaterole, rolcreatedb,
+              rolreplication, rolbypassrls,
+              (SELECT count(*)::int FROM pg_auth_members m WHERE m.member = r.oid OR m.roleid = r.oid) AS memberships,
+              (SELECT count(*)::int FROM pg_shdepend d WHERE d.refobjid = r.oid AND d.deptype = 'o') AS owned
+         FROM pg_roles r WHERE rolname IN ('aquadive_identity', 'aquadive_auditor') ORDER BY rolname`,
+    );
+    const plain = {
+      rolcanlogin: true,
+      rolinherit: false,
+      rolsuper: false,
+      rolcreaterole: false,
+      rolcreatedb: false,
+      rolreplication: false,
+      rolbypassrls: false,
+      memberships: 0,
+      owned: 0,
+    };
+    expect(roles.rows).toEqual([
+      { rolname: "aquadive_auditor", ...plain },
+      { rolname: "aquadive_identity", ...plain },
+    ]);
+  });
+
+  it("exact grants: the auditor reads only; the identity role has 0005's identity grants and nothing else", async () => {
+    const grants = async (role: string) => {
+      const t = await admin.query(
+        `SELECT a.privilege_type || ' ' || c.relname || CASE WHEN a.is_grantable THEN ' +grant' ELSE '' END AS g
+           FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+          WHERE a.grantee = $1::regrole`,
+        [role],
+      );
+      const col = await admin.query(
+        `SELECT a.privilege_type || ' ' || c.relname || '.' || t.attname
+                || CASE WHEN a.is_grantable THEN ' +grant' ELSE '' END AS g
+           FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid
+           CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE a.grantee = $1::regrole`,
+        [role],
+      );
+      const fn = await admin.query(
+        `SELECT p.proname AS g FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public' AND has_function_privilege($1, p.oid, 'EXECUTE')`,
+        [role],
+      );
+      const sort = (r: { rows: { g: string }[] }) => r.rows.map((x) => x.g).sort();
+      return { table: sort(t), column: sort(col), execute: sort(fn) };
+    };
+    expect(await grants("aquadive_auditor")).toEqual({
+      table: [
+        "SELECT ledger_accounts",
+        "SELECT ledger_currencies",
+        "SELECT ledger_entries",
+        "SELECT ledger_transactions",
+      ],
+      column: [
+        "SELECT authority_lease.epoch",
+        "SELECT authority_lease.game",
+        "SELECT players.id",
+        "SELECT rounds.authority_epoch",
+        "SELECT rounds.round_number",
+        "SELECT schema_migrations.sha256",
+        "SELECT schema_migrations.version",
+      ],
+      execute: [],
+    });
+    expect(await grants("aquadive_identity")).toEqual({
+      table: ["SELECT players", "SELECT sessions", "SELECT ws_tickets"],
+      column: [
+        "INSERT players.id",
+        "INSERT players.kind",
+        "INSERT sessions.expires_at",
+        "INSERT sessions.id",
+        "INSERT sessions.player_id",
+        "INSERT sessions.token_hash",
+        "INSERT ws_tickets.expires_at",
+        "INSERT ws_tickets.session_id",
+        "INSERT ws_tickets.ticket_hash",
+        "SELECT schema_migrations.sha256",
+        "SELECT schema_migrations.version",
+        "UPDATE sessions.last_seen_at",
+        "UPDATE sessions.revoked_at",
+        "UPDATE sessions.revoked_reason",
+        "UPDATE ws_tickets.used_at",
+      ],
+      execute: ["identity_players_guard", "identity_sessions_guard", "identity_tickets_guard"],
+    });
+    const db0 = await admin.query(
+      `SELECT r AS role, has_database_privilege(r, current_database(), 'CONNECT') AS c,
+              has_database_privilege(r, current_database(), 'CREATE') AS cr,
+              has_database_privilege(r, current_database(), 'TEMPORARY') AS t,
+              has_schema_privilege(r, 'public', 'CREATE') AS sc
+         FROM unnest(ARRAY['aquadive_auditor', 'aquadive_identity']) AS r ORDER BY 1`,
+    );
+    expect(db0.rows).toEqual([
+      { role: "aquadive_auditor", c: true, cr: false, t: false, sc: false },
+      { role: "aquadive_identity", c: true, cr: false, t: false, sc: false },
+    ]);
+  });
+
+  it("the precondition refuses missing roles or a missing CONNECT (AQ010); the real catalog passes", async () => {
+    const [pre] = blocksOf0009();
+    const c = await admin.connect();
+    try {
+      await c.query(pre);
+      for (const [what, ddl] of [
+        ["auditor missing", "ALTER ROLE aquadive_auditor RENAME TO aqd_t_renamed_auditor"],
+        ["identity missing", "ALTER ROLE aquadive_identity RENAME TO aqd_t_renamed_identity"],
+        ["no CONNECT", `REVOKE CONNECT ON DATABASE ${db.name} FROM aquadive_auditor`],
+      ] as const) {
+        await c.query("BEGIN");
+        try {
+          await c.query(ddl);
+          expect(await code(c.query(pre)), what).toBe("AQ010");
+        } finally {
+          await c.query("ROLLBACK");
+        }
+      }
+      await c.query(pre);
+    } finally {
+      c.release();
+    }
+  });
+
+  it("the self-check refuses every widened, narrowed or linked variant (AQ011); each is rolled back", async () => {
+    const [, check] = blocksOf0009();
+    const c: PoolClient = await admin.connect();
+    try {
+      await c.query(check); // the real catalog passes
+      for (const [what, ddl] of [
+        ["auditor INHERIT", "ALTER ROLE aquadive_auditor INHERIT"],
+        ["identity CREATEDB", "ALTER ROLE aquadive_identity CREATEDB"],
+        ["auditor NOLOGIN", "ALTER ROLE aquadive_auditor NOLOGIN"],
+        ["auditor member of app", "GRANT aquadive_app TO aquadive_auditor"],
+        ["app member of auditor (SET ROLE path in)", "GRANT aquadive_auditor TO aquadive_app"],
+        ["identity member of reader", "GRANT aquadive_reader TO aquadive_identity"],
+        ["auditor owns a table", "ALTER TABLE ledger_currencies OWNER TO aquadive_auditor"],
+        [
+          "identity owns a function",
+          "ALTER FUNCTION aquadive_assert(boolean, text, text) OWNER TO aquadive_identity",
+        ],
+        ["auditor TEMPORARY", `GRANT TEMPORARY ON DATABASE ${db.name} TO aquadive_auditor`],
+        [
+          "identity CREATE on the database",
+          `GRANT CREATE ON DATABASE ${db.name} TO aquadive_identity`,
+        ],
+        ["auditor CREATE on public", "GRANT CREATE ON SCHEMA public TO aquadive_auditor"],
+        ["auditor INSERT on the ledger", "GRANT INSERT ON ledger_entries TO aquadive_auditor"],
+        [
+          "auditor UPDATE (epoch) on the lease",
+          "GRANT UPDATE (epoch) ON authority_lease TO aquadive_auditor",
+        ],
+        [
+          "auditor SELECT holder (wider read)",
+          "GRANT SELECT (holder) ON authority_lease TO aquadive_auditor",
+        ],
+        ["auditor SELECT on sessions", "GRANT SELECT ON sessions TO aquadive_auditor"],
+        [
+          "auditor a grant option",
+          "GRANT SELECT ON ledger_entries TO aquadive_auditor WITH GRANT OPTION",
+        ],
+        ["auditor read missing", "REVOKE SELECT ON ledger_entries FROM aquadive_auditor"],
+        [
+          "auditor EXECUTE on a lease function",
+          "GRANT EXECUTE ON FUNCTION lease_transition_guard() TO aquadive_auditor",
+        ],
+        [
+          "PUBLIC EXECUTE on a ledger function",
+          "GRANT EXECUTE ON FUNCTION ledger_check_transaction(bigint) TO PUBLIC",
+        ],
+        ["PUBLIC write on the lease", "GRANT UPDATE (holder) ON authority_lease TO PUBLIC"],
+        ["identity DELETE on sessions", "GRANT DELETE ON sessions TO aquadive_identity"],
+        [
+          "identity UPDATE on the lease",
+          "GRANT UPDATE (expires_at) ON authority_lease TO aquadive_identity",
+        ],
+        ["identity INSERT on audit_log", "GRANT INSERT ON audit_log TO aquadive_identity"],
+        [
+          "identity a narrowed grant",
+          "REVOKE UPDATE (used_at) ON ws_tickets FROM aquadive_identity",
+        ],
+        [
+          "identity EXECUTE missing",
+          "REVOKE EXECUTE ON FUNCTION identity_tickets_guard() FROM aquadive_identity",
+        ],
+        [
+          "app lost a lease grant (D-4)",
+          "REVOKE UPDATE (epoch) ON authority_lease FROM aquadive_app",
+        ],
+        [
+          "app lost an identity grant (D-4)",
+          "REVOKE UPDATE (revoked_at) ON sessions FROM aquadive_app",
+        ],
+        ["the 0008 guard missing", "DROP TRIGGER authority_lease_transition ON authority_lease"],
+        [
+          "the 0007 key missing",
+          "ALTER TABLE authority_lease DROP CONSTRAINT authority_lease_epoch_key",
+        ],
+      ] as const) {
+        await c.query("BEGIN");
+        try {
+          await c.query(ddl);
+          expect(await code(c.query(check)), what).toBe("AQ011");
+        } finally {
+          await c.query("ROLLBACK");
+        }
+      }
+      await c.query(check); // every variant was rolled back
+    } finally {
+      c.release();
+    }
+  }, 60_000);
+
+  it("G3: the auditor reads its columns, but every write, lock, DDL, TEMP, wider read and role switch fails (42501)", async () => {
+    const auditor = db.rolePool("auditor", { max: 1 });
+    expect((await auditor.query("SELECT count(*)::int AS n FROM authority_lease")).rows).toEqual([
+      { n: 1 },
+    ]);
+    expect(await code(auditor.query("SELECT game, epoch FROM authority_lease"))).toBe("ok");
+    expect(await code(auditor.query("SELECT count(*) FROM ledger_entries"))).toBe("ok");
+    // Read-only by default (role setting): a write outside a READ WRITE transaction is 25006.
+    expect(await code(auditor.query("DELETE FROM ledger_entries"))).toBe("25006");
+    for (const sql of [
+      "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ('AQZ', 2, true)",
+      "UPDATE ledger_accounts SET balance_minor = balance_minor",
+      "DELETE FROM ledger_entries",
+      "TRUNCATE audit_log",
+      "UPDATE authority_lease SET expires_at = expires_at WHERE game = 'aquadive'",
+      "UPDATE authority_lease SET expires_at = '-infinity' WHERE game = 'aquadive'",
+      "SELECT epoch FROM authority_lease WHERE game = 'aquadive' FOR KEY SHARE",
+      "SELECT id FROM ledger_accounts FOR UPDATE",
+      "INSERT INTO audit_log (actor, write_epoch, action, subject) VALUES ('x', 1, 'authority.acquired', 'aquadive')",
+      "SELECT holder FROM authority_lease",
+      "SELECT * FROM sessions",
+      "SELECT * FROM audit_log",
+      "CREATE TABLE aqd_t_auditor (x int)",
+      "CREATE TEMP TABLE aqd_t_auditor (x int)",
+      "SET ROLE aquadive_app",
+      "SELECT aquadive_assert(true, 'AQ001', 'x')", // a regular public function: no EXECUTE
+    ]) {
+      expect(await txCode(auditor, sql), sql).toBe("42501");
+    }
+    expect((await assertLeastPrivilege(auditor)).role).toBe("aquadive_auditor");
+  });
+
+  it("G4: the identity role runs the identity store, and cannot touch the ledger, lease, audit or another role's backend (42501)", async () => {
+    const identity = db.rolePool("identity", { max: 2 });
+    const store = new PgIdentityStore(identity);
+    const token = randomBytes(32);
+    const tokenHash = createHash("sha256").update(token).digest();
+    await store.createGuest({
+      playerId: randomUUID(),
+      sessionId: randomUUID(),
+      tokenHash,
+      absoluteSeconds: 3600,
+    });
+    expect(await store.authenticate(tokenHash, 3600)).not.toBeNull();
+    for (const sql of [
+      "SELECT * FROM ledger_accounts",
+      "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ('AQZ', 2, true)",
+      "UPDATE authority_lease SET expires_at = expires_at WHERE game = 'aquadive'",
+      "SELECT epoch FROM authority_lease",
+      "INSERT INTO audit_log (actor, write_epoch, action, subject) VALUES ('x', 1, 'scheduler.halted', 'aquadive')",
+      "SELECT * FROM rounds",
+      "DELETE FROM sessions",
+      "SET ROLE aquadive_app",
+    ]) {
+      expect(await txCode(identity, sql), sql).toBe("42501");
+    }
+    const app = db.rolePool("app", { max: 1 });
+    const appClient = await app.connect();
+    try {
+      const pid = (await appClient.query("SELECT pg_backend_pid() AS pid")).rows[0].pid as number;
+      expect(await txCode(identity, "SELECT pg_terminate_backend($1::integer)", [pid])).toBe(
+        "42501",
+      );
+    } finally {
+      appClient.release();
+    }
+    expect((await assertLeastPrivilege(identity)).role).toBe("aquadive_identity");
+  });
+});
