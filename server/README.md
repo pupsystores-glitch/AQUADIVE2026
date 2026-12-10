@@ -839,10 +839,18 @@ Canonical record of the P8-9d technical subdivisions of P8-9 (recorded 2026-12-0
   9. **Independent R-A auditor not implemented.** Reconciliation runs as `aquadive_app` under R-B (§28); the dedicated auditor role and credential design are open.
   10. **Scheduled reconciliation and stop-new-rounds not implemented.** There is no scheduled job, alert, metric, operational kill switch or round-stopping integration (docs/09 §23.3); reconciliation is on demand only.
 - **Still open for P8-9 (not decided here).** R-A role and credential design; scheduled reconciliation; Linux PostgreSQL qualification; the interpretation of the docs/09 §29 property criterion ("10^5 random operation sequences"; P8-9a ran 1,000 seeded sequences × 100 operations, §26); PostgreSQL mutation testing and the ledger performance target; OD-15a (permanent currency) and OD-15b (grants and top-up); final financial-integrity acceptance. **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Consistency note (2026-12-10, docs-only reconciliation on `93316d2`; the guarantees and limitations above are unchanged).** Later P8-9 work changes the following statements:
+  - Item 1 ("Shared credentials"): the identity runtime now connects only as `aquadive_identity` (§31), and the ledger reconciler accepts only `aquadive_auditor` (§30). The Authority and a standby Authority still share `aquadive_app`. `aquadive_app` still holds its 0005 identity grants, and its password has not been rotated (Migration 0010, §32).
+  - Item 9: the R-A auditor role exists (migration 0009, §30); R-B no longer applies to the reconciler.
+  - The reconciler's schema gate now expects exactly 0001–0009, not 0001–0008.
+  - Items 2–4 are unchanged. Epoch fencing is not holder authentication. Holder-Binding remains an open, mandatory future gate (D-HB, §32).
+  - Item 4 wording: the standby in `src/persistence/lease.ts` takes over only after it has seen the same `(epoch, renewals)` for `ttlMs` on its own monotonic clock, or after an explicit release. It does not act on `expires_at`, so continuing renewals keep it out. This is a reading of the code, not a qualified live-takeover test.
 
 ## 30. Security & Roles: migration 0009, identity and auditor roles (P8-9 Stage A, local development only, not activated)
 
 Owner authorization "P8-9 — Migration 0009 Stage A" with decisions D-1 – D-6 (2026-12-09), re-issued as "Stage A Restart" with A-1 – A-3 after the first attempt stopped before any write (scope blockers B-1 `test/identity/runtime.test.ts`, B-2 `test/ledger/pg-reconciler.test.ts`). **Status: IMPLEMENTED LOCALLY, uncommitted; static and non-PostgreSQL checks only. PostgreSQL qualification (Stage B) has NOT run; nothing here is qualified until it does.**
+
+> **Status update (2026-12-10; the original status line above is kept as a historical record).** Stage B Windows PostgreSQL 16.16 qualification PASSED: full regression 247/0/0/0. The work was committed as `8517f3e` and pushed to `origin/develop`. Linux qualification is still pending. Nothing here is operationally activated.
 
 - **Migration `0009_p8_9_security_roles`** (normalized SHA-256 `25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736`). D-1: one expand-only migration, grants only. D-4: nothing revoked from any existing role; `aquadive_app` keeps every privilege of 0003 – 0008. No table, column, function, trigger, index, data or currency; nothing to PUBLIC; 0007's key constraint and 0008's lease guard, audit trigger, functions and EXECUTE grants untouched (the 0008 self-check still holds after 0009). A precondition block (`AQ010`: both roles exist and have CONNECT) and a catalog self-check (`AQ011`: attributes, no membership in either direction, no ownership in the cluster, no CREATE / TEMPORARY, the exact table and column grants, no grant option, no effective write or function EXECUTE beyond the contract, app's privileges and 0007 / 0008 intact) fail the whole migration closed.
 - **`aquadive_identity`** (D-3): exactly 0005's identity grants to `aquadive_app` (SELECT on `players`, `sessions`, `ws_tickets`; their column INSERT / UPDATE grants; EXECUTE on the three identity guards) plus SELECT (version, sha256) on `schema_migrations` for the startup check. No lease, round, audit or ledger privilege. **Not used by any runtime yet**: the identity runtime still connects as `aquadive_app` (D-7, the startup role requirement, and the later contract migration that revokes app's identity grants are separate steps). _(Superseded by §31: the identity runtime now requires `aquadive_identity`; app keeps its grants.)_
@@ -855,10 +863,99 @@ Owner authorization "P8-9 — Migration 0009 Stage A" with decisions D-1 – D-6
 
 Owner authorization "P8-9 — Identity Runtime Adoption Stage A" with decisions O-1 – O-5, O-7, O-8 and O-10 (2026-12-10), on `8517f3e`. **Status: IMPLEMENTED LOCALLY, uncommitted; static and non-PostgreSQL checks only. PostgreSQL qualification (Stage B) has NOT run; the catalog queries below are not qualified until it does.** O-6 (re-verification per connection) and O-9 (PUBLIC advisory locks) stay OPEN.
 
+> **Status update (2026-12-10; the original status line above is kept as a historical record).** The PostgreSQL cases for this section HAVE run, on Windows PostgreSQL 16.16 only:
+>
+> - **Identity Runtime Stage B: PASSED.** Full regression 320/320 (0 failed, 0 skipped, 0 todo); fencing races 5/5 twice.
+> - **G-1 Stage B, first attempt: FAILED** at step B1, with 106/108 passing. The cause was a test defect, not a product defect: `test/identity/store.test.ts` (N4) used `sessionAbsoluteSeconds` 1, below the minimum of 2. Steps B2–B5 did not run. This failure record is kept.
+> - **G-1 Stage A.1:** the N4 value was corrected (1 → 2) and checked without PostgreSQL.
+> - **G-1 Stage B R2: PASSED.** Negative controls 14/14; N4 2/2; focused 108/108; full regression 360/360; fencing races 5/5 twice.
+> - Committed as `93316d2` and pushed to `origin/develop`.
+> - Linux qualification is still pending.
+>
+> The decisions on the items still open are recorded in §32.
+
 - **Only `aquadive_identity` (O-1, O-3).** When `AQUADIVE_IDENTITY_ENABLED=true`, `AQUADIVE_IDENTITY_DATABASE_URL` must log in as `aquadive_identity`. There is no fallback and no new variable: `aquadive_app`, `aquadive_reader`, `aquadive_auditor`, `aquadive_migrator` and a superuser are all refused at startup. Operators who ran identity as `aquadive_app` must switch the URL's login (credentials are the operator's; none is created, printed or rotated here). `aquadive_app` keeps all of its 0005 identity grants until a separately authorized contract migration; rollback is a code revert.
 - **Startup order (O-2):** `migrations-directory` → `database-url` → **R1** (role) → `migrations` → **R2** (role). R1 runs before `schema_migrations` is read. The two checks are new functions in `persistence/roles.ts`; `assertLeastPrivilege` and `privilegeReport` (the Authority's check, also used by `dev/authority-pg-dev.cjs`) are unchanged and no longer used by the identity runtime.
 - **R1 `verifyIdentityRole`:** `session_user = current_user = aquadive_identity`; not SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; NOINHERIT; no `pg_auth_members` row in either direction (no inherited privilege, no SET ROLE path); owns nothing (`pg_shdepend` cluster-wide, plus `pg_class`, `pg_namespace`, `pg_proc` and `pg_database`); no CREATE or TEMPORARY on the database and no CREATE on any schema.
 - **R2 `verifyIdentityPrivileges` (O-4), against `IDENTITY_CONTRACT`, the committed 0009 lists:** the role's direct ACL entries are exactly the 3 table grants (SELECT on `players`, `sessions`, `ws_tickets`) and 15 column grants (their INSERT / UPDATE columns; SELECT `version`, `sha256` on `schema_migrations`), each exactly once, none with a grant option; no relation or column ACL entry for PUBLIC outside `pg_catalog` / `information_schema`; effective privileges on every relation outside the system schemas match exactly (no Authority, lease, round, audit or ledger privilege; no table-level write, DELETE, TRUNCATE, REFERENCES or TRIGGER; no sequence); EXECUTE outside the system schemas on exactly the three identity guards (one direct grant each, no grant option, no PUBLIC entry), and no direct function grant anywhere else.
 - **Fail closed (O-5).** A refusal is stage `role` with exactly one fixed detail: `unexpected-role`, `elevated`, `inherits`, `membership`, `owner`, `create`, `grants` or `functions`. Missing, duplicated, malformed or NULL catalog values fail the check they belong to. A query that fails is stage `database` with its SQLSTATE or Node code; migration problems stay stage `migrations`. The pool is ended after any refusal, the server never listens, and no message carries a URL, user name, password or driver text.
-- **Tests (O-7).** `test/identity/runtime.test.ts`: FAKE-catalog decision logic (order, every R1 / R2 detail, malformed results, error classification, pool release; NOT database evidence) and a PostgreSQL block (identity login end to end; every other login refused; committed, database-local widenings in a throwaway database). `test/persistence/security-roles.test.ts`: `IDENTITY_CONTRACT` equals 0009's self-check lists (static), plus PostgreSQL cases for R1 / R2 on the real catalog (role-level changes only inside rolled-back transactions, checked under `SET LOCAL ROLE aquadive_identity`). The PostgreSQL cases were written but NOT run.
-- **Not done (separately gated):** Stage B Windows PostgreSQL 16.16 qualification of the catalog assumptions; re-verification per connection or while running (O-6); PUBLIC advisory locks (O-9); revoking app's identity grants (contract migration) and app password rotation; Linux qualification (O-10: before final P8-9 closure). **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Tests (O-7).** `test/identity/runtime.test.ts`: FAKE-catalog decision logic (order, every R1 / R2 detail, malformed results, error classification, pool release; NOT database evidence) and a PostgreSQL block (identity login end to end; every other login refused; committed, database-local widenings in a throwaway database). `test/persistence/security-roles.test.ts`: `IDENTITY_CONTRACT` equals 0009's self-check lists (static), plus PostgreSQL cases for R1 / R2 on the real catalog (role-level changes only inside rolled-back transactions, checked under `SET LOCAL ROLE aquadive_identity`). The PostgreSQL cases were written but NOT run. _(Superseded 2026-12-10: they have since run on Windows PostgreSQL 16.16. See the status update above.)_
+- **Not done (separately gated):** Stage B Windows PostgreSQL 16.16 qualification of the catalog assumptions; re-verification per connection or while running (O-6); PUBLIC advisory locks (O-9); revoking app's identity grants (contract migration) and app password rotation; Linux qualification (O-10: before final P8-9 closure). **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.** _(2026-12-10: the Windows Stage B item is done, see the status update above. Every other item remains open; §32 records its decision and gate.)_
+
+## 32. P8-9 security decision record (owner decisions 2026-12-10; documentation only)
+
+This section records the owner decisions taken after the read-only gate "P8-9 — Remaining Security Obligations and Execution Order", on `93316d2`. It is documentation only: no source, test, migration, grant, credential or deployment changed. **Nothing in this section is a production-readiness claim.**
+
+**Status classification (as of 2026-12-10):**
+
+| Class                                | Items                                                                                                                                                                                                          |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented                          | Migration 0009 roles (`aquadive_identity`, `aquadive_auditor`); reconciler role check; identity runtime R1 → migrations → R2 at startup; G-1 per-login PostgreSQL tests                                        |
+| Windows-qualified (PostgreSQL 16.16) | 0009 (247/0/0/0); Identity Runtime Stage B (320/320); G-1 R2 (360/360, N4 2/2, races 5/5 ×2)                                                                                                                   |
+| Linux-qualified                      | None                                                                                                                                                                                                           |
+| Operationally activated              | None. Local development only; no network, public or production activation                                                                                                                                      |
+| Risks accepted                       | None                                                                                                                                                                                                           |
+| Risks still open                     | O-6 privilege drift after startup; O-9 PUBLIC advisory locks; A10 concurrent-DDL race; Holder-Binding; `aquadive_app` still holding the identity grants with an unrotated password (0010); Linux qualification |
+
+**Owner decision register:**
+
+- **D-O6 — APPROVED CONDITIONALLY.**
+  - Strict R1 → M → R2 checks at startup are kept for the current isolated local-development environment.
+  - Before any network or public operational activation, a mandatory privilege-drift detection mechanism must be designed and qualified. It must be periodic, or an equivalent fail-closed mechanism.
+  - **Ongoing privilege integrity is NOT currently enforced.** Privileges are checked at startup only.
+- **D-O9 — HARDENING DIRECTION SELECTED.**
+  - PUBLIC advisory-lock interference is not accepted as permanently resolved.
+  - A separate read-only feasibility and design gate must come before any implementation. It must investigate:
+    - PostgreSQL built-in function privilege semantics;
+    - overloads;
+    - PUBLIC grants;
+    - cross-database CONNECT;
+    - compatibility with migrations and the bootstrap;
+    - shared-lock-table exhaustion.
+  - Simple `REVOKE` statements are not assumed to be sufficient or safe.
+  - Security qualification is required before P8-10 ledger activation or any public or network operation.
+- **D-A10 — RESIDUAL OPEN.**
+  - NULL and dropped-OID catalog behaviour is qualified.
+  - The real concurrent-DDL race has NOT been induced. The static argument that it is harmless is a hypothesis, not a guarantee.
+  - Before final P8-9 closure, two things are required:
+    - a test strategy using a disposable database;
+    - a separately approved residual-risk decision.
+- **D-HTTP — APPROVED.**
+  - The planned Migration 0010 work will include real `aquadive_identity` HTTP coverage. `test/identity/http.test.ts` currently uses the `aquadive_app` pool.
+  - The existing HTTP security assertions and latency controls are kept.
+- **D-ACT — APPROVED.**
+  - Identity activation stays local-only and separately authorized.
+  - **No production or network activation is approved.**
+- **D-0010 — READINESS REVIEW APPROVED (a read-only review only).**
+  - The review must establish:
+    - the complete migration and test allowlist (including the tests that pin "0009 is the last migration");
+    - the exact grants to revoke from `aquadive_app`;
+    - the dependency on the migration version in `LedgerReconciler`'s `EXPECTED_MIGRATIONS`;
+    - backward compatibility;
+    - a credential-rotation runbook.
+  - Changing `src/ledger/ledger-reconciler.ts` is NOT authorized.
+  - Implementing Migration 0010, revoking application grants and rotating credentials are all NOT authorized.
+- **D-HB — MANDATORY FUTURE GATE.**
+  - Holder-Binding is an unresolved security and architecture obligation.
+  - Its design, implementation and qualification must be decided BEFORE whichever comes first:
+    - P8-10 ledger wiring;
+    - a multi-instance Authority;
+    - network activation.
+  - **Epoch fencing is not proof of holder authentication.**
+- **D-LNX — PLANNING APPROVED.**
+  - Linux qualification will use the isolated Scaleway/Ubuntu approach.
+  - Host, transfer and execution each need separate authorization.
+  - The final accepted state will be qualified, not an intermediate one.
+  - No host has been connected.
+- **D-CLOSE — NOT APPROVED.**
+  - **P8-9 is NOT closed.**
+  - The final closure gate must enumerate:
+    - the mandatory protections;
+    - the qualified residual risks;
+    - deferred items, each with an enforceable gate;
+    - the Linux results.
+  - Closure requires separate owner approval.
+
+**Outstanding source-comment correction (not made; outside this documentation-only change):** `dev/pg-roles-dev.cjs` still says "aquadive_identity and aquadive_auditor are NOT used by any runtime yet (P8-9 Stage A)". This is outdated: the identity runtime requires `aquadive_identity` (§31), and the reconciler requires `aquadive_auditor` (§30). Correcting it needs a separate authorization.
+
+**Next proposed step:** a read-only Migration 0010 readiness review (D-0010). Implementation of 0010, O-9 hardening and Holder-Binding are NOT authorized. **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
