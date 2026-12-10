@@ -60,7 +60,11 @@ export const ENV = {
  */
 export const IDENTITY_ENV = {
   enabled: "AQUADIVE_IDENTITY_ENABLED",
-  /** Loopback PostgreSQL URL of the least-privilege runtime role (`aquadive_app`). A secret. */
+  /**
+   * Loopback PostgreSQL URL logging in as `aquadive_identity` (migration 0009), the only role the
+   * identity runtime accepts: any other role, `aquadive_app` included, is refused at startup
+   * (identity-runtime.ts). A secret.
+   */
   databaseUrl: "AQUADIVE_IDENTITY_DATABASE_URL",
 } as const;
 

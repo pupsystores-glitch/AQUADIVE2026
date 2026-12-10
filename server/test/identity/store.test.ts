@@ -1,11 +1,17 @@
 // P8-8 identity against a REAL PostgreSQL (test/helpers/pg.ts; skipped without AQUADIVE_PG_TEST_URL).
 // Migration 0005 rules, least privilege, single use under concurrency, expiry, idle timeout,
-// revocation, disabled players, cross-process revocation sweep.
+// revocation, disabled players, cross-process revocation sweep. The lifecycle suite runs as both
+// aquadive_app and aquadive_identity (P8-9 G-1).
 import type { Pool, PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sqlState } from "../../src/persistence/db";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
-import { assertLeastPrivilege } from "../../src/persistence/roles";
+import {
+  assertLeastPrivilege,
+  ROLES,
+  verifyIdentityPrivileges,
+  verifyIdentityRole,
+} from "../../src/persistence/roles";
 import { SESSION_COOKIE } from "../../src/identity/cookie";
 import { IdentityService, type IdentityOptions } from "../../src/identity/service";
 import { newSecret, secretDigest, uuidv7 } from "../../src/identity/tokens";
@@ -30,8 +36,10 @@ let db: TestDatabase;
 let app: Pool;
 let admin: Pool;
 let reader: Pool;
+/** The runtime pool service() uses: aquadive_app in the first suite, the login under test after. */
+let runtime: Pool;
 const service = (o: IdentityOptions = {}) =>
-  new IdentityService(new PgIdentityStore(app), { ...LOOSE, ...o });
+  new IdentityService(new PgIdentityStore(runtime), { ...LOOSE, ...o });
 
 async function guest(svc: IdentityService) {
   const g = await svc.createGuest(undefined, "127.0.0.1");
@@ -43,6 +51,7 @@ describePg("P8-8 identity: database rules and privileges", () => {
   beforeAll(async () => {
     db = await freshDatabase();
     app = db.rolePool("app", { max: 8 });
+    runtime = app;
     admin = db.pool({ max: 2 });
     reader = db.rolePool("reader", { max: 1 });
   }, 60_000);
@@ -786,187 +795,357 @@ describePg("P8-8 identity: database rules and privileges", () => {
   });
 });
 
-describePg("P8-8 identity: lifecycle, replay and concurrency", () => {
-  beforeAll(async () => {
-    db = await freshDatabase();
-    app = db.rolePool("app", { max: 12 });
-    admin = db.pool({ max: 2 });
-  }, 60_000);
-  afterAll(async () => {
-    await db?.drop();
-  });
+// P8-9 G-1: the lifecycle suite runs once per runtime login, aquadive_app (its original title,
+// unchanged) and aquadive_identity (migration 0009; the role the identity runtime adopts). Each
+// pass connects AS that login (test/helpers/pg.ts rolePool: the role's own URL and password, never
+// the superuser with SET ROLE) and refuses to run unless the backend's session_user and
+// current_user are that role. The identity pass also runs the production verifier (R1 + R2), so it
+// passes only with the exact 0009 identity grants. The first suite above stays aquadive_app only:
+// it qualifies app's 0005 privileges (security-roles.test.ts qualifies identity's). Identity pools
+// are smaller: its test connection limit is 64 (test/helpers/pg.ts), app's 180.
+type RuntimeLogin = "app" | "identity";
+const RUNTIME_LOGINS: [label: string, role: RuntimeLogin][] = [
+  ["", "app"],
+  [" (aquadive_identity login)", "identity"],
+];
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
 
-  it("guest → session → ticket → redeem once; replay, foreign and revoked credentials refused", async () => {
-    const svc = service();
-    const g = await guest(svc);
-    const auth = await svc.authenticateSession(g.token, "a");
-    expect(auth).toMatchObject({
-      kind: "ok",
-      session: { playerId: g.playerId, kind: "guest", tenantId: "default" },
-    });
-    const t = await svc.issueTicket(cookie(g.token), "a");
-    if (t.kind !== "issued") throw new Error(t.kind);
-    expect(t.expiresInMs).toBe(30_000);
-    const r1 = await svc.redeemTicket(t.ticket, "a");
-    expect(r1).toMatchObject({ kind: "ok", session: { playerId: g.playerId } });
-    expect(await svc.redeemTicket(t.ticket, "a")).toEqual({ kind: "refused" }); // replay
-    expect(await svc.redeemTicket(newSecret(), "a")).toEqual({ kind: "refused" }); // never issued
-    expect(await svc.redeemTicket(g.token, "a")).toEqual({ kind: "refused" }); // a session token is not a ticket
-    const t2 = await svc.issueTicket(cookie(g.token), "a");
-    expect(await svc.authenticateSession((t2 as { ticket: string }).ticket, "a")).toEqual({
-      kind: "refused",
-    }); // a ticket is not a session token
-    // Logout: session and its outstanding ticket die together.
-    expect(await svc.logout(cookie(g.token), "a")).toEqual({ kind: "ended", revoked: true });
-    expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
-    expect(await svc.redeemTicket((t2 as { ticket: string }).ticket, "a")).toEqual({
-      kind: "refused",
-    });
-    expect(await svc.issueTicket(cookie(g.token), "a")).toEqual({ kind: "refused" });
-    expect(await svc.logout(cookie(g.token), "a")).toEqual({ kind: "ended", revoked: false }); // idempotent
-  });
+/** Fails unless `pool` is a real, non-superuser login as `role` (no SET ROLE, no fallback). */
+async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
+  const who = await pool.query(
+    `SELECT session_user::text AS session_user, current_user::text AS current_user, r.rolsuper
+       FROM pg_roles r WHERE r.rolname = session_user`,
+  );
+  expect(who.rows).toEqual([
+    { session_user: ROLES[role], current_user: ROLES[role], rolsuper: false },
+  ]);
+  if (role === "identity") {
+    await verifyIdentityRole(pool);
+    await verifyIdentityPrivileges(pool);
+  }
+}
 
-  it("two players never see each other's session (no confusion)", async () => {
-    const svc = service();
-    const [a, b] = [await guest(svc), await guest(svc)];
-    expect(a.playerId).not.toBe(b.playerId);
-    const ta = (await svc.issueTicket(cookie(a.token), "x")) as { ticket: string };
-    const tb = (await svc.issueTicket(cookie(b.token), "x")) as { ticket: string };
-    expect(await svc.redeemTicket(tb.ticket, "x")).toMatchObject({
-      session: { playerId: b.playerId },
+describePg.each(RUNTIME_LOGINS)(
+  "P8-8 identity: lifecycle, replay and concurrency%s",
+  (_label, role) => {
+    beforeAll(async () => {
+      db = await freshDatabase();
+      runtime = db.rolePool(role, { max: POOL_MAX[role] });
+      admin = db.pool({ max: 2 });
+      await assertRealLogin(runtime, role);
+    }, 60_000);
+    afterAll(async () => {
+      await db?.drop();
     });
-    expect(await svc.redeemTicket(ta.ticket, "x")).toMatchObject({
-      session: { playerId: a.playerId },
-    });
-    await svc.logout(cookie(a.token), "x");
-    expect(await svc.authenticateSession(b.token, "x")).toMatchObject({ kind: "ok" }); // b unaffected
-  });
 
-  it("20 concurrent redemptions of one ticket: exactly one succeeds (repeated 10×)", async () => {
-    const svcs = [service(), service(), service()]; // several service instances = several processes
-    const g = await guest(svcs[0]!);
-    for (let round = 0; round < 10; round++) {
-      const t = (await svcs[0]!.issueTicket(cookie(g.token), "a")) as { ticket: string };
-      const results = await Promise.all(
-        Array.from({ length: 20 }, (_, i) => svcs[i % 3]!.redeemTicket(t.ticket, `10.0.0.${i}`)),
-      );
-      expect(results.filter((r) => r.kind === "ok")).toHaveLength(1);
-    }
-    const used = await admin.query(
-      `SELECT count(*) FILTER (WHERE t.used_at IS NOT NULL)::int AS n, count(*)::int AS all
-         FROM ws_tickets t JOIN sessions s ON s.id = t.session_id WHERE s.player_id = $1`,
-      [g.playerId],
-    );
-    expect(used.rows[0]).toEqual({ n: 10, all: 10 });
-  });
-
-  it("concurrent revoke vs redeem: a revoked session never ends up live or bindable", async () => {
-    for (let i = 0; i < 15; i++) {
+    it("guest → session → ticket → redeem once; replay, foreign and revoked credentials refused", async () => {
       const svc = service();
       const g = await guest(svc);
-      const s = await svc.authenticateSession(g.token, "a");
-      const sid = (s as { session: { sessionId: string } }).session.sessionId;
-      const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
-      const [, redeemed] = await Promise.all([
-        svc.revokeSession(sid, "security"),
-        svc.redeemTicket(t.ticket, "a"),
-      ]);
-      const conn = { closeForIdentity: vi.fn() };
-      if (redeemed.kind === "ok" && svc.bindings.bind(sid, conn)) {
-        await svc.bindings.sweep(); // must close it
-        expect(conn.closeForIdentity).toHaveBeenCalledWith(4003, expect.any(String));
-      }
-      expect((await new PgIdentityStore(app).liveSessions([sid], 3600)).has(sid)).toBe(false);
-    }
-  });
-
-  it("50 concurrent guest creations: 50 distinct players and sessions", async () => {
-    const svc = service();
-    const gs = await Promise.all(Array.from({ length: 50 }, () => guest(svc)));
-    expect(new Set(gs.map((g) => g.playerId)).size).toBe(50);
-    expect(new Set(gs.map((g) => g.token)).size).toBe(50);
-  });
-
-  it("ticket expiry (TTL 1 s) and idle timeout (1 s) are enforced by the database clock", async () => {
-    const svc = service({ ticketTtlSeconds: 1, sessionIdleSeconds: 1, sessionAbsoluteSeconds: 60 });
-    const g = await guest(svc);
-    const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
-    await sleep(1600);
-    expect(await svc.redeemTicket(t.ticket, "a")).toEqual({ kind: "refused" }); // ticket expired
-    expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" }); // idle expired
-  });
-
-  it("absolute expiry wins over activity", async () => {
-    const svc = service({ sessionIdleSeconds: 2, sessionAbsoluteSeconds: 2 });
-    const g = await guest(svc);
-    for (let i = 0; i < 3; i++) {
-      expect((await svc.authenticateSession(g.token, "a")).kind).toBe("ok");
-      await sleep(400);
-    }
-    await sleep(1400);
-    expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
-  });
-
-  it("a disabled player is refused everywhere and its bound sockets are closed by the sweep", async () => {
-    const svc = service();
-    const g = await guest(svc);
-    const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
-    const s = (await svc.redeemTicket(t.ticket, "a")) as { session: { sessionId: string } };
-    const conn = { closeForIdentity: vi.fn() };
-    expect(svc.bindings.bind(s.session.sessionId, conn)).toBe(true);
-    await admin.query("UPDATE players SET status = 'disabled' WHERE id = $1", [g.playerId]);
-    expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
-    expect(await svc.issueTicket(cookie(g.token), "a")).toEqual({ kind: "refused" });
-    expect(await svc.bindings.sweep()).toBe(1);
-    expect(conn.closeForIdentity).toHaveBeenCalledWith(4003, "session ended");
-  });
-
-  it("revocation in another process closes this process's sockets within 1 s (sweep)", async () => {
-    const a = service({ bindings: { sweepIntervalMs: 500 } });
-    const b = service({ bindings: { sweepIntervalMs: 500 } });
-    b.start();
-    try {
-      const g = await guest(a);
-      const t = (await a.issueTicket(cookie(g.token), "a")) as { ticket: string };
-      const s = (await b.redeemTicket(t.ticket, "a")) as { session: { sessionId: string } };
-      let closedAt = 0;
-      b.bindings.bind(s.session.sessionId, {
-        closeForIdentity: () => (closedAt = performance.now()),
+      const auth = await svc.authenticateSession(g.token, "a");
+      expect(auth).toMatchObject({
+        kind: "ok",
+        session: { playerId: g.playerId, kind: "guest", tenantId: "default" },
       });
-      const t0 = performance.now();
-      await a.logout(cookie(g.token), "a");
-      while (closedAt === 0 && performance.now() - t0 < 3000) await sleep(10);
-      expect(closedAt).toBeGreaterThan(0);
-      expect(closedAt - t0).toBeLessThan(1000);
-    } finally {
-      b.stop();
-    }
-  });
-
-  it("restart: sessions survive a new pool and service; in-memory bindings start empty", async () => {
-    const g = await guest(service());
-    const fresh = db.rolePool("app", { max: 1 });
-    const svc2 = new IdentityService(new PgIdentityStore(fresh));
-    expect(await svc2.authenticateSession(g.token, "a")).toMatchObject({
-      kind: "ok",
-      session: { playerId: g.playerId },
+      const t = await svc.issueTicket(cookie(g.token), "a");
+      if (t.kind !== "issued") throw new Error(t.kind);
+      expect(t.expiresInMs).toBe(30_000);
+      const r1 = await svc.redeemTicket(t.ticket, "a");
+      expect(r1).toMatchObject({ kind: "ok", session: { playerId: g.playerId } });
+      expect(await svc.redeemTicket(t.ticket, "a")).toEqual({ kind: "refused" }); // replay
+      expect(await svc.redeemTicket(newSecret(), "a")).toEqual({ kind: "refused" }); // never issued
+      expect(await svc.redeemTicket(g.token, "a")).toEqual({ kind: "refused" }); // a session token is not a ticket
+      const t2 = await svc.issueTicket(cookie(g.token), "a");
+      expect(await svc.authenticateSession((t2 as { ticket: string }).ticket, "a")).toEqual({
+        kind: "refused",
+      }); // a ticket is not a session token
+      // Logout: session and its outstanding ticket die together.
+      expect(await svc.logout(cookie(g.token), "a")).toEqual({ kind: "ended", revoked: true });
+      expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
+      expect(await svc.redeemTicket((t2 as { ticket: string }).ticket, "a")).toEqual({
+        kind: "refused",
+      });
+      expect(await svc.issueTicket(cookie(g.token), "a")).toEqual({ kind: "refused" });
+      expect(await svc.logout(cookie(g.token), "a")).toEqual({ kind: "ended", revoked: false }); // idempotent
     });
-    expect(svc2.bindings.connectionCount).toBe(0);
-  });
 
-  it("database failure fails closed (no session, an error to the caller)", async () => {
-    // A live session and an unused ticket: neither is honoured while the store is down.
-    const live = service();
-    const g = await guest(live);
-    const t = await live.issueTicket(cookie(g.token), "a");
-    if (t.kind !== "issued") throw new Error(t.kind);
-    const dead = db.rolePool("app", { max: 1 });
-    await dead.end();
-    const svc = new IdentityService(new PgIdentityStore(dead));
-    await expect(svc.authenticateSession(newSecret(), "a")).rejects.toThrow();
-    await expect(svc.createGuest(undefined, "a")).rejects.toThrow();
-    await expect(svc.issueTicket(cookie(g.token), "a")).rejects.toThrow();
-    await expect(svc.redeemTicket(t.ticket, "a")).rejects.toThrow();
-    // Logout under the same failure: logout.test.ts ("database failure: logout rejects …").
-  });
-});
+    it("two players never see each other's session (no confusion)", async () => {
+      const svc = service();
+      const [a, b] = [await guest(svc), await guest(svc)];
+      expect(a.playerId).not.toBe(b.playerId);
+      const ta = (await svc.issueTicket(cookie(a.token), "x")) as { ticket: string };
+      const tb = (await svc.issueTicket(cookie(b.token), "x")) as { ticket: string };
+      expect(await svc.redeemTicket(tb.ticket, "x")).toMatchObject({
+        session: { playerId: b.playerId },
+      });
+      expect(await svc.redeemTicket(ta.ticket, "x")).toMatchObject({
+        session: { playerId: a.playerId },
+      });
+      await svc.logout(cookie(a.token), "x");
+      expect(await svc.authenticateSession(b.token, "x")).toMatchObject({ kind: "ok" }); // b unaffected
+    });
+
+    it("20 concurrent redemptions of one ticket: exactly one succeeds (repeated 10×)", async () => {
+      const svcs = [service(), service(), service()]; // several service instances = several processes
+      const g = await guest(svcs[0]!);
+      for (let round = 0; round < 10; round++) {
+        const t = (await svcs[0]!.issueTicket(cookie(g.token), "a")) as { ticket: string };
+        const results = await Promise.all(
+          Array.from({ length: 20 }, (_, i) => svcs[i % 3]!.redeemTicket(t.ticket, `10.0.0.${i}`)),
+        );
+        expect(results.filter((r) => r.kind === "ok")).toHaveLength(1);
+      }
+      const used = await admin.query(
+        `SELECT count(*) FILTER (WHERE t.used_at IS NOT NULL)::int AS n, count(*)::int AS all
+         FROM ws_tickets t JOIN sessions s ON s.id = t.session_id WHERE s.player_id = $1`,
+        [g.playerId],
+      );
+      expect(used.rows[0]).toEqual({ n: 10, all: 10 });
+    });
+
+    it("concurrent revoke vs redeem: a revoked session never ends up live or bindable", async () => {
+      for (let i = 0; i < 15; i++) {
+        const svc = service();
+        const g = await guest(svc);
+        const s = await svc.authenticateSession(g.token, "a");
+        const sid = (s as { session: { sessionId: string } }).session.sessionId;
+        const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
+        const [, redeemed] = await Promise.all([
+          svc.revokeSession(sid, "security"),
+          svc.redeemTicket(t.ticket, "a"),
+        ]);
+        const conn = { closeForIdentity: vi.fn() };
+        if (redeemed.kind === "ok" && svc.bindings.bind(sid, conn)) {
+          await svc.bindings.sweep(); // must close it
+          expect(conn.closeForIdentity).toHaveBeenCalledWith(4003, expect.any(String));
+        }
+        expect((await new PgIdentityStore(runtime).liveSessions([sid], 3600)).has(sid)).toBe(false);
+      }
+    });
+
+    it("50 concurrent guest creations: 50 distinct players and sessions", async () => {
+      const svc = service();
+      const gs = await Promise.all(Array.from({ length: 50 }, () => guest(svc)));
+      expect(new Set(gs.map((g) => g.playerId)).size).toBe(50);
+      expect(new Set(gs.map((g) => g.token)).size).toBe(50);
+    });
+
+    it("ticket expiry (TTL 1 s) and idle timeout (1 s) are enforced by the database clock", async () => {
+      const svc = service({
+        ticketTtlSeconds: 1,
+        sessionIdleSeconds: 1,
+        sessionAbsoluteSeconds: 60,
+      });
+      const g = await guest(svc);
+      const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
+      await sleep(1600);
+      expect(await svc.redeemTicket(t.ticket, "a")).toEqual({ kind: "refused" }); // ticket expired
+      expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" }); // idle expired
+    });
+
+    it("absolute expiry wins over activity", async () => {
+      const svc = service({ sessionIdleSeconds: 2, sessionAbsoluteSeconds: 2 });
+      const g = await guest(svc);
+      for (let i = 0; i < 3; i++) {
+        expect((await svc.authenticateSession(g.token, "a")).kind).toBe("ok");
+        await sleep(400);
+      }
+      await sleep(1400);
+      expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
+    });
+
+    it("a disabled player is refused everywhere and its bound sockets are closed by the sweep", async () => {
+      const svc = service();
+      const g = await guest(svc);
+      const t = (await svc.issueTicket(cookie(g.token), "a")) as { ticket: string };
+      const s = (await svc.redeemTicket(t.ticket, "a")) as { session: { sessionId: string } };
+      const conn = { closeForIdentity: vi.fn() };
+      expect(svc.bindings.bind(s.session.sessionId, conn)).toBe(true);
+      await admin.query("UPDATE players SET status = 'disabled' WHERE id = $1", [g.playerId]);
+      expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
+      expect(await svc.issueTicket(cookie(g.token), "a")).toEqual({ kind: "refused" });
+      expect(await svc.bindings.sweep()).toBe(1);
+      expect(conn.closeForIdentity).toHaveBeenCalledWith(4003, "session ended");
+    });
+
+    it("revocation in another process closes this process's sockets within 1 s (sweep)", async () => {
+      const a = service({ bindings: { sweepIntervalMs: 500 } });
+      const b = service({ bindings: { sweepIntervalMs: 500 } });
+      b.start();
+      try {
+        const g = await guest(a);
+        const t = (await a.issueTicket(cookie(g.token), "a")) as { ticket: string };
+        const s = (await b.redeemTicket(t.ticket, "a")) as { session: { sessionId: string } };
+        let closedAt = 0;
+        b.bindings.bind(s.session.sessionId, {
+          closeForIdentity: () => (closedAt = performance.now()),
+        });
+        const t0 = performance.now();
+        await a.logout(cookie(g.token), "a");
+        while (closedAt === 0 && performance.now() - t0 < 3000) await sleep(10);
+        expect(closedAt).toBeGreaterThan(0);
+        expect(closedAt - t0).toBeLessThan(1000);
+      } finally {
+        b.stop();
+      }
+    });
+
+    it("restart: sessions survive a new pool and service; in-memory bindings start empty", async () => {
+      const g = await guest(service());
+      const fresh = db.rolePool(role, { max: 1 });
+      const svc2 = new IdentityService(new PgIdentityStore(fresh));
+      expect(await svc2.authenticateSession(g.token, "a")).toMatchObject({
+        kind: "ok",
+        session: { playerId: g.playerId },
+      });
+      expect(svc2.bindings.connectionCount).toBe(0);
+    });
+
+    it("database failure fails closed (no session, an error to the caller)", async () => {
+      // A live session and an unused ticket: neither is honoured while the store is down.
+      const live = service();
+      const g = await guest(live);
+      const t = await live.issueTicket(cookie(g.token), "a");
+      if (t.kind !== "issued") throw new Error(t.kind);
+      const dead = db.rolePool(role, { max: 1 });
+      await dead.end();
+      const svc = new IdentityService(new PgIdentityStore(dead));
+      await expect(svc.authenticateSession(newSecret(), "a")).rejects.toThrow();
+      await expect(svc.createGuest(undefined, "a")).rejects.toThrow();
+      await expect(svc.issueTicket(cookie(g.token), "a")).rejects.toThrow();
+      await expect(svc.redeemTicket(t.ticket, "a")).rejects.toThrow();
+      // Logout under the same failure: logout.test.ts ("database failure: logout rejects …").
+    });
+
+    // P8-9 G-1 additions (both logins): revoke, liveSessions and the sweep.
+
+    const sessionIdOf = async (playerId: string) =>
+      (await admin.query("SELECT id FROM sessions WHERE player_id = $1", [playerId])).rows[0]
+        .id as string;
+    const revocationOf = async (sid: string) =>
+      (
+        await admin.query(
+          "SELECT revoked_at::text AS at, revoked_reason FROM sessions WHERE id = $1",
+          [sid],
+        )
+      ).rows[0] as { at: string | null; revoked_reason: string | null };
+    const UNREVOKED = { at: null, revoked_reason: null };
+
+    it("G-1 revoke in a transaction: a rollback or a failing statement commits nothing; a refused reason (23514) changes nothing; the committed revocation is final", async () => {
+      const svc = service();
+      const g = await guest(svc);
+      const sid = await sessionIdOf(g.playerId);
+      const outside = new PgIdentityStore(runtime);
+      const c = await runtime.connect();
+      try {
+        await c.query("BEGIN");
+        const inTx = new PgIdentityStore(c as unknown as Pool); // revoke / liveSessions only call query()
+        expect(await inTx.revoke(sid, "security")).toBe(true);
+        expect(await inTx.liveSessions([sid], 3600)).toEqual(new Set()); // revoked in this transaction…
+        expect(await outside.liveSessions([sid], 3600)).toEqual(new Set([sid])); // …not yet elsewhere
+        await c.query("ROLLBACK");
+      } finally {
+        c.release();
+      }
+      expect(await revocationOf(sid)).toEqual(UNREVOKED);
+      expect(await svc.authenticateSession(g.token, "a")).toMatchObject({ kind: "ok" });
+      // A statement the login may not run aborts the transaction: its COMMIT is a ROLLBACK.
+      const d = await runtime.connect();
+      try {
+        await d.query("BEGIN");
+        expect(await new PgIdentityStore(d as unknown as Pool).revoke(sid, "admin")).toBe(true);
+        await expect(d.query("DELETE FROM ws_tickets")).rejects.toMatchObject({ code: "42501" });
+        expect((await d.query("COMMIT")).command).toBe("ROLLBACK");
+      } finally {
+        d.release();
+      }
+      expect(await revocationOf(sid)).toEqual(UNREVOKED);
+      // A reason outside the 0005 CHECK fails the statement (23514); nothing is revoked.
+      await expect(outside.revoke(sid, "bogus" as "admin")).rejects.toMatchObject({
+        code: "23514",
+      });
+      expect(await revocationOf(sid)).toEqual(UNREVOKED);
+      expect(await outside.liveSessions([sid], 3600)).toEqual(new Set([sid]));
+      // Committed: exactly once, then final.
+      expect(await svc.revokeSession(sid, "admin")).toBe(true);
+      const ended = await revocationOf(sid);
+      expect([ended.at !== null, ended.revoked_reason]).toEqual([true, "admin"]);
+      expect(await svc.revokeSession(sid, "security")).toBe(false);
+      expect(await outside.revokeByToken(secretDigest(g.token), "logout")).toEqual({
+        sessionId: sid,
+        revokedNow: false,
+      });
+      expect(await revocationOf(sid)).toEqual(ended);
+      expect(await outside.liveSessions([sid], 3600)).toEqual(new Set());
+      expect(await svc.authenticateSession(g.token, "a")).toEqual({ kind: "refused" });
+      expect(await outside.revoke(uuidv7(), "admin")).toBe(false); // unknown session: no row
+    });
+
+    it("G-1 liveSessions and the sweep: live kept; revoked, idle-expired, absolutely expired and disabled excluded; the sweep closes exactly those", async () => {
+      const svc = service({ sessionIdleSeconds: 2, sessionAbsoluteSeconds: 60 });
+      const brief = service({ sessionIdleSeconds: 1, sessionAbsoluteSeconds: 2 }); // 2 = service minimum
+      const store = new PgIdentityStore(runtime);
+      const [live, idle, revoked, disabled] = [
+        await guest(svc),
+        await guest(svc),
+        await guest(svc),
+        await guest(svc),
+      ];
+      const expired = await guest(brief);
+      const sids = {
+        live: await sessionIdOf(live.playerId),
+        idle: await sessionIdOf(idle.playerId),
+        revoked: await sessionIdOf(revoked.playerId),
+        disabled: await sessionIdOf(disabled.playerId),
+        expired: await sessionIdOf(expired.playerId),
+      };
+      const all = Object.values(sids);
+      expect(await store.liveSessions(all, 2)).toEqual(new Set(all)); // all live at birth
+      const conns = Object.fromEntries(
+        Object.entries(sids).map(([k, sid]) => {
+          const conn = { closeForIdentity: vi.fn() };
+          expect(svc.bindings.bind(sid, conn)).toBe(true);
+          return [k, conn];
+        }),
+      );
+      // Another process revokes one session (no in-memory fan-out here); the database disables a player.
+      expect(await store.revoke(sids.revoked, "admin")).toBe(true);
+      await admin.query("UPDATE players SET status = 'disabled' WHERE id = $1", [
+        disabled.playerId,
+      ]);
+      await sleep(1_300);
+      expect(await svc.authenticateSession(live.token, "a")).toMatchObject({ kind: "ok" }); // activity
+      await sleep(1_300);
+      // Database clock: idle 2.6 s > 2 s, live 1.3 s < 2 s, `expired` past its 2 s absolute limit.
+      expect(await store.liveSessions(all, 2)).toEqual(new Set([sids.live]));
+      expect(await store.liveSessions(all, 3600)).toEqual(new Set([sids.live, sids.idle]));
+      expect(await store.liveSessions([], 2)).toEqual(new Set());
+      expect(await svc.bindings.sweep()).toBe(4);
+      for (const k of ["idle", "revoked", "disabled", "expired"]) {
+        expect([k, conns[k]!.closeForIdentity.mock.calls]).toEqual([k, [[4003, "session ended"]]]);
+      }
+      expect(conns.live!.closeForIdentity).not.toHaveBeenCalled();
+      expect(svc.bindings.connectionCount).toBe(1);
+      // The sweep only reads: nothing was revoked by it.
+      for (const k of ["live", "idle", "disabled", "expired"] as const) {
+        expect([k, await revocationOf(sids[k])]).toEqual([k, UNREVOKED]);
+      }
+    });
+
+    it("G-1 store failure: revoke, revokeByToken and liveSessions reject; a failed sweep closes nothing and is counted", async () => {
+      const dead = db.rolePool(role, { max: 1 });
+      await dead.end();
+      const store = new PgIdentityStore(dead);
+      await expect(store.revoke(uuidv7(), "admin")).rejects.toThrow();
+      await expect(store.revokeByToken(secretDigest(newSecret()), "logout")).rejects.toThrow();
+      await expect(store.liveSessions([uuidv7()], 3600)).rejects.toThrow();
+      const svc = new IdentityService(store);
+      await expect(svc.revokeSession(uuidv7(), "admin")).rejects.toThrow();
+      const conn = { closeForIdentity: vi.fn() };
+      expect(svc.bindings.bind(uuidv7(), conn)).toBe(true);
+      await expect(svc.bindings.sweep()).rejects.toThrow();
+      expect(svc.bindings.sweepFailures).toBe(1);
+      expect(conn.closeForIdentity).not.toHaveBeenCalled();
+      expect(svc.bindings.connectionCount).toBe(1);
+    });
+  },
+);

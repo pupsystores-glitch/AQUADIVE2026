@@ -1,4 +1,6 @@
-// P8-8 runtime identity wiring (main.ts, config.ts parseIdentityConfig, identity-runtime.ts).
+// P8-8 runtime identity wiring (main.ts, config.ts parseIdentityConfig, identity-runtime.ts), with
+// the P8-9 identity runtime adoption (owner decisions O-1 … O-5): the runtime accepts only
+// aquadive_identity, checked R1 (role) → migrations → R2 (exact 0009 privileges).
 //
 // Without PostgreSQL: the configuration rules, the migrations directory, the startup checks
 // against a FAKE pool (the decision logic only: NOT database evidence), the real driver's
@@ -25,6 +27,12 @@ import {
   verifyIdentityDatabase,
 } from "../../src/identity-runtime";
 import { readMigrations } from "../../src/persistence/migrate";
+import {
+  IDENTITY_CONTRACT,
+  IDENTITY_ROLE_SQL,
+  verifyIdentityPrivileges,
+  type IdentityRoleFailure,
+} from "../../src/persistence/roles";
 import { handshake } from "../helpers/client";
 import { decoded, ORIGIN, req, sendResume, tokenOf, withCookie } from "../helpers/identity-app";
 import {
@@ -36,6 +44,23 @@ import {
   type TestDatabase,
 } from "../helpers/pg";
 import { TEST_ORIGIN, testConfig, waitFor } from "../helpers/server";
+
+// startIdentityRuntime creates its own pool: a test may hand it a FAKE pool for the next
+// createPool call only. Every other call (and every other test) gets the real driver's pool.
+const nextPool = vi.hoisted(() => ({ fake: undefined as unknown }));
+vi.mock("../../src/persistence/db", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/persistence/db")>();
+  return {
+    ...real,
+    createPool: (...args: Parameters<typeof real.createPool>) => {
+      const fake = nextPool.fake;
+      nextPool.fake = undefined;
+      return fake === undefined
+        ? real.createPool(...args)
+        : (fake as ReturnType<typeof real.createPool>);
+    },
+  };
+});
 
 const SERVER_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const TSX_CLI = fileURLToPath(new URL("../../node_modules/tsx/dist/cli.mjs", import.meta.url));
@@ -62,39 +87,97 @@ const EXPECTED = readMigrations(MIGRATIONS);
 const appliedRows = (files = EXPECTED) =>
   files.map((m) => ({ version: m.version, sha256: m.sha256 }));
 
-/** A FAKE pool answering the startup queries (not database evidence). */
-function fakePool(answer: {
-  migrations?: () => unknown[];
-  migrationsError?: unknown;
-  elevated?: boolean;
-  forbidden?: string[];
-}) {
+// ── A FAKE catalog: what a correct aquadive_identity login answers (NOT database evidence) ──────
+
+const MIGRATIONS_SQL = "SELECT version, sha256 FROM schema_migrations ORDER BY version";
+type Query = keyof typeof IDENTITY_ROLE_SQL | "migrations";
+const QUERY_OF = new Map<string, Query>([
+  ...(Object.entries(IDENTITY_ROLE_SQL) as [Query, string][]).map(
+    ([name, sql]) => [sql, name] as [string, Query],
+  ),
+  [MIGRATIONS_SQL, "migrations"],
+]);
+
+const ROLE_ROW = Object.freeze({
+  session_role: "aquadive_identity",
+  current_role: "aquadive_identity",
+  elevated: false,
+  inherits: false,
+  memberships: "0",
+  owned: "0",
+  database_create: false,
+  database_temporary: false,
+  schema_create: "0",
+});
+/** "SELECT public.players" / "INSERT public.players.id" → an ACL row of the grants query. */
+const aclRow = (entry: string) => {
+  const [privilege, on] = entry.split(" ") as [string, string];
+  const [schema_name, relation, column_name = null] = on.split(".");
+  return { is_public: false, schema_name, relation, column_name, privilege, grantable: false };
+};
+const GRANT_ROWS = [...IDENTITY_CONTRACT.tables, ...IDENTITY_CONTRACT.columns].map(aclRow);
+const IDENTITY_TABLE = {
+  table_select: true,
+  column_select: true,
+  table_write: false,
+  column_write: true,
+  sequence: false,
+};
+const NOTHING = {
+  table_select: false,
+  column_select: false,
+  table_write: false,
+  column_write: false,
+  sequence: false,
+};
+const EFFECTIVE_ROWS = [
+  { schema_name: "public", relation: "players", ...IDENTITY_TABLE },
+  { schema_name: "public", relation: "sessions", ...IDENTITY_TABLE },
+  { schema_name: "public", relation: "ws_tickets", ...IDENTITY_TABLE },
+  { schema_name: "public", relation: "schema_migrations", ...NOTHING, column_select: true },
+];
+const guardRow = (name: string) => ({
+  schema_name: "public",
+  function_name: name,
+  arguments: "",
+  execute: true,
+  direct_grants: "1",
+  grant_options: "0",
+  public_grants: "0",
+});
+const FUNCTION_ROWS = [
+  "identity_players_guard",
+  "identity_sessions_guard",
+  "identity_tickets_guard",
+].map(guardRow);
+
+type Answer = () => unknown; // the whole result (or a throw), so malformed results can be tested
+/** A FAKE pool answering the startup queries (decision logic only; NOT database evidence). */
+function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
+  const defaults: Record<Query, Answer> = {
+    role: () => ({ rows: [ROLE_ROW] }),
+    migrations: () => ({ rows: appliedRows() }),
+    grants: () => ({ rows: GRANT_ROWS }),
+    effective: () => ({ rows: EFFECTIVE_ROWS }),
+    functions: () => ({ rows: FUNCTION_ROWS }),
+  };
+  const calls: Query[] = [];
   return {
-    query: vi.fn(async (sql: string) => {
-      if (sql.includes("schema_migrations")) {
-        if (answer.migrationsError !== undefined) throw answer.migrationsError;
-        return { rows: answer.migrations?.() ?? appliedRows() };
-      }
-      if (sql.includes("current_user AS role")) {
-        return {
-          rows: [
-            {
-              role: "aquadive_app",
-              elevated: answer.elevated ?? false,
-              owns: 0,
-              schema_create: false,
-              db_create: false,
-            },
-          ],
-        };
-      }
-      if (sql.includes("unnest(ARRAY")) {
-        return { rows: (answer.forbidden ?? []).map((p) => ({ t: "players", priv: p })) };
-      }
-      throw new Error("unexpected query");
+    calls,
+    query: vi.fn(async (sql: string, values?: unknown) => {
+      const name = QUERY_OF.get(sql);
+      if (name === undefined || values !== undefined) throw new Error("unexpected query");
+      calls.push(name);
+      return (answers[name] ?? defaults[name])();
     }),
+    end: vi.fn(async () => undefined),
   };
 }
+const rows = (r: unknown[]) => () => ({ rows: r });
+const role = (patch: Record<string, unknown>) => ({ role: rows([{ ...ROLE_ROW, ...patch }]) });
+
+/** Every startup query, in the required order: R1, migrations, then R2 (three queries). */
+const ALL: Query[] = ["role", "migrations", "grants", "effective", "functions"];
 
 const sqlError = (code: string) => Object.assign(new Error(`driver message ${SECRET}`), { code });
 
@@ -217,38 +300,421 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     return null;
   };
 
-  it("passes with current migrations and a least-privilege role", async () => {
-    expect(await refusal(fakePool({}))).toBeNull();
+  it("passes for aquadive_identity with current migrations and exactly 0009's privileges, in the order R1 → migrations → R2", async () => {
+    const pool = fakePool();
+    expect(await refusal(pool)).toBeNull();
+    expect(pool.calls).toEqual(ALL);
+  });
+
+  // R1: refused before schema_migrations is read (the only query sent is the role query).
+  it.each<[string, Partial<Record<Query, Answer>>, IdentityRoleFailure]>([
+    [
+      "aquadive_app (O-3: no fallback)",
+      role({ session_role: "aquadive_app", current_role: "aquadive_app" }),
+      "unexpected-role",
+    ],
+    [
+      "aquadive_reader",
+      role({ session_role: "aquadive_reader", current_role: "aquadive_reader" }),
+      "unexpected-role",
+    ],
+    [
+      "aquadive_auditor",
+      role({ session_role: "aquadive_auditor", current_role: "aquadive_auditor" }),
+      "unexpected-role",
+    ],
+    [
+      "aquadive_migrator",
+      role({ session_role: "aquadive_migrator", current_role: "aquadive_migrator" }),
+      "unexpected-role",
+    ],
+    [
+      "a superuser login",
+      role({ session_role: "postgres", current_role: "postgres", elevated: true }),
+      "unexpected-role",
+    ],
+    [
+      "SET ROLE into identity (session_user differs)",
+      role({ session_role: "aquadive_app" }),
+      "unexpected-role",
+    ],
+    [
+      "SET ROLE out of identity (current_user differs)",
+      role({ current_role: "aquadive_app" }),
+      "unexpected-role",
+    ],
+    [
+      "a role name differing only in case",
+      role({ session_role: "AQUADIVE_IDENTITY", current_role: "AQUADIVE_IDENTITY" }),
+      "unexpected-role",
+    ],
+    ["elevated attributes", role({ elevated: true }), "elevated"],
+    ["INHERIT", role({ inherits: true }), "inherits"],
+    ["a role membership", role({ memberships: "1" }), "membership"],
+    ["owned objects", role({ owned: "2" }), "owner"],
+    ["CREATE on the database", role({ database_create: true }), "create"],
+    ["TEMPORARY on the database", role({ database_temporary: true }), "create"],
+    ["CREATE on a schema", role({ schema_create: "1" }), "create"],
+    // Missing, malformed or ambiguous catalog results fail closed.
+    ["no pg_roles row", { role: rows([]) }, "unexpected-role"],
+    ["two rows", { role: rows([ROLE_ROW, ROLE_ROW]) }, "unexpected-role"],
+    ["no rows array", { role: () => ({}) }, "unexpected-role"],
+    ["a null result", { role: () => null }, "unexpected-role"],
+    ["a null row", { role: rows([null]) }, "unexpected-role"],
+    ["elevated unknown (NULL)", role({ elevated: null }), "elevated"],
+    ["inherits as text", role({ inherits: "false" }), "inherits"],
+    ["memberships as a number", role({ memberships: 0 }), "membership"],
+    ["ownership missing", role({ owned: undefined }), "owner"],
+    ["TEMPORARY unknown (NULL)", role({ database_temporary: null }), "create"],
+  ])(
+    "R1 refuses %s → role/%s, before reading schema_migrations",
+    async (_name, answers, detail) => {
+      const pool = fakePool(answers);
+      expect(await refusal(pool)).toEqual({ stage: "role", detail });
+      expect(pool.calls).toEqual(["role"]);
+    },
+  );
+
+  // R2: refused after the migrations were found current.
+  const grants = (r: unknown[]) => ({ grants: rows(r) });
+  const effective = (r: unknown[]) => ({ effective: rows(r) });
+  const functions = (r: unknown[]) => ({ functions: rows(r) });
+  const withoutLast = <T>(r: readonly T[]) => r.slice(0, -1);
+  it.each<[string, Partial<Record<Query, Answer>>, IdentityRoleFailure]>([
+    [
+      "SELECT on rounds (an Authority table)",
+      grants([...GRANT_ROWS, aclRow("SELECT public.rounds")]),
+      "grants",
+    ],
+    [
+      "SELECT on a ledger table",
+      grants([...GRANT_ROWS, aclRow("SELECT public.ledger_accounts")]),
+      "grants",
+    ],
+    [
+      "UPDATE (holder) on the lease",
+      grants([...GRANT_ROWS, aclRow("UPDATE public.authority_lease.holder")]),
+      "grants",
+    ],
+    ["DELETE on sessions", grants([...GRANT_ROWS, aclRow("DELETE public.sessions")]), "grants"],
+    ["a missing column grant", grants(withoutLast(GRANT_ROWS)), "grants"],
+    ["a duplicated grant (second grantor)", grants([...GRANT_ROWS, GRANT_ROWS[0]]), "grants"],
+    [
+      "a grant option",
+      grants(GRANT_ROWS.map((g, i) => (i === 0 ? { ...g, grantable: true } : g))),
+      "grants",
+    ],
+    [
+      "a PUBLIC relation grant",
+      grants([...GRANT_ROWS, { ...aclRow("SELECT public.players"), is_public: true }]),
+      "grants",
+    ],
+    [
+      "a direct grant replaced by the same grant to PUBLIC",
+      grants(GRANT_ROWS.map((g, i) => (i === 0 ? { ...g, is_public: true } : g))),
+      "grants",
+    ],
+    [
+      "a PUBLIC grant on a relation outside the contract",
+      grants([...GRANT_ROWS, { ...aclRow("SELECT public.audit_log"), is_public: true }]),
+      "grants",
+    ],
+    [
+      "a grant in another schema",
+      grants(GRANT_ROWS.map((g, i) => (i === 0 ? { ...g, schema_name: "other" } : g))),
+      "grants",
+    ],
+    [
+      "a malformed ACL row",
+      grants(GRANT_ROWS.map((g, i) => (i === 3 ? { ...g, privilege: null } : g))),
+      "grants",
+    ],
+    ["no grants rows array", { grants: () => ({ rows: undefined }) }, "grants"],
+    ["no grants at all", grants([]), "grants"],
+    [
+      "effective SELECT on rounds (via PUBLIC)",
+      effective([
+        ...EFFECTIVE_ROWS,
+        {
+          schema_name: "public",
+          relation: "rounds",
+          ...NOTHING,
+          table_select: true,
+          column_select: true,
+        },
+      ]),
+      "grants",
+    ],
+    [
+      "effective table-level write on players",
+      effective(EFFECTIVE_ROWS.map((e, i) => (i === 0 ? { ...e, table_write: true } : e))),
+      "grants",
+    ],
+    [
+      "effective SELECT on all of schema_migrations",
+      effective(
+        EFFECTIVE_ROWS.map((e) =>
+          e.relation === "schema_migrations" ? { ...e, table_select: true } : e,
+        ),
+      ),
+      "grants",
+    ],
+    [
+      "a sequence privilege",
+      effective([
+        ...EFFECTIVE_ROWS,
+        {
+          schema_name: "public",
+          relation: "ledger_transactions_seq_seq",
+          ...NOTHING,
+          table_select: true,
+          sequence: true,
+        },
+      ]),
+      "grants",
+    ],
+    ["schema_migrations unreadable", effective(withoutLast(EFFECTIVE_ROWS)), "grants"],
+    [
+      "an identity table in another schema",
+      effective(EFFECTIVE_ROWS.map((e, i) => (i === 0 ? { ...e, schema_name: "shadow" } : e))),
+      "grants",
+    ],
+    ["a duplicated relation row", effective([...EFFECTIVE_ROWS, EFFECTIVE_ROWS[0]]), "grants"],
+    [
+      "an unknown (NULL) privilege",
+      effective(EFFECTIVE_ROWS.map((e, i) => (i === 1 ? { ...e, column_write: null } : e))),
+      "grants",
+    ],
+    [
+      "EXECUTE on a lease function",
+      functions([...FUNCTION_ROWS, { ...guardRow("lease_transition_guard") }]),
+      "functions",
+    ],
+    [
+      "EXECUTE on a ledger function via PUBLIC",
+      functions([
+        ...FUNCTION_ROWS,
+        {
+          ...guardRow("ledger_check_transaction"),
+          arguments: "tx bigint",
+          direct_grants: "0",
+          public_grants: "1",
+        },
+      ]),
+      "functions",
+    ],
+    ["a missing identity guard", functions(withoutLast(FUNCTION_ROWS)), "functions"],
+    [
+      "a guard executable by PUBLIC",
+      functions(FUNCTION_ROWS.map((f, i) => (i === 0 ? { ...f, public_grants: "1" } : f))),
+      "functions",
+    ],
+    [
+      "a guard grant option",
+      functions(FUNCTION_ROWS.map((f, i) => (i === 0 ? { ...f, grant_options: "1" } : f))),
+      "functions",
+    ],
+    [
+      "a guard granted twice",
+      functions(FUNCTION_ROWS.map((f, i) => (i === 0 ? { ...f, direct_grants: "2" } : f))),
+      "functions",
+    ],
+    [
+      "a guard listed but not executable",
+      functions(FUNCTION_ROWS.map((f, i) => (i === 2 ? { ...f, execute: false } : f))),
+      "functions",
+    ],
+    [
+      "an overload of a guard",
+      functions([
+        ...FUNCTION_ROWS,
+        { ...guardRow("identity_players_guard"), arguments: "x integer" },
+      ]),
+      "functions",
+    ],
+    [
+      "a malformed function row",
+      functions(FUNCTION_ROWS.map((f, i) => (i === 0 ? { ...f, arguments: null } : f))),
+      "functions",
+    ],
+    ["no functions rows array", { functions: () => ({}) }, "functions"],
+  ])("R2 refuses %s → role/%s, after the migrations", async (_name, answers, detail) => {
+    const pool = fakePool(answers);
+    expect(await refusal(pool)).toEqual({ stage: "role", detail });
+    expect(pool.calls.slice(0, 2)).toEqual(["role", "migrations"]);
+  });
+
+  it("aquadive_app with every one of app's privileges is refused by R1 AND by R2 alone", async () => {
+    // R2 alone (as if R1 were bypassed): app's lease, round and ledger grants exceed the contract.
+    const appGrants = grants([
+      ...GRANT_ROWS,
+      aclRow("SELECT public.authority_lease"),
+      aclRow("UPDATE public.authority_lease.epoch"),
+      aclRow("SELECT public.ledger_accounts"),
+    ]);
+    await expect(verifyIdentityPrivileges(fakePool(appGrants) as never)).rejects.toMatchObject({
+      name: "IdentityRoleError",
+      detail: "grants",
+    });
+    const pool = fakePool({
+      ...role({ session_role: "aquadive_app", current_role: "aquadive_app" }),
+      ...appGrants,
+    });
+    expect(await refusal(pool)).toEqual({ stage: "role", detail: "unexpected-role" });
+    expect(pool.calls).toEqual(["role"]);
   });
 
   it.each([
-    [{ migrationsError: sqlError("42P01") }, { stage: "migrations", detail: "missing" }],
-    [{ migrationsError: sqlError("ECONNREFUSED") }, { stage: "database", detail: "ECONNREFUSED" }],
-    [{ migrationsError: sqlError("28P01") }, { stage: "database", detail: "28P01" }],
-    [{ migrationsError: sqlError("42501") }, { stage: "database", detail: "42501" }],
-    [{ migrationsError: new TypeError(SECRET) }, { stage: "database", detail: "TypeError" }],
     [
-      { migrations: () => appliedRows(EXPECTED.slice(0, 4)) },
+      {
+        migrations: () => {
+          throw sqlError("42P01");
+        },
+      },
+      { stage: "migrations", detail: "missing" },
+    ],
+    [
+      {
+        migrations: () => {
+          throw sqlError("ECONNREFUSED");
+        },
+      },
+      { stage: "database", detail: "ECONNREFUSED" },
+    ],
+    [
+      {
+        migrations: () => {
+          throw sqlError("28P01");
+        },
+      },
+      { stage: "database", detail: "28P01" },
+    ],
+    [
+      {
+        migrations: () => {
+          throw sqlError("42501");
+        },
+      },
+      { stage: "database", detail: "42501" },
+    ],
+    [
+      {
+        migrations: () => {
+          throw new TypeError(SECRET);
+        },
+      },
+      { stage: "database", detail: "TypeError" },
+    ],
+    [
+      { migrations: rows(appliedRows(EXPECTED.slice(0, 4))) },
       { stage: "migrations", detail: "behind" },
     ],
     [
-      { migrations: () => [...appliedRows(), { version: "0009_x", sha256: "0".repeat(64) }] },
+      { migrations: rows(appliedRows(EXPECTED.slice(0, -1))) },
+      { stage: "migrations", detail: "behind" },
+    ],
+    [
+      { migrations: rows([...appliedRows(), { version: "0010_x", sha256: "0".repeat(64) }]) },
       { stage: "migrations", detail: "ahead" },
     ],
     [
-      { migrations: () => appliedRows().map((r) => ({ ...r, sha256: "e".repeat(64) })) },
+      { migrations: rows(appliedRows().map((r) => ({ ...r, sha256: "e".repeat(64) }))) },
       { stage: "migrations", detail: "changed" },
     ],
-    [{ elevated: true }, { stage: "role", detail: "privileged" }],
-    [{ forbidden: ["DELETE"] }, { stage: "role", detail: "privileged" }],
-  ])("refuses %o → %o", async (answer, expected) => {
-    expect(await refusal(fakePool(answer))).toEqual(expected);
+  ] as [Partial<Record<Query, Answer>>, object][])(
+    "migrations refused (%#) → %o, after R1 and before R2",
+    async (answers, expected) => {
+      const pool = fakePool(answers);
+      expect(await refusal(pool)).toEqual(expected);
+      expect(pool.calls).toEqual(["role", "migrations"]);
+    },
+  );
+
+  it.each<[Query, unknown, { stage: string; detail: string }]>([
+    ["role", sqlError("42501"), { stage: "database", detail: "42501" }],
+    ["role", sqlError("ECONNREFUSED"), { stage: "database", detail: "ECONNREFUSED" }],
+    ["role", sqlError("28P01"), { stage: "database", detail: "28P01" }],
+    ["grants", sqlError("57014"), { stage: "database", detail: "57014" }],
+    ["effective", sqlError("ECONNRESET"), { stage: "database", detail: "ECONNRESET" }],
+    ["functions", new RangeError(SECRET), { stage: "database", detail: "RangeError" }],
+    ["functions", SECRET, { stage: "database", detail: "string" }],
+  ])(
+    "a failing %s query is a database failure, never a role verdict (%#)",
+    async (query, error, expected) => {
+      const pool = fakePool({
+        [query]: () => {
+          throw error;
+        },
+      });
+      expect(await refusal(pool)).toEqual(expected);
+      expect(pool.calls.at(-1)).toBe(query);
+    },
+  );
+
+  it("a refusal's message holds only the fixed stage and detail", async () => {
+    const error = await verifyIdentityDatabase(
+      fakePool({
+        role: () => {
+          throw sqlError("28P01");
+        },
+      }) as never,
+      EXPECTED,
+    ).catch((e: unknown) => e);
+    expect((error as Error).message).toBe("identity startup failed: database (28P01)");
+    const roleError = await verifyIdentityDatabase(
+      fakePool(role({ session_role: SECRET, current_role: SECRET })) as never,
+      EXPECTED,
+    ).catch((e: unknown) => e);
+    expect((roleError as Error).message).toBe("identity startup failed: role (unexpected-role)");
+  });
+});
+
+describe("startIdentityRuntime on a FAKE pool (decision logic and pool ownership; NOT database evidence)", () => {
+  const URL_OK = `postgres://aquadive_identity:${SECRET}@127.0.0.1:5432/aquadive`;
+
+  it("a refused check ends the pool once, sends nothing after the refusal and returns no runtime", async () => {
+    for (const [answers, detail] of [
+      [role({ session_role: "aquadive_app", current_role: "aquadive_app" }), "unexpected-role"],
+      [role({ inherits: true }), "inherits"],
+      [{ grants: rows([...GRANT_ROWS, aclRow("SELECT public.rounds")]) }, "grants"],
+      [{ functions: rows([]) }, "functions"],
+    ] as [Partial<Record<Query, Answer>>, string][]) {
+      const pool = fakePool(answers);
+      nextPool.fake = pool;
+      const error = await startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS).catch(
+        (e: unknown) => e,
+      );
+      expect(error).toMatchObject({ name: "IdentityStartupError", stage: "role", detail });
+      expect(String((error as Error).message)).not.toContain(SECRET);
+      expect(pool.end).toHaveBeenCalledTimes(1);
+      const sent = pool.calls.length;
+      await Promise.resolve();
+      expect(pool.calls).toHaveLength(sent); // no sweep or other query was started
+    }
   });
 
-  it("the role is checked only after the migrations are current", async () => {
-    const pool = fakePool({ migrations: () => [], elevated: true });
-    expect(await refusal(pool)).toEqual({ stage: "migrations", detail: "behind" });
-    expect(pool.query).toHaveBeenCalledTimes(1);
+  it("a database failure during a role check also ends the pool", async () => {
+    const pool = fakePool({
+      effective: () => {
+        throw sqlError("ECONNRESET");
+      },
+    });
+    nextPool.fake = pool;
+    await expect(startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS)).rejects.toMatchObject({
+      stage: "database",
+      detail: "ECONNRESET",
+    });
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it("all checks passed: the runtime owns the pool and ends it only on close()", async () => {
+    const pool = fakePool();
+    nextPool.fake = pool;
+    const runtime = await startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS);
+    expect(pool.calls).toEqual(ALL);
+    expect(pool.end).not.toHaveBeenCalled();
+    await runtime.close();
+    expect(pool.end).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -515,8 +981,8 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     return r.rows[0].n as number;
   };
 
-  it("starts as aquadive_app: guest → /ws-ticket → auth.resume, then releases its pool on close", async () => {
-    const runtime = await startIdentityRuntime({ databaseUrl: db.roleUrl("app") });
+  it("starts as aquadive_identity: guest → /ws-ticket → auth.resume, then releases its pool on close", async () => {
+    const runtime = await startIdentityRuntime({ databaseUrl: db.roleUrl("identity") });
     const config = testConfig();
     const logs: string[] = [];
     const { app } = await buildAppWithIdentity(config, runtime, {
@@ -538,15 +1004,20 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     }
     for (let i = 0; i < 30 && (await identityConnections(db.name)) > 0; i += 1) await sleep(100);
     expect(await identityConnections(db.name)).toBe(0);
-    expect(logs.join("\n")).not.toContain(rolePassword("app"));
+    expect(logs.join("\n")).not.toContain(rolePassword("identity"));
   });
 
-  it("refuses a privileged role (superuser, migrator/owner) and leaves no connection open", async () => {
-    for (const url of [db.url, db.roleUrl("migrator")]) {
-      await expect(startIdentityRuntime({ databaseUrl: url })).rejects.toMatchObject({
-        stage: "role",
-        detail: "privileged",
-      });
+  it("O-3: refuses every other login (app, reader, auditor, migrator, superuser) with unexpected-role and leaves no connection open", async () => {
+    for (const url of [
+      db.roleUrl("app"),
+      db.roleUrl("reader"),
+      db.roleUrl("auditor"),
+      db.roleUrl("migrator"),
+      db.url,
+    ]) {
+      const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);
+      expect(error).toMatchObject({ stage: "role", detail: "unexpected-role" });
+      expect(String((error as Error).message)).not.toContain(url);
     }
     for (let i = 0; i < 30 && (await identityConnections(db.name)) > 0; i += 1) await sleep(100);
     expect(await identityConnections(db.name)).toBe(0);
@@ -556,8 +1027,9 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     const bare = await freshDatabase({ migrate: false });
     const changed = await freshDatabase();
     try {
+      // R1 passes on the bare database (the role exists and has CONNECT); the migrations do not.
       await expect(
-        startIdentityRuntime({ databaseUrl: bare.roleUrl("app") }),
+        startIdentityRuntime({ databaseUrl: bare.roleUrl("identity") }),
       ).rejects.toMatchObject({
         stage: "migrations",
         detail: "missing",
@@ -568,11 +1040,57 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
           "0".repeat(64),
         ]);
       await expect(
-        startIdentityRuntime({ databaseUrl: changed.roleUrl("app") }),
+        startIdentityRuntime({ databaseUrl: changed.roleUrl("identity") }),
       ).rejects.toMatchObject({ stage: "migrations", detail: "changed" });
     } finally {
       await bare.drop();
       await changed.drop();
+    }
+  }, 60_000);
+
+  it("R2 refuses a widened or narrowed identity privilege (committed in a throwaway database only)", async () => {
+    // Database-local grants: committing them in a separate fresh database changes no other suite.
+    const widened = await freshDatabase();
+    const owner = widened.pool({ max: 1 });
+    try {
+      for (const [grant, undo, detail] of [
+        [
+          "GRANT SELECT ON rounds TO aquadive_identity",
+          "REVOKE SELECT ON rounds FROM aquadive_identity",
+          "grants",
+        ],
+        [
+          "GRANT SELECT ON ledger_accounts TO PUBLIC",
+          "REVOKE SELECT ON ledger_accounts FROM PUBLIC",
+          "grants",
+        ],
+        [
+          "REVOKE UPDATE (used_at) ON ws_tickets FROM aquadive_identity",
+          "GRANT UPDATE (used_at) ON ws_tickets TO aquadive_identity",
+          "grants",
+        ],
+        [
+          "GRANT EXECUTE ON FUNCTION lease_transition_guard() TO aquadive_identity",
+          "REVOKE EXECUTE ON FUNCTION lease_transition_guard() FROM aquadive_identity",
+          "functions",
+        ],
+      ] as const) {
+        await owner.query(grant);
+        try {
+          await expect(
+            startIdentityRuntime({ databaseUrl: widened.roleUrl("identity") }),
+          ).rejects.toMatchObject({ stage: "role", detail });
+        } finally {
+          await owner.query(undo);
+        }
+      }
+      const runtime = await startIdentityRuntime({ databaseUrl: widened.roleUrl("identity") });
+      await runtime.close(); // every change was undone: the exact contract passes again
+      for (let i = 0; i < 30 && (await identityConnections(widened.name)) > 0; i += 1)
+        await sleep(100);
+      expect(await identityConnections(widened.name)).toBe(0);
+    } finally {
+      await widened.drop();
     }
   }, 60_000);
 });

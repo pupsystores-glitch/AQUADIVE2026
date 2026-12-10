@@ -9,14 +9,15 @@
 //
 // The service and HTTP sections use the in-memory MemoryIdentityStore, which is NOT database
 // evidence: PostgreSQL is not available on this machine. The last section runs the real statement
-// against PostgreSQL as aquadive_app; it is skipped without AQUADIVE_PG_TEST_URL and reported as
-// skipped.
+// against PostgreSQL, once as aquadive_app and once as aquadive_identity (P8-9 G-1); it is skipped
+// without AQUADIVE_PG_TEST_URL and reported as skipped.
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { SESSION_COOKIE } from "../../src/identity/cookie";
 import { IdentityService, type IdentityOptions } from "../../src/identity/service";
 import { newSecret, secretDigest } from "../../src/identity/tokens";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
+import { ROLES, verifyIdentityPrivileges, verifyIdentityRole } from "../../src/persistence/roles";
 import {
   ORIGIN,
   req,
@@ -304,14 +305,44 @@ describe("S-3 POST /auth/logout over HTTP (real app on loopback, in-memory store
   });
 });
 
-describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
+// P8-9 G-1: every PostgreSQL case runs twice, once per runtime login: aquadive_app (the
+// compatibility path it always ran on) and aquadive_identity (the role the identity runtime adopts,
+// migration 0009). Each pass connects AS that login (test/helpers/pg.ts rolePool: the role's own
+// URL and password, never the superuser with SET ROLE) and refuses to run if the backend's
+// session_user / current_user is anything else. The identity pass also runs the production
+// verifier (R1 + R2) on its pool, so it can only pass with the exact 0009 identity grants. Smaller
+// pools for identity: its test connection limit is 64 (test/helpers/pg.ts), app's 180.
+type RuntimeLogin = "app" | "identity";
+const RUNTIME_LOGINS: [login: string, role: RuntimeLogin][] = [
+  [ROLES.app, "app"],
+  [ROLES.identity, "identity"],
+];
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
+
+/** Fails unless `pool` is a real, non-superuser login as `role` (no SET ROLE, no fallback). */
+async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
+  const who = await pool.query(
+    `SELECT session_user::text AS session_user, current_user::text AS current_user, r.rolsuper
+       FROM pg_roles r WHERE r.rolname = session_user`,
+  );
+  expect(who.rows).toEqual([
+    { session_user: ROLES[role], current_user: ROLES[role], rolsuper: false },
+  ]);
+  if (role === "identity") {
+    await verifyIdentityRole(pool);
+    await verifyIdentityPrivileges(pool);
+  }
+}
+
+describePg.each(RUNTIME_LOGINS)("S-3 logout against PostgreSQL (%s)", (_login, role) => {
   let db: TestDatabase;
-  let appPool: Pool;
+  let runtime: Pool; // the login under test: aquadive_app or aquadive_identity
   let admin: Pool;
   beforeAll(async () => {
     db = await freshDatabase();
-    appPool = db.rolePool("app", { max: 12 });
+    runtime = db.rolePool(role, { max: POOL_MAX[role] });
     admin = db.pool({ max: 2 });
+    await assertRealLogin(runtime, role);
   }, 60_000);
   afterAll(async () => {
     await db?.drop();
@@ -329,7 +360,7 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
     ).rows[0] as { seen: string; at: string | null; revoked_reason: string | null };
 
   it("revokeByToken: revokes once (the S-2 guard admits only the database time), last_seen_at untouched; again → already revoked; unknown → null", async () => {
-    const store = new PgIdentityStore(appPool);
+    const store = new PgIdentityStore(runtime);
     const g = await guest(new IdentityService(store, LOOSE));
     const sid = await sessionIdOf(g.playerId);
     const before = await rowOf(sid);
@@ -351,10 +382,10 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
   });
 
   it("concurrent revocations of one session from two processes: exactly one revokes (repeated 5×)", async () => {
-    const svc = new IdentityService(new PgIdentityStore(appPool), LOOSE);
+    const svc = new IdentityService(new PgIdentityStore(runtime), LOOSE);
     const stores = [
-      new PgIdentityStore(appPool),
-      new PgIdentityStore(db.rolePool("app", { max: 6 })),
+      new PgIdentityStore(runtime),
+      new PgIdentityStore(db.rolePool(role, { max: 6 })),
     ];
     for (let round = 0; round < 5; round++) {
       const g = await guest(svc);
@@ -374,7 +405,7 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
   });
 
   it("an idle session (1 s, database clock) is revoked too, without being touched", async () => {
-    const svc = new IdentityService(new PgIdentityStore(appPool), {
+    const svc = new IdentityService(new PgIdentityStore(runtime), {
       ...LOOSE,
       sessionIdleSeconds: 1,
       sessionAbsoluteSeconds: 60,
@@ -388,7 +419,7 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
   });
 
   it("HTTP: a locked-out address logs out for real (204 only after the database revoked)", async () => {
-    const app = await startIdentityApp(new PgIdentityStore(appPool), {
+    const app = await startIdentityApp(new PgIdentityStore(runtime), {
       ...LOOSE,
       failuresPerAddress: { max: 3, windowMs: 60_000 },
     });
@@ -410,7 +441,7 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
   });
 
   it("database failure: logout rejects in the service and answers 503 with the cookie kept", async () => {
-    const dead = db.rolePool("app", { max: 1 });
+    const dead = db.rolePool(role, { max: 1 });
     await dead.end();
     const svc = new IdentityService(new PgIdentityStore(dead));
     await expect(svc.logout(cookie(newSecret()), ADDR)).rejects.toThrow();
@@ -419,6 +450,77 @@ describePg("S-3 logout against PostgreSQL (aquadive_app)", () => {
       const r = await req(app.port, "POST", "/auth/logout", withCookie(newSecret()));
       expect([r.status, r.json()]).toEqual([503, { error: "unavailable" }]);
       expect(r.headers["set-cookie"]).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  // P8-9 G-1 additions (both logins).
+
+  it("revokeByToken in a transaction: a rollback leaves the session live; a refused reason (23514) changes nothing; the committed revocation is final", async () => {
+    const svc = new IdentityService(new PgIdentityStore(runtime), LOOSE);
+    const g = await guest(svc);
+    const sid = await sessionIdOf(g.playerId);
+    const before = await rowOf(sid);
+    const c = await runtime.connect();
+    try {
+      await c.query("BEGIN");
+      const inTx = new PgIdentityStore(c as unknown as Pool); // revokeByToken only calls query()
+      expect(await inTx.revokeByToken(secretDigest(g.token), "logout")).toEqual({
+        sessionId: sid,
+        revokedNow: true,
+      });
+      expect(
+        (await c.query("SELECT revoked_reason FROM sessions WHERE id = $1", [sid])).rows,
+      ).toEqual([{ revoked_reason: "logout" }]);
+      await c.query("ROLLBACK");
+    } finally {
+      c.release();
+    }
+    expect(await rowOf(sid)).toEqual(before); // nothing committed
+    expect(await svc.authenticateSession(g.token, ADDR)).toMatchObject({ kind: "ok" });
+    const live = await rowOf(sid);
+    // A reason outside the 0005 CHECK: the statement fails as a whole (23514), nothing is revoked.
+    await expect(
+      new PgIdentityStore(runtime).revokeByToken(secretDigest(g.token), "bogus" as "logout"),
+    ).rejects.toMatchObject({ code: "23514" });
+    expect(await rowOf(sid)).toEqual(live);
+    expect(await svc.logout(cookie(g.token), ADDR)).toEqual({ kind: "ended", revoked: true });
+    const ended = await rowOf(sid);
+    expect([ended.at !== null, ended.revoked_reason]).toEqual([true, "logout"]);
+    // The login under test cannot reverse or rewrite it (0005 guard, AQ020)…
+    for (const sql of [
+      "UPDATE sessions SET revoked_at = NULL, revoked_reason = NULL WHERE id = $1",
+      "UPDATE sessions SET revoked_reason = 'admin' WHERE id = $1",
+    ]) {
+      await expect(runtime.query(sql, [sid]), sql).rejects.toMatchObject({ code: "AQ020" });
+    }
+    // …nor delete it (no DELETE grant, 42501).
+    await expect(runtime.query("DELETE FROM sessions WHERE id = $1", [sid])).rejects.toMatchObject({
+      code: "42501",
+    });
+    expect(await rowOf(sid)).toEqual(ended);
+    expect(await svc.authenticateSession(g.token, ADDR)).toEqual({ kind: "refused" });
+  });
+
+  it("HTTP: after logout the cookie is refused (401) on /auth/session and /ws-ticket; a second logout is 204 and changes nothing", async () => {
+    const app = await startIdentityApp(new PgIdentityStore(runtime), LOOSE);
+    try {
+      const g = await app.guest();
+      const sid = await sessionIdOf(g.playerId);
+      expect((await req(app.port, "GET", "/auth/session", withCookie(g.token, {}))).status).toBe(
+        200,
+      );
+      expect((await req(app.port, "POST", "/auth/logout", withCookie(g.token))).status).toBe(204);
+      const ended = await rowOf(sid);
+      expect([ended.at !== null, ended.revoked_reason]).toEqual([true, "logout"]);
+      expect((await req(app.port, "GET", "/auth/session", withCookie(g.token, {}))).status).toBe(
+        401,
+      );
+      expect((await req(app.port, "POST", "/ws-ticket", withCookie(g.token))).status).toBe(401);
+      expect((await req(app.port, "POST", "/auth/logout", withCookie(g.token))).status).toBe(204);
+      expect(await rowOf(sid)).toEqual(ended); // one-way: the first revocation stands
+      expect(app.logs.join("\n").match(/session revoked: logout/g)).toHaveLength(1);
     } finally {
       await app.close();
     }

@@ -17,10 +17,15 @@ import { readMigrations } from "../../src/persistence/migrate";
 import {
   assertLeastPrivilege,
   bootstrapRoles,
+  type CatalogQueryable,
   CONNECTION_LIMIT,
+  IDENTITY_CONTRACT,
+  IDENTITY_ROLE_SQL,
   prepareDatabase,
   ROLES,
   type RoleKey,
+  verifyIdentityPrivileges,
+  verifyIdentityRole,
 } from "../../src/persistence/roles";
 import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../helpers/pg";
 
@@ -103,6 +108,40 @@ describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database 
       "REVOKE ALL ON DATABASE aqd_t_000000000000 FROM PUBLIC",
       "GRANT CONNECT ON DATABASE aqd_t_000000000000 TO aquadive_migrator, aquadive_app, aquadive_reader, aquadive_identity, aquadive_auditor",
     ]);
+  });
+});
+
+describe("P8-9 identity runtime role contract (static: the committed migration 0009, NOT database evidence)", () => {
+  const sql = readFileSync(join(MIGRATIONS, `${VERSION}.sql`), "utf8").replace(/\r\n/g, "\n");
+
+  it("IDENTITY_CONTRACT is exactly 0009's self-check lists for aquadive_identity and its GRANT EXECUTE", () => {
+    const entries = [...sql.matchAll(/'aquadive_identity (\w+) (public\.[\w.]+)'/g)].map(
+      (m) => `${m[1]} ${m[2]}`,
+    );
+    const tables = entries.filter((e) => e.split(".").length === 2);
+    const columns = entries.filter((e) => e.split(".").length === 3);
+    expect(tables.length + columns.length).toBe(entries.length);
+    expect([...IDENTITY_CONTRACT.tables].sort()).toEqual([...tables].sort());
+    expect([...IDENTITY_CONTRACT.columns].sort()).toEqual([...columns].sort());
+    expect(IDENTITY_CONTRACT.tables).toHaveLength(3);
+    expect(IDENTITY_CONTRACT.columns).toHaveLength(15);
+    const execute = /GRANT EXECUTE ON FUNCTION ([^;]+?)\s+TO aquadive_identity;/.exec(sql);
+    const functions = (execute?.[1] ?? "").split(",").map((f) => `public.${f.trim()}`);
+    expect([...IDENTITY_CONTRACT.functions].sort()).toEqual(functions.sort());
+    expect(Object.isFrozen(IDENTITY_CONTRACT.columns)).toBe(true);
+  });
+
+  it("the check SQL is fixed, catalog-only text: no parameter, no write, no role switch", () => {
+    for (const [name, text] of Object.entries(IDENTITY_ROLE_SQL)) {
+      expect(text.trimStart().startsWith("SELECT"), name).toBe(true);
+      expect(text, name).not.toMatch(/\$\d/);
+      expect(text, name).not.toMatch(
+        /\b(INSERT|UPDATE|DELETE|TRUNCATE|GRANT|REVOKE|SET|CREATE|ALTER|DROP)\s+(INTO|ROLE|TABLE|ON|FROM)\b/,
+      );
+      expect(text, name).not.toMatch(/aquadive_/); // the role is current_user; the name is compared in code
+    }
+    // has_*_privilege without a role argument: always the connected role.
+    expect(IDENTITY_ROLE_SQL.effective).not.toMatch(/has_\w+_privilege\(\s*r\./);
   });
 });
 
@@ -429,4 +468,114 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
     }
     expect((await assertLeastPrivilege(identity)).role).toBe("aquadive_identity");
   });
+
+  it("identity runtime R1 + R2 pass for the real aquadive_identity login and refuse every other login", async () => {
+    const identity = db.rolePool("identity", { max: 1 });
+    await verifyIdentityRole(identity);
+    await verifyIdentityPrivileges(identity);
+    for (const key of ["app", "reader", "auditor", "migrator"] as const) {
+      await expect(verifyIdentityRole(db.rolePool(key, { max: 1 })), key).rejects.toMatchObject({
+        name: "IdentityRoleError",
+        detail: "unexpected-role",
+      });
+    }
+    await expect(verifyIdentityRole(admin)).rejects.toMatchObject({ detail: "unexpected-role" });
+    // R2 alone also refuses aquadive_app: its Authority, lease and ledger grants exceed 0009's.
+    await expect(verifyIdentityPrivileges(db.rolePool("app", { max: 1 }))).rejects.toMatchObject({
+      detail: "grants",
+    });
+  });
+
+  /**
+   * Runs `ddl` as the administrator, then the check as aquadive_identity (SET LOCAL ROLE) in the
+   * same transaction, which is rolled back: cluster-wide changes are never visible to other suites.
+   */
+  async function asIdentityAfter(
+    ddl: string,
+    check: (c: CatalogQueryable) => Promise<void>,
+  ): Promise<string> {
+    const c = await admin.connect();
+    try {
+      await c.query("BEGIN");
+      if (ddl !== "") await c.query(ddl);
+      await c.query("SET LOCAL ROLE aquadive_identity");
+      return await check(c).then(
+        () => "ok",
+        (e: unknown) => (e as { detail?: string }).detail ?? `error:${sqlState(e) ?? "none"}`,
+      );
+    } finally {
+      await c.query("ROLLBACK").catch(() => undefined);
+      c.release();
+    }
+  }
+  /**
+   * Under SET ROLE session_user is the administrator, which R1 refuses first (unexpected-role).
+   * To reach R1's later checks on the REAL catalog row, this adapter replaces only session_role,
+   * and only after checking that current_role is aquadive_identity.
+   */
+  const asLogin = (c: CatalogQueryable): CatalogQueryable => ({
+    async query(text) {
+      const r = await c.query(text);
+      if (text !== IDENTITY_ROLE_SQL.role) return r;
+      const [row] = r.rows as Record<string, unknown>[];
+      expect(row?.current_role).toBe("aquadive_identity");
+      return { rows: [{ ...row, session_role: row?.current_role }] };
+    },
+  });
+
+  it("R1 on the real catalog: SET ROLE is refused; each widened role attribute, membership, ownership or CREATE is detected (rolled back)", async () => {
+    expect(await asIdentityAfter("", verifyIdentityRole)).toBe("unexpected-role");
+    expect(await asIdentityAfter("", (c) => verifyIdentityRole(asLogin(c)))).toBe("ok");
+    for (const [ddl, detail] of [
+      ["ALTER ROLE aquadive_identity CREATEDB", "elevated"],
+      ["ALTER ROLE aquadive_identity BYPASSRLS", "elevated"],
+      ["ALTER ROLE aquadive_identity INHERIT", "inherits"],
+      ["GRANT aquadive_reader TO aquadive_identity", "membership"],
+      ["GRANT aquadive_identity TO aquadive_app", "membership"],
+      ["ALTER FUNCTION aquadive_assert(boolean, text, text) OWNER TO aquadive_identity", "owner"],
+      ["ALTER TABLE ledger_currencies OWNER TO aquadive_identity", "owner"],
+      [`GRANT CREATE ON DATABASE ${db.name} TO aquadive_identity`, "create"],
+      [`GRANT TEMPORARY ON DATABASE ${db.name} TO aquadive_identity`, "create"],
+      ["GRANT CREATE ON SCHEMA public TO aquadive_identity", "create"],
+    ] as const) {
+      expect(await asIdentityAfter(ddl, (c) => verifyIdentityRole(asLogin(c))), ddl).toBe(detail);
+    }
+  });
+
+  it("R2 on the real catalog: exact 0009 privileges pass; every widened, narrowed or PUBLIC variant is refused (rolled back)", async () => {
+    expect(await asIdentityAfter("", verifyIdentityPrivileges)).toBe("ok");
+    for (const [ddl, detail] of [
+      ["GRANT SELECT ON rounds TO aquadive_identity", "grants"],
+      ["GRANT SELECT (holder) ON authority_lease TO aquadive_identity", "grants"],
+      ["GRANT UPDATE (expires_at) ON authority_lease TO aquadive_identity", "grants"],
+      ["GRANT SELECT ON ledger_accounts TO aquadive_identity", "grants"],
+      ["GRANT INSERT ON audit_log TO aquadive_identity", "grants"],
+      ["GRANT DELETE ON sessions TO aquadive_identity", "grants"],
+      ["GRANT TRUNCATE ON ws_tickets TO aquadive_identity", "grants"],
+      ["GRANT SELECT ON schema_migrations TO aquadive_identity", "grants"],
+      ["GRANT SELECT ON sessions TO aquadive_identity WITH GRANT OPTION", "grants"],
+      ["REVOKE UPDATE (used_at) ON ws_tickets FROM aquadive_identity", "grants"],
+      ["REVOKE SELECT (sha256) ON schema_migrations FROM aquadive_identity", "grants"],
+      ["GRANT SELECT ON players TO PUBLIC", "grants"],
+      ["GRANT SELECT ON ledger_entries TO PUBLIC", "grants"],
+      ["GRANT UPDATE (holder) ON authority_lease TO PUBLIC", "grants"],
+      [
+        "CREATE SEQUENCE aqd_t_identity_seq; GRANT USAGE ON SEQUENCE aqd_t_identity_seq TO aquadive_identity",
+        "grants",
+      ],
+      ["GRANT EXECUTE ON FUNCTION lease_transition_guard() TO aquadive_identity", "functions"],
+      ["GRANT EXECUTE ON FUNCTION ledger_check_transaction(bigint) TO PUBLIC", "functions"],
+      ["GRANT EXECUTE ON FUNCTION identity_players_guard() TO PUBLIC", "functions"],
+      [
+        "GRANT EXECUTE ON FUNCTION identity_players_guard() TO aquadive_identity WITH GRANT OPTION",
+        "functions",
+      ],
+      ["REVOKE EXECUTE ON FUNCTION identity_tickets_guard() FROM aquadive_identity", "functions"],
+      // A new function keeps PostgreSQL's default PUBLIC EXECUTE.
+      ["CREATE FUNCTION aqd_t_identity_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'", "functions"],
+    ] as const) {
+      expect(await asIdentityAfter(ddl, verifyIdentityPrivileges), ddl).toBe(detail);
+    }
+    expect(await asIdentityAfter("", verifyIdentityPrivileges)).toBe("ok"); // all rolled back
+  }, 60_000);
 });

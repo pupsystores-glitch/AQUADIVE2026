@@ -6,13 +6,22 @@
 //   database-url  the URL must pass persistence/db.ts (postgres://, loopback host, no host
 //                 override, not NODE_ENV=production);
 //   database      the database answers (bounded by the pool's 5 s connect and statement timeouts);
+// then, on the database, in this order (P8-9 identity runtime adoption, owner decisions O-1 … O-5):
+//   role (R1)     the connection IS aquadive_identity (session_user and current_user), unelevated,
+//                 NOINHERIT, without any role membership, owning nothing, and without CREATE or
+//                 TEMPORARY (persistence/roles.ts `verifyIdentityRole`). Checked before
+//                 schema_migrations is read. There is no fallback: aquadive_app, the reader, the
+//                 auditor, the migrator and a superuser are all refused (unexpected-role);
 //   migrations    schema_migrations holds exactly the server's migration files, by version AND
 //                 checksum (the P8-7 readiness rule): never migrated, behind, ahead or changed is
 //                 refused. Migrations are never applied here: the runtime role cannot, and the
 //                 migrator role stays an operator step;
-//   role          the connection is the least-privilege runtime role (persistence/roles.ts
-//                 `assertLeastPrivilege`, as the Authority checks its own): the 0005 column grants
-//                 only bind a role without owner, superuser, DELETE, TRUNCATE or DDL rights.
+//   role (R2)     the role's privileges are exactly migration 0009's identity grants: tables,
+//                 columns, EXECUTE on the three identity guards; no other relation, function,
+//                 grant option or PUBLIC grant (`verifyIdentityPrivileges`).
+// A role failure carries a fixed detail: unexpected-role, elevated, inherits, membership, owner,
+// create, grants or functions. The roles are checked once, at startup (O-6: no re-check per
+// connection). `assertLeastPrivilege` stays the Authority's check and is not used here.
 // The identity rules themselves (sessions, tickets, limits, logout, sweep) are IdentityService
 // and PgIdentityStore unchanged.
 //
@@ -30,7 +39,12 @@ import { IdentityService } from "./identity/service";
 import { createPool, PersistenceError, sqlState } from "./persistence/db";
 import { PgIdentityStore } from "./persistence/identity-store";
 import { readMigrations, type MigrationFile } from "./persistence/migrate";
-import { assertLeastPrivilege } from "./persistence/roles";
+import {
+  IdentityRoleError,
+  verifyIdentityPrivileges,
+  verifyIdentityRole,
+  type CatalogQueryable,
+} from "./persistence/roles";
 
 type Pool = ReturnType<typeof createPool>;
 
@@ -103,11 +117,23 @@ export function migrationState(
   return applied.length === expected.length ? "current" : "behind";
 }
 
-/** The startup checks (see the file comment); throws IdentityStartupError. */
+/** A role check: its refusal is stage `role`; any other failure is a database failure. */
+async function roleCheck(check: Promise<void>): Promise<void> {
+  try {
+    await check;
+  } catch (error) {
+    if (error instanceof IdentityRoleError) throw new IdentityStartupError("role", error.detail);
+    throw new IdentityStartupError("database", failureDetail(error));
+  }
+}
+
+/** The startup checks R1 → migrations → R2 (see the file comment); throws IdentityStartupError. */
 export async function verifyIdentityDatabase(
   pool: Pick<Pool, "query">,
   expected: readonly Pick<MigrationFile, "version" | "sha256">[],
 ): Promise<void> {
+  const db: CatalogQueryable = pool;
+  await roleCheck(verifyIdentityRole(db));
   let applied: { version: string; sha256: string }[];
   try {
     const r = await pool.query("SELECT version, sha256 FROM schema_migrations ORDER BY version");
@@ -119,14 +145,7 @@ export async function verifyIdentityDatabase(
   }
   const state = migrationState(expected, applied);
   if (state !== "current") throw new IdentityStartupError("migrations", state);
-  try {
-    await assertLeastPrivilege(pool as Pool);
-  } catch (error) {
-    if (error instanceof PersistenceError && error.code === "privileged-role") {
-      throw new IdentityStartupError("role", "privileged");
-    }
-    throw new IdentityStartupError("database", failureDetail(error));
-  }
+  await roleCheck(verifyIdentityPrivileges(db));
 }
 
 /** The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool`. */

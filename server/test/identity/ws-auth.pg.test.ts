@@ -3,14 +3,17 @@
 //
 // The same flows as ws-auth.test.ts, but every decision (single use, expiry, revocation, disabled
 // player, idle) is made by the PostgreSQL statements of src/persistence/identity-store.ts under the
-// least-privilege role aquadive_app. "Another process" = a second IdentityService with its own pool
-// on the same database (it shares no memory with the app's bindings).
+// least-privilege runtime login: the suite runs once as aquadive_app (its original title, unchanged)
+// and once as aquadive_identity (migration 0009, P8-9 G-1). "Another process" = a second
+// IdentityService with its own pool on the same database (it shares no memory with the app's
+// bindings).
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { CLOSE } from "../../src/gateway/close-codes";
 import { IdentityService, type IdentityOptions } from "../../src/identity/service";
 import { newSecret } from "../../src/identity/tokens";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
+import { ROLES, verifyIdentityPrivileges, verifyIdentityRole } from "../../src/persistence/roles";
 import type { TestClient } from "../helpers/client";
 import {
   closedWithin,
@@ -27,11 +30,15 @@ import { waitFor } from "../helpers/server";
 
 let db: TestDatabase;
 let admin: Pool;
+let role: RuntimeLogin; // the login under test, set by the running suite
 const running: IdentityApp[] = [];
 const clients: TestClient[] = [];
 
 async function start(options: IdentityOptions = {}) {
-  const app = await startIdentityApp(new PgIdentityStore(db.rolePool("app", { max: 12 })), options);
+  const app = await startIdentityApp(
+    new PgIdentityStore(db.rolePool(role, { max: POOL_MAX[role] })),
+    options,
+  );
   running.push(app);
   return app;
 }
@@ -54,10 +61,39 @@ const sessionIdOf = async (playerId: string) =>
   (await admin.query("SELECT id FROM sessions WHERE player_id = $1", [playerId])).rows[0]
     .id as string;
 
-describePg("P8-8 WebSocket authentication (PostgreSQL)", () => {
+// P8-9 G-1: each pass connects AS its login (test/helpers/pg.ts rolePool: the role's own URL and
+// password, never the superuser with SET ROLE) and refuses to run unless the backend's
+// session_user and current_user are that role; the identity pass also runs the production verifier
+// (R1 + R2), so it passes only with the exact 0009 identity grants. Identity pools are smaller: its
+// test connection limit is 64 (test/helpers/pg.ts), app's 180.
+type RuntimeLogin = "app" | "identity";
+const RUNTIME_LOGINS: [label: string, role: RuntimeLogin][] = [
+  ["", "app"],
+  [", aquadive_identity login", "identity"],
+];
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
+
+/** Fails unless `pool` is a real, non-superuser login as `login` (no SET ROLE, no fallback). */
+async function assertRealLogin(pool: Pool, login: RuntimeLogin) {
+  const who = await pool.query(
+    `SELECT session_user::text AS session_user, current_user::text AS current_user, r.rolsuper
+       FROM pg_roles r WHERE r.rolname = session_user`,
+  );
+  expect(who.rows).toEqual([
+    { session_user: ROLES[login], current_user: ROLES[login], rolsuper: false },
+  ]);
+  if (login === "identity") {
+    await verifyIdentityRole(pool);
+    await verifyIdentityPrivileges(pool);
+  }
+}
+
+describePg.each(RUNTIME_LOGINS)("P8-8 WebSocket authentication (PostgreSQL%s)", (_label, login) => {
   beforeAll(async () => {
+    role = login;
     db = await freshDatabase();
     admin = db.pool({ max: 2 });
+    await assertRealLogin(db.rolePool(role, { max: 1 }), role);
   }, 60_000);
   afterEach(async () => {
     for (const c of clients.splice(0)) c.close();
@@ -120,7 +156,7 @@ describePg("P8-8 WebSocket authentication (PostgreSQL)", () => {
 
   it("revoked by ANOTHER process: the sweep closes the socket with 4003 in < 1 s (5 trials)", async () => {
     const app = await start();
-    const other = new IdentityService(new PgIdentityStore(db.rolePool("app", { max: 2 })));
+    const other = new IdentityService(new PgIdentityStore(db.rolePool(role, { max: 2 })));
     const worst: number[] = [];
     for (let i = 0; i < 5; i++) {
       const a = await authenticated(app);
@@ -199,5 +235,45 @@ describePg("P8-8 WebSocket authentication (PostgreSQL)", () => {
     const logs = app.logs.join("\n");
     expect(logs).not.toContain(a.ticket);
     expect(logs).not.toContain(a.token);
+  });
+
+  // P8-9 G-1 additions (both logins).
+
+  it("G-1 logout on ANOTHER app instance (revokeByToken there): this instance's sweep closes the socket with 4003 in < 1 s; the session is revoked once", async () => {
+    const [a1, a2] = [await start(), await start()];
+    const a = await authenticated(a1);
+    expect(a.ok).toMatchObject({ t: "auth.ok", p: { playerId: a.playerId } });
+    const sid = await sessionIdOf(a.playerId);
+    const t0 = performance.now();
+    expect((await req(a2.port, "POST", "/auth/logout", withCookie(a.token))).status).toBe(204);
+    expect(await closedWithin(a.client, 1_000)).toMatchObject({ code: 4003 });
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    const row = await admin.query(
+      "SELECT revoked_at IS NOT NULL AS revoked, revoked_reason FROM sessions WHERE id = $1",
+      [sid],
+    );
+    expect(row.rows).toEqual([{ revoked: true, revoked_reason: "logout" }]);
+    // Both instances now refuse the cookie; a second logout on the first changes nothing.
+    for (const app of [a1, a2]) {
+      expect((await req(app.port, "POST", "/ws-ticket", withCookie(a.token))).status).toBe(401);
+    }
+    expect((await req(a1.port, "POST", "/auth/logout", withCookie(a.token))).status).toBe(204);
+    expect(
+      (await admin.query("SELECT revoked_reason FROM sessions WHERE id = $1", [sid])).rows,
+    ).toEqual([{ revoked_reason: "logout" }]);
+    await waitFor(() => a1.gateway.authenticatedCount() === 0);
+  });
+
+  it("G-1 absolute expiry (2 s, database clock) without any revocation: the sweep closes the socket with 4003; the row stays unrevoked", async () => {
+    const app = await start({ sessionIdleSeconds: 2, sessionAbsoluteSeconds: 2 });
+    const a = await authenticated(app);
+    expect(a.ok).toMatchObject({ t: "auth.ok" });
+    expect(await closedWithin(a.client, 4_000)).toMatchObject({ code: 4003 });
+    const row = await admin.query(
+      "SELECT revoked_at, revoked_reason, expires_at <= now() AS expired FROM sessions s JOIN players p ON p.id = s.player_id WHERE p.id = $1",
+      [a.playerId],
+    );
+    expect(row.rows).toEqual([{ revoked_at: null, revoked_reason: null, expired: true }]);
+    expect((await req(app.port, "POST", "/ws-ticket", withCookie(a.token))).status).toBe(401);
   });
 });
