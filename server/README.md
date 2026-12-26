@@ -879,6 +879,8 @@ Owner authorization "P8-9 — Identity Runtime Adoption Stage A" with decisions 
 
 > **Status update (2026-12-27).** The contract migration named below exists: migration 0010 (§33) revokes the 0005 identity grants from `aquadive_app`. The statements below that `aquadive_app` keeps those grants, and that rollback is a code revert, hold only for a database at 0009. Password rotation, O-6, O-9 and Linux qualification remain open.
 
+> **Status update (2026-12-27, D-O9-4).** Startup now has a further check, **R3**, after R2: the advisory-lock hardening of the database (§34.15). A database that was not prepared is refused.
+
 - **Only `aquadive_identity` (O-1, O-3).** When `AQUADIVE_IDENTITY_ENABLED=true`, `AQUADIVE_IDENTITY_DATABASE_URL` must log in as `aquadive_identity`. There is no fallback and no new variable: `aquadive_app`, `aquadive_reader`, `aquadive_auditor`, `aquadive_migrator` and a superuser are all refused at startup. Operators who ran identity as `aquadive_app` must switch the URL's login (credentials are the operator's; none is created, printed or rotated here). `aquadive_app` keeps all of its 0005 identity grants until a separately authorized contract migration; rollback is a code revert.
 - **Startup order (O-2):** `migrations-directory` → `database-url` → **R1** (role) → `migrations` → **R2** (role). R1 runs before `schema_migrations` is read. The two checks are new functions in `persistence/roles.ts`; `assertLeastPrivilege` and `privilegeReport` (the Authority's check, also used by `dev/authority-pg-dev.cjs`) are unchanged and no longer used by the identity runtime.
 - **R1 `verifyIdentityRole`:** `session_user = current_user = aquadive_identity`; not SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; NOINHERIT; no `pg_auth_members` row in either direction (no inherited privilege, no SET ROLE path); owns nothing (`pg_shdepend` cluster-wide, plus `pg_class`, `pg_namespace`, `pg_proc` and `pg_database`); no CREATE or TEMPORARY on the database and no CREATE on any schema.
@@ -1035,6 +1037,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 ## 34. P8-9 O-9 advisory-lock security: decision record (owner decisions 2026-12-27; documentation only)
 
 > **Update (2026-12-27): Option B Stage A is implemented (§34.13) and its Stage B Windows PostgreSQL qualification PASSED (§34.14).** §34.1 – §34.12 are otherwise kept as recorded at decision time. O-9 stays OPEN.
+>
+> **Update (2026-12-27): D-O9-4 startup enforcement is implemented and passed its Windows PostgreSQL qualification (§34.15).** Statements in §34.2 – §34.14 that no runtime path checks these privileges, or that D-O9-4 is not designed or not authorized, are superseded.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1271,3 +1275,90 @@ Verification is by catalog queries, single bounded lock attempts and refusal tes
 - `p89-o9-option-b-stage-b-confirm` (focused tests repeated, 30/30): `b8346188c9f16274425eac5844801aa294b7fa24ee6ce8b13503f0f0d5aac526`
 
 **Next proposed task:** the design of startup enforcement (D-O9-4, §34.8), which needs its own authorization.
+
+### 34.15 D-O9-4 startup enforcement: Stage A and Windows Stage B (2026-12-27)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED.** Windows development evidence only: not Linux qualification and not production readiness. Nothing is operationally activated. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `4474cb4`; not pushed at the time of writing.
+
+**Approved architecture.** `verifyAdvisoryPrivileges(db, role)` in `src/persistence/roles.ts` sends one fixed, read-only catalog query and compares the answer with the exact §34.13 policy. A missing grant is refused as well as an extra one. It never takes a lock and never repairs anything. The owner's scope decisions (2026-12-27):
+
+- The migrator is checked by the caller of `migrate()`, not inside `migrate()`.
+- A re-check after the lease is acquired, or while running, belongs to O-6.
+- CONNECT to other databases belongs to D-O9-3. Large-object locks belong to D-O9-5.
+
+**Startup order.** Each step runs only if the one before it passed.
+
+| Path                                                      | Order                                                                                                                                                                       |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity runtime (`src/identity-runtime.ts`)              | `migrations-directory` → `database-url` → R1 (role) → `migrations` → R2 (identity grants) → **R3 (advisory check as `aquadive_identity`)** → listen                         |
+| Authority harness (`dev/authority-pg-dev.cjs`)            | `assertLeastPrivilege` on the data pool → **advisory check as `aquadive_app` on the lease pool, then on the data pool** → **migrations current** → listen (standby) → lease |
+| Migration step (`--migrate 1`), before the Authority path | **Advisory check as `aquadive_migrator`** on the migration pool → `migrate()` on the same pool → pool ended                                                                 |
+
+**Migration enforcement.**
+
+- An unhardened database, or a login other than `aquadive_migrator`, is refused before any migration is applied.
+- New: the Authority harness refuses to start unless the applied migrations are exactly the expected files. The details are `behind`, `ahead`, `changed` and `missing` (never migrated). Before, this showed only in readiness.
+- `migrate()` itself does not check. Any other caller must call `verifyAdvisoryPrivileges` first.
+
+**Refusal and cleanup (fail closed).**
+
+| Stage        | Detail                                                                                                                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `role`       | `unexpected-role`, `elevated`, `inherits`, `membership`, `advisory-inventory`, `advisory-excess`, `advisory-missing`; also `privileged-role` (Authority) and the R1 / R2 details (identity, §31) |
+| `migrations` | `behind`, `ahead`, `changed`, `missing`                                                                                                                                                          |
+| `database`   | The SQLSTATE, Node error code or error name of a check that could not be performed                                                                                                               |
+
+- The Authority harness ends its open pools, prints one JSON line (`startup refused`, stage, detail) and exits with code 2. It does not listen and does not touch the lease.
+- The identity runtime ends its pool and throws `IdentityStartupError`; the server does not listen.
+- No message carries a URL, password or driver text. There is no bypass flag.
+
+**Preparing existing databases (required).** A database that was never hardened used to start; it is now refused with `role` / `advisory-excess`. This applies to every existing, new, cloned or restored database:
+
+1. Build this code (`npm run build`).
+2. As a superuser, run `dev/pg-roles-dev.cjs --database <name>`, one database at a time (known `prepareSchema` defect, §34.14). It also sets the five role passwords to the values in its environment.
+3. For the Authority harness, apply pending migrations with `--migrate 1`.
+
+Removing the hardening alone now stops startup: roll back privileges and enforcement together (§34.10).
+
+**Results.**
+
+| Run                                                                     | Passed | Failed | Skipped         |
+| ----------------------------------------------------------------------- | ------ | ------ | --------------- |
+| Stage A, no database                                                    | 186    | 0      | 29 (PostgreSQL) |
+| Stage B focused: `runtime` 127, `security-roles` 70, `authority-e2e` 18 | 215    | 0      | 0               |
+| Stage B regression: `test/persistence` and `test/identity`, 21 files    | 502    | 0      | 0               |
+
+The 215 focused tests are included in the 502: those three files ran twice, so the totals must not be added. The 29 cases skipped in Stage A ran and passed in Stage B. There were no retries, and no source or test file changed during Stage B.
+
+**Verified on real PostgreSQL.**
+
+- Each of the five real logins passes as itself and is refused as any other role.
+- Extra, missing or grantable privileges, unexpected functions, memberships and role attributes are refused. These variants ran in rolled-back transactions through `SET LOCAL ROLE`, with the login name substituted.
+- The identity runtime, the Authority harness and `--migrate 1` refuse an unhardened database, and start after `prepareSchema`.
+- The harness refuses a wrong role and a database that is behind. The lease row and audit count stay unchanged.
+
+**Limits of the evidence.**
+
+- **Fake driver only (not database evidence):** in the harness, the complete order of checks, that pools are ended, that nothing listens, and that no secret is printed; the harness refusals `changed`, `missing`, `advisory-missing`, `advisory-inventory` and `database`; for `--migrate 1`, a wrong login and a failing check.
+- **Not tested in the harness:** the `ahead` refusal. The shared `migrationState` function that decides it is tested through the identity runtime.
+- **Initial lease state only:** the real-PostgreSQL harness refusals used a lease row that was never acquired (epoch 0, no holder). Refusal while another Authority holds the lease was not tested.
+- **Not run:** ledger suites, fence races, dump and restore, Linux.
+
+**PostgreSQL log finding: expected, caused by a test.** The server log has one `FATAL: terminating connection due to idle-in-transaction timeout` (02:11:57.399, `aquadive_app`).
+
+- It matches `test/persistence/lease.test.ts`, "a paused authority's open transaction is aborted by the server; the standby takes over". That test sets an 800 ms limit and then pauses for 2.5 s inside a transaction, to prove that the server aborts it.
+- The session was cut 828 ms after it connected, in the test's own database and during that test. The pool default is 2 s, so a default pool could not have been cut that early. The test passed: the write was refused and the standby took over.
+- The same message is in the logs of earlier qualifications, before D-O9-4. The test, `lease.ts` and `db.ts` are unchanged by it.
+- **Uncertainty:** the server log does not name the test. The match rests on timing, database, role and the unusual limit; it was not reproduced separately.
+
+**Still open before O-9 can close.**
+
+- **O-6:** the check runs once, at startup. A privilege changed afterwards is not noticed.
+- **D-O9-3:** only the connected database is checked. Every role can still take advisory locks in an unprepared database that it can connect to, such as `postgres`.
+- **D-O9-5:** closing evidence, large-object locks, and the decision on what `aquadive_app` and the migrator keep.
+- **Option C:** not reviewed and not authorized. Until then a compromised `aquadive_app` credential can still cause both harms of §34.1.
+- Dump and restore qualification, and Linux qualification: pending.
+
+**Evidence**, outside the repository: `p89-d-o9-4-stage-b`, 31 manifest entries, SHA-256 of `SHA256SUMS` `880fc8275f41acb5adce57744a31689807823d7daff0c52cb1c5f7d7149c7ea3`.
+
+**Next proposed task:** the D-O9-3 database isolation design, read-only. It needs its own authorization.

@@ -10,7 +10,11 @@
 //   1. connect as the least-privilege runtime role (AQUADIVE_DATABASE_URL = aquadive_app, loopback
 //      only; a superuser, owner or role with delete / truncate / DDL rights is REFUSED, exit 2);
 //      optionally apply migrations first as aquadive_migrator (--migrate 1 with
-//      AQUADIVE_MIGRATION_DATABASE_URL); roles: dev/pg-roles-dev.cjs;
+//      AQUADIVE_MIGRATION_DATABASE_URL); roles: dev/pg-roles-dev.cjs. Also REFUSED, exit 2, before
+//      anything listens or the lease is touched (P8-9 O-9, D-O9-4): any role but aquadive_app, a
+//      database whose advisory-lock functions are not hardened exactly (persistence/roles.ts
+//      `verifyAdvisoryPrivileges`; --migrate 1 checks aquadive_migrator the same way before it
+//      migrates), and migrations that are not current. A refusal prints a fixed stage and detail;
 //   2. STANDBY: listen (GET /health/ready → 200 {"status":"standby"}), poll the lease every
 //      --poll-ms until acquired (prints {"standby":true,…} once). A lease that was not released is
 //      taken only after it was seen unchanged for a full TTL (persistence/lease.ts);
@@ -64,6 +68,13 @@ const HOST = "127.0.0.1";
 
 function fail(msg) {
   process.stderr.write(`${JSON.stringify({ level: "fatal", msg })}\n`);
+  process.exit(2);
+}
+/** A refused startup check: a fixed stage and a value-free detail, exit 2. */
+function refuse(stage, detail) {
+  process.stderr.write(
+    `${JSON.stringify({ level: "fatal", msg: "startup refused", stage, detail })}\n`,
+  );
   process.exit(2);
 }
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
@@ -130,23 +141,39 @@ async function main() {
   const { AuthorityRelay } = p("authority/launcher.js");
   const { SpectateBroadcaster } = p("gateway/spectate/broadcaster.js");
   const { registerSpectateRoutes } = p("gateway/spectate/route.js");
-  const { createPool } = p("persistence/db.js");
+  const { failureDetail, migrationState } = p("identity-runtime.js");
+  const { createPool, sqlState } = p("persistence/db.js");
   const { migrate, readMigrations } = p("persistence/migrate.js");
   const { LeaseKeeper, newHolderId } = p("persistence/lease.js");
   const { RoundStore } = p("persistence/round-store.js");
   const { FencedRoundSource } = p("persistence/fenced-source.js");
   const { PublicationGate } = p("persistence/publication-gate.js");
   const { latestRounds } = p("persistence/history.js");
-  const { assertLeastPrivilege } = p("persistence/roles.js");
+  const { AdvisoryPrivilegeError, assertLeastPrivilege, verifyAdvisoryPrivileges } =
+    p("persistence/roles.js");
   const { PersistenceReadiness } = p("persistence/readiness.js");
   const { renderMetrics } = p("persistence/metrics.js");
   const { DrainController } = p("persistence/drain.js");
 
   const migrations = join(__dirname, "..", "migrations");
+  const expected = readMigrations(migrations);
+  // Runs a startup check. If it fails: ends `pools`, then refuses the start (never returns).
+  const checked = async (pools, check) => {
+    try {
+      return await check();
+    } catch (error) {
+      await Promise.allSettled(pools.map((pool) => pool.end()));
+      if (error instanceof AdvisoryPrivilegeError) refuse("role", error.detail);
+      if (error?.code === "privileged-role") refuse("role", "privileged-role");
+      refuse("database", failureDetail(error));
+    }
+  };
   if (args.migrate) {
     const migUrl = process.env.AQUADIVE_MIGRATION_DATABASE_URL;
     if (!migUrl) fail("--migrate 1 needs AQUADIVE_MIGRATION_DATABASE_URL (aquadive_migrator)");
     const mp = createPool(migUrl, { max: 1, applicationName: "aquadive-migrate" });
+    // The same pool (one connection) then runs the migrations.
+    await checked([mp], () => verifyAdvisoryPrivileges(mp, "migrator"));
     try {
       await migrate(mp, migrations);
     } finally {
@@ -157,11 +184,23 @@ async function main() {
   const holder = newHolderId();
   const leasePool = createPool(url, { max: 2, applicationName: "aquadive-lease" });
   const dataPool = createPool(url, { max: 4, applicationName: "aquadive-data" });
-  try {
+  const pools = [leasePool, dataPool];
+  await checked(pools, async () => {
     await assertLeastPrivilege(dataPool);
-  } catch (error) {
-    await Promise.all([leasePool.end(), dataPool.end()]).catch(() => undefined);
-    fail(error?.code === "privileged-role" ? error.message : "database check failed");
+    for (const pool of pools) await verifyAdvisoryPrivileges(pool, "app");
+  });
+  const schema = await checked(pools, async () => {
+    try {
+      const r = await dataPool.query("SELECT version, sha256 FROM schema_migrations");
+      return migrationState(expected, r.rows);
+    } catch (error) {
+      if (sqlState(error) === "42P01") return "missing"; // never migrated
+      throw error;
+    }
+  });
+  if (schema !== "current") {
+    await Promise.allSettled(pools.map((pool) => pool.end()));
+    refuse("migrations", schema);
   }
 
   let relay = null;
@@ -241,7 +280,7 @@ async function main() {
       void end(5, `self-fenced: ${why}`);
     },
   });
-  const probe = new PersistenceReadiness(dataPool, lease, readMigrations(migrations));
+  const probe = new PersistenceReadiness(dataPool, lease, expected);
 
   // Planned stop: drain when this process is the publishing authority, else stop at once.
   // Idempotent: a repeated request during a drain changes nothing (OD-18.10).

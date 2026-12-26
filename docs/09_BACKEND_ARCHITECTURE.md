@@ -2900,7 +2900,7 @@ The failure records are kept.
 
 ## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
 
-**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 57.1 Decision register
 
@@ -2940,6 +2940,8 @@ The failure records are kept.
 
 ### 57.5 Option B Stage B: Windows PostgreSQL qualification (2026-12-27)
 
+> Kept as recorded. Startup enforcement (D-O9-4), listed as outstanding below, has since been implemented and qualified on Windows (§57.6).
+
 - **Result: PASSED on Windows (PostgreSQL 16.16).** Focused tests 30 passed, 0 failed; regression 786 passed, 0 failed, 5 skipped (the fence races); fence races 5/5 twice, run separately from an external test copy in which only the pinned cluster identifier was changed. Not Linux qualification and not production readiness.
 - **Correction:** the first focused attempt was 29/30 because of a test defect, a connection pool of one. Only the test changed (maximum 2), not `roles.ts`.
 - **Privileges:** the policy of §57.4 holds effectively and in live calls; all other calls by the five roles are refused (`42501`).
@@ -2948,5 +2950,20 @@ The failure records are kept.
 - **Remaining exposure:** databases that were not prepared, such as `postgres`, still let PUBLIC execute all 21 functions.
 - **Outstanding:** database isolation (D-O9-3), startup enforcement (D-O9-4), drift detection (O-6), dump and restore qualification, the decision on the remaining app and migrator capability (with the Option C review), the closing evidence for lock-table exhaustion, and Linux qualification. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 - **Next proposed task:** the D-O9-4 design; it needs its own authorization. Details and evidence: `server/README.md` §34.14.
+
+### 57.6 D-O9-4 startup enforcement: Stage A and Windows Stage B (2026-12-27)
+
+- **Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED.** Committed locally on top of `4474cb4`, not pushed at the time of writing. Not Linux qualification and not production readiness.
+- **Architecture:** `verifyAdvisoryPrivileges` (`server/src/persistence/roles.ts`) compares the connected login and database with the exact §57.4 policy, using one read-only catalog query. Missing and extra privileges are both refused.
+- **Identity order:** migrations directory → database URL → R1 role → migrations → R2 identity grants → **R3 advisory check** → listen.
+- **Authority harness order:** least privilege → **advisory check on the lease pool, then the data pool** → **migrations current** → listen (standby) → lease.
+- **Migrations:** `--migrate 1` checks `aquadive_migrator` before `migrate()`. The check is in the caller, not in `migrate()`. The harness now refuses migrations that are behind, ahead, changed or missing.
+- **Fail closed:** a refusal, or a check that cannot be performed, ends the pools before anything listens or the lease is touched. The harness exits with code 2. Output is a fixed stage and a value-free detail; there is no bypass.
+- **Existing databases** must be prepared by a superuser with `pg-roles-dev.cjs`, one at a time, or they are refused. Privileges and enforcement must be rolled back together.
+- **Results:** Stage A 186 passed, 0 failed, 29 PostgreSQL skipped. Stage B focused 215 passed, 0 failed, 0 skipped. Stage B regression 502 passed, 0 failed, 0 skipped; it includes the focused tests.
+- **Evidence limits:** several harness properties (complete order, pool cleanup, no listen, no secret in output) and the wrong-login migrator refusal were tested with a fake driver only. The real-PostgreSQL harness refusals used an initial lease row (epoch 0, no holder).
+- **PostgreSQL log finding:** one idle-in-transaction `FATAL` is classified as an expected, test-induced disconnect (`lease.test.ts`, the paused-authority test). The match rests on timing, database, role and the test's 800 ms limit; the log does not name the test.
+- **Still open:** drift after startup (O-6), database isolation (D-O9-3), closure evidence and remaining app and migrator capability (D-O9-5), the Option C review, dump and restore, and Linux qualification. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Next proposed task:** the D-O9-3 design; it needs its own authorization. Details and evidence: `server/README.md` §34.15.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

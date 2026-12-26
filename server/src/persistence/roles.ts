@@ -19,7 +19,9 @@
 //
 // The Authority checks its own connection with `assertLeastPrivilege` before it acquires the
 // lease, and refuses to run (fail closed) as a superuser, as an owner of the schema's tables, or
-// with any privilege to delete, truncate or change the schema.
+// with any privilege to delete, truncate or change the schema. The identity runtime, the Authority
+// harness and its migration step also check the advisory-lock hardening of their database before
+// they use it (`verifyAdvisoryPrivileges`, D-O9-4, at the end of this file).
 //
 // Passwords travel in DDL (`CREATE ROLE … PASSWORD`; DDL takes no parameters): they are quoted
 // with the driver's literal escaping, and PostgreSQL stores them as SCRAM verifiers. A server that
@@ -345,9 +347,9 @@ export async function assertLeastPrivilege(pool: Pool): Promise<PrivilegeReport>
 // belong to (fail closed). A query that fails is rethrown unchanged: the caller classifies it as a
 // database failure. Catalog formats are PostgreSQL 16 behaviour and qualified only by the
 // PostgreSQL tests. NOT checked here (separately gated): a re-check per connection or while the
-// runtime runs (O-6); advisory-function privileges (O-9: hardened by prepareSchema, not checked
-// at startup); large objects, types, languages, foreign data,
-// and grants in other databases of the cluster.
+// runtime runs (O-6); advisory-function privileges through PUBLIC (O-9: `verifyAdvisoryPrivileges`
+// below, the runtime's R3); large objects, types, languages, foreign data, and grants in other
+// databases of the cluster.
 
 /** The fixed, value-free reasons `verifyIdentityRole` / `verifyIdentityPrivileges` refuse a role. */
 export type IdentityRoleFailure =
@@ -614,4 +616,94 @@ export async function verifyIdentityPrivileges(db: CatalogQueryable): Promise<vo
   if (!sameEntries(executable, IDENTITY_CONTRACT.functions)) {
     throw new IdentityRoleError("functions");
   }
+}
+
+// ── Startup check of the advisory-lock hardening (P8-9 O-9, D-O9-4) ───────────────────────────────
+//
+// `verifyAdvisoryPrivileges` checks, read-only, that the connection is the expected one of the five
+// roles and that the database it is connected to is hardened exactly as ADVISORY_HARDENING_SQL
+// leaves it. Exact in both directions: a missing grant refuses as well. In this order:
+//   session_user = current_user = the role                                  → unexpected-role
+//   not SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS           → elevated
+//   NOINHERIT                                                               → inherits
+//   no role membership in either direction                                  → membership
+//   the advisory functions are exactly ADVISORY_FUNCTIONS, each once, all built in, and every
+//   privilege value is known                                                → advisory-inventory
+//   PUBLIC executes none; the role, itself or through any role it can reach (a database owner is
+//   implicitly a member of pg_database_owner), executes nothing beyond ADVISORY_ALLOWED and holds
+//   no grant option                                                         → advisory-excess
+//   a role of ADVISORY_ALLOWED executes its function                        → advisory-missing
+// A query that fails is rethrown unchanged: the caller reports it as a database failure, never as a
+// verdict about the role. One check at startup, of this database only: no re-check while running
+// (O-6) and nothing about other databases (D-O9-3).
+
+/** The fixed, value-free reasons `verifyAdvisoryPrivileges` refuses a connection. */
+export type AdvisoryPrivilegeFailure =
+  | "unexpected-role"
+  | "elevated"
+  | "inherits"
+  | "membership"
+  | "advisory-inventory"
+  | "advisory-excess"
+  | "advisory-missing";
+
+export class AdvisoryPrivilegeError extends Error {
+  constructor(readonly detail: AdvisoryPrivilegeFailure) {
+    super(`database role or advisory privileges refused: ${detail}`);
+    this.name = "AdvisoryPrivilegeError";
+  }
+}
+
+const reaches = (privilege: string) => `EXISTS (SELECT 1 FROM pg_catalog.pg_roles held
+         WHERE pg_catalog.pg_has_role(r.oid, held.oid, 'MEMBER')
+           AND pg_catalog.has_function_privilege(held.oid, a.oid, '${privilege}'))`;
+
+/** One row per advisory function (one row with a NULL signature if there is none). */
+export const ADVISORY_CHECK_SQL = `SELECT session_user::text AS session_role, current_user::text AS current_role,
+       r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS elevated,
+       r.rolinherit AS inherits,
+       (SELECT count(*) FROM pg_catalog.pg_auth_members m
+         WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships,
+       a.signature::text AS signature,
+       a.oid < 16384::oid AND l.lanname = 'internal' AS built_in,
+       pg_catalog.has_function_privilege('public', a.oid, 'EXECUTE') AS public_execute,
+       ${reaches("EXECUTE")} AS execute,
+       ${reaches("EXECUTE WITH GRANT OPTION")} AS grant_option
+  FROM pg_catalog.pg_roles r
+  LEFT JOIN (${ADVISORY_PROCS}) a ON true
+  LEFT JOIN pg_catalog.pg_language l ON l.oid = a.prolang
+ WHERE r.rolname = current_user`;
+
+/** Refuses (AdvisoryPrivilegeError) unless `db` is `key`'s own login on a hardened database. */
+export async function verifyAdvisoryPrivileges(db: CatalogQueryable, key: RoleKey): Promise<void> {
+  if (!Object.hasOwn(ROLES, key)) throw new RangeError("role key");
+  const role = ROLES[key];
+  const rows = rowsOf(await db.query(ADVISORY_CHECK_SQL));
+  if (rows === null || rows.length === 0) throw new AdvisoryPrivilegeError("advisory-inventory");
+  const refuseIf = (detail: AdvisoryPrivilegeFailure, bad: (row: Row) => boolean) => {
+    if (rows.some(bad)) throw new AdvisoryPrivilegeError(detail);
+  };
+  refuseIf("unexpected-role", (r) => r.session_role !== role || r.current_role !== role);
+  refuseIf("elevated", (r) => r.elevated !== false);
+  refuseIf("inherits", (r) => r.inherits !== false);
+  refuseIf("membership", (r) => r.memberships !== "0");
+  refuseIf(
+    "advisory-inventory",
+    (r) =>
+      !isText(r.signature) ||
+      r.built_in !== true ||
+      [r.public_execute, r.execute, r.grant_option].some((v) => typeof v !== "boolean"),
+  );
+  const signatures = rows.map((r) => r.signature as string);
+  if (!sameEntries(signatures, ADVISORY_FUNCTIONS)) {
+    throw new AdvisoryPrivilegeError("advisory-inventory");
+  }
+  const keeps = (ADVISORY_ALLOWED.roles as readonly string[]).includes(role);
+  const allowed = (r: Row) => keeps && r.signature === ADVISORY_ALLOWED.signature;
+  refuseIf(
+    "advisory-excess",
+    (r) =>
+      r.public_execute === true || r.grant_option === true || (r.execute === true && !allowed(r)),
+  );
+  refuseIf("advisory-missing", (r) => allowed(r) && r.execute !== true);
 }

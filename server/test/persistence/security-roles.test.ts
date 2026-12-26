@@ -21,8 +21,10 @@ import { PgIdentityStore } from "../../src/persistence/identity-store";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
 import {
   ADVISORY_ALLOWED,
+  ADVISORY_CHECK_SQL,
   ADVISORY_FUNCTIONS,
   ADVISORY_HARDENING_SQL,
+  type AdvisoryPrivilegeFailure,
   assertLeastPrivilege,
   bootstrapRoles,
   type CatalogQueryable,
@@ -33,6 +35,7 @@ import {
   prepareSchema,
   ROLES,
   type RoleKey,
+  verifyAdvisoryPrivileges,
   verifyIdentityPrivileges,
   verifyIdentityRole,
 } from "../../src/persistence/roles";
@@ -176,6 +179,153 @@ describe("O-9 advisory-lock hardening (static and scripted administrator, NOT da
       "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint)\n    TO aquadive_app, aquadive_migrator;",
     ]);
     expect(sql).not.toMatch(/\bCASCADE\b|\bON DATABASE\b|\bALL FUNCTIONS\b/);
+  });
+});
+
+describe("verifyAdvisoryPrivileges (D-O9-4; scripted catalog rows, NOT database evidence)", () => {
+  type CheckRow = Record<string, unknown>;
+  /** What the check reads as `key`'s own login on a hardened database. */
+  const hardened = (key: RoleKey): CheckRow[] =>
+    ADVISORY_FUNCTIONS.map((signature) => ({
+      session_role: ROLES[key],
+      current_role: ROLES[key],
+      elevated: false,
+      inherits: false,
+      memberships: "0",
+      signature,
+      built_in: true,
+      public_execute: false,
+      execute: (key === "app" || key === "migrator") && signature === ADVISORY_ALLOWED.signature,
+      grant_option: false,
+    }));
+  const verdict = async (result: unknown, key: RoleKey = "app") => {
+    const sent: unknown[][] = [];
+    const db = {
+      query: async (...args: unknown[]) => {
+        sent.push(args);
+        return result as { rows: unknown[] };
+      },
+    };
+    const outcome = await verifyAdvisoryPrivileges(db, key).then(
+      () => "ok",
+      (e: unknown) => {
+        const { name, detail, message } = e as { name: string; detail: string; message: string };
+        expect(name).toBe("AdvisoryPrivilegeError");
+        expect(message).toBe(`database role or advisory privileges refused: ${detail}`);
+        return detail;
+      },
+    );
+    expect(sent).toEqual([[ADVISORY_CHECK_SQL]]); // one fixed query, no parameters
+    return outcome;
+  };
+  const all = (patch: CheckRow, key: RoleKey = "app") => ({
+    rows: hardened(key).map((r) => ({ ...r, ...patch })),
+  });
+  /** Changes only the row of `signature`. */
+  const at = (signature: string, patch: CheckRow, key: RoleKey = "app") => ({
+    rows: hardened(key).map((r) => (r.signature === signature ? { ...r, ...patch } : r)),
+  });
+  const ALLOWED = ADVISORY_ALLOWED.signature;
+  const OTHER = "pg_advisory_lock(bigint)";
+
+  it("each of the five roles passes with exactly its own policy, in any row order", async () => {
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      expect([key, await verdict({ rows: hardened(key) }, key)]).toEqual([key, "ok"]);
+      expect(await verdict({ rows: hardened(key).reverse() }, key)).toBe("ok");
+    }
+  });
+
+  it("no role passes as another, whatever its privileges", async () => {
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      for (const other of (Object.keys(ROLES) as RoleKey[]).filter((k) => k !== key)) {
+        expect(await verdict({ rows: hardened(other) }, key)).toBe("unexpected-role");
+      }
+    }
+  });
+
+  it.each<[string, unknown, AdvisoryPrivilegeFailure]>([
+    ["another session_user", all({ session_role: "postgres" }), "unexpected-role"],
+    ["another current_user", all({ current_role: "postgres" }), "unexpected-role"],
+    ["an unknown role (NULL)", all({ session_role: null }), "unexpected-role"],
+    ["one row of another role", at(OTHER, { current_role: "aquadive_reader" }), "unexpected-role"],
+    ["elevated attributes", all({ elevated: true }), "elevated"],
+    ["elevated unknown (NULL)", all({ elevated: null }), "elevated"],
+    ["INHERIT", all({ inherits: true }), "inherits"],
+    ["inherits as text", all({ inherits: "false" }), "inherits"],
+    ["a membership", all({ memberships: "1" }), "membership"],
+    ["memberships as a number", all({ memberships: 0 }), "membership"],
+    ["memberships missing", all({ memberships: undefined }), "membership"],
+    ["no rows", { rows: [] }, "advisory-inventory"],
+    ["a null result", null, "advisory-inventory"],
+    ["no rows array", {}, "advisory-inventory"],
+    ["a null row", { rows: [null] }, "advisory-inventory"],
+    [
+      "no advisory function at all (NULL signature)",
+      { rows: [{ ...hardened("app")[0], signature: null, built_in: null }] },
+      "advisory-inventory",
+    ],
+    ["a missing function", { rows: hardened("app").slice(1) }, "advisory-inventory"],
+    [
+      "the allowed function missing from the inventory",
+      { rows: hardened("app").filter((r) => r.signature !== ALLOWED) },
+      "advisory-inventory",
+    ],
+    [
+      "a duplicated function",
+      { rows: [...hardened("app"), hardened("app")[0]] },
+      "advisory-inventory",
+    ],
+    [
+      "a duplicate in place of another function",
+      { rows: [...hardened("app").slice(1), hardened("app")[1]] },
+      "advisory-inventory",
+    ],
+    [
+      "an additional function",
+      { rows: [...hardened("app"), { ...hardened("app")[0], signature: "pg_advisory_x()" }] },
+      "advisory-inventory",
+    ],
+    ["a function that is not built in", at(OTHER, { built_in: false }), "advisory-inventory"],
+    ["built_in unknown (NULL)", at(OTHER, { built_in: null }), "advisory-inventory"],
+    ["PUBLIC access unknown (NULL)", at(OTHER, { public_execute: null }), "advisory-inventory"],
+    ["EXECUTE as text", at(OTHER, { execute: "f" }), "advisory-inventory"],
+    ["EXECUTE unknown on the allowed one", at(ALLOWED, { execute: null }), "advisory-inventory"],
+    ["grant option missing", at(OTHER, { grant_option: undefined }), "advisory-inventory"],
+    ["never hardened", all({ public_execute: true, execute: true }), "advisory-excess"],
+    ["PUBLIC on the allowed function", at(ALLOWED, { public_execute: true }), "advisory-excess"],
+    ["another function", at(OTHER, { execute: true }), "advisory-excess"],
+    ["a grant option on the allowed one", at(ALLOWED, { grant_option: true }), "advisory-excess"],
+    ["the allowed function not granted", at(ALLOWED, { execute: false }), "advisory-missing"],
+  ])("app: refuses %s", async (_name, result, detail) => {
+    expect(await verdict(result)).toBe(detail);
+  });
+
+  it("migrator must keep xact_lock(bigint); identity, reader and auditor must not have it", async () => {
+    expect(await verdict(at(ALLOWED, { execute: false }, "migrator"), "migrator")).toBe(
+      "advisory-missing",
+    );
+    for (const key of ["identity", "reader", "auditor"] as const) {
+      expect(await verdict(at(ALLOWED, { execute: true }, key), key)).toBe("advisory-excess");
+    }
+  });
+
+  it("a failing query is rethrown unchanged (the caller classifies it); an unknown role key is refused unasked", async () => {
+    const failure = new Error("driver failure");
+    const db = { query: () => Promise.reject(failure) };
+    await expect(verifyAdvisoryPrivileges(db, "app")).rejects.toBe(failure);
+    const never = { query: () => Promise.reject(new Error("must not be asked")) };
+    for (const key of ["postgres", "toString", undefined]) {
+      await expect(verifyAdvisoryPrivileges(never, key as never)).rejects.toThrow("role key");
+    }
+  });
+
+  it("the check SQL is one fixed, read-only catalog query: no parameter, no write, no lock call, no role name", () => {
+    expect(ADVISORY_CHECK_SQL.startsWith("SELECT ")).toBe(true);
+    expect(ADVISORY_CHECK_SQL).not.toMatch(/;|\$\d|aquadive_/);
+    expect(ADVISORY_CHECK_SQL).not.toMatch(
+      /\b(INSERT|UPDATE|DELETE|TRUNCATE|GRANT|REVOKE|SET|CREATE|ALTER|DROP)\s+(INTO|ROLE|TABLE|ON|FROM)\b/,
+    );
+    expect(ADVISORY_CHECK_SQL).not.toMatch(/advisory\w*\(/);
   });
 });
 
@@ -1129,6 +1279,121 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
       }
     } finally {
       await own.drop();
+    }
+  }, 60_000);
+
+  // ── verifyAdvisoryPrivileges (D-O9-4) on the real catalog ─────────────────────────────────────
+  const CHECKED = ["identity", "app", "migrator"] as const;
+  const detailOf = (p: Promise<unknown>) =>
+    p.then(
+      () => "ok",
+      (e: unknown) => (e as { detail?: string }).detail ?? `error:${sqlState(e) ?? "none"}`,
+    );
+  /**
+   * The check as `key` (SET LOCAL ROLE) after the administrator's `ddl`, rolled back. Only
+   * session_role is replaced (it is the administrator), after current_role was checked.
+   */
+  async function verdictAfter(ddl: string, key: RoleKey, asLogin = true): Promise<string> {
+    const c = await admin.connect();
+    try {
+      await c.query("BEGIN");
+      if (ddl !== "") await c.query(ddl);
+      await c.query(`SET LOCAL ROLE ${ROLES[key]}`);
+      const login: CatalogQueryable = {
+        async query(text) {
+          const r = await c.query(text);
+          return {
+            rows: (r.rows as Record<string, unknown>[]).map((row) => {
+              expect(row.current_role).toBe(ROLES[key]);
+              return { ...row, session_role: row.current_role };
+            }),
+          };
+        },
+      };
+      return await detailOf(verifyAdvisoryPrivileges(asLogin ? login : c, key));
+    } finally {
+      await c.query("ROLLBACK").catch(() => undefined);
+      c.release();
+    }
+  }
+
+  it("startup check: the five real logins pass as themselves; every other login and SET ROLE are refused", async () => {
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      const pool = db.rolePool(key, { max: 1 });
+      for (const as of Object.keys(ROLES) as RoleKey[]) {
+        const want = as === key ? "ok" : "unexpected-role";
+        expect([key, as, await detailOf(verifyAdvisoryPrivileges(pool, as))]).toEqual([
+          key,
+          as,
+          want,
+        ]);
+      }
+    }
+    for (const key of CHECKED) {
+      expect(await detailOf(verifyAdvisoryPrivileges(admin, key))).toBe("unexpected-role");
+      expect(await verdictAfter("", key, false)).toBe("unexpected-role");
+      expect(await verdictAfter("", key)).toBe("ok");
+    }
+  }, 60_000);
+
+  it("startup check: refused on a database that is not hardened, passes after prepareSchema", async () => {
+    const own = await freshDatabase({ migrate: false });
+    try {
+      const owner = own.pool({ max: 1 });
+      const every = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
+      const verdicts = () =>
+        Promise.all(
+          CHECKED.map((k) => detailOf(verifyAdvisoryPrivileges(own.rolePool(k, { max: 1 }), k))),
+        );
+      await owner.query(`GRANT EXECUTE ON FUNCTION ${every} TO PUBLIC`); // PostgreSQL's default
+      expect(await verdicts()).toEqual(["advisory-excess", "advisory-excess", "advisory-excess"]);
+      const c = await owner.connect();
+      try {
+        await prepareSchema(c);
+      } finally {
+        c.release();
+      }
+      expect(await verdicts()).toEqual(["ok", "ok", "ok"]);
+    } finally {
+      await own.drop();
+    }
+  }, 60_000);
+
+  it("startup check: every widened, narrowed or linked variant is refused (rolled back)", async () => {
+    const grant = (f: string, to: string) => `GRANT EXECUTE ON FUNCTION pg_catalog.${f} TO ${to}`;
+    const kept = ADVISORY_ALLOWED.signature;
+    for (const key of CHECKED) {
+      const role = ROLES[key];
+      const cases: [string, string][] = [
+        [grant("pg_advisory_lock(bigint)", "PUBLIC"), "advisory-excess"],
+        [grant(kept, "PUBLIC"), "advisory-excess"],
+        [grant("pg_try_advisory_lock(integer, integer)", role), "advisory-excess"],
+        [grant("pg_advisory_unlock_all()", role), "advisory-excess"],
+        [grant(kept, `${role} WITH GRANT OPTION`), "advisory-excess"],
+        [
+          "CREATE FUNCTION pg_catalog.pg_advisory_aqd_t() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+          "advisory-inventory",
+        ],
+        [`GRANT pg_monitor TO ${role}`, "membership"],
+        [`GRANT ${role} TO aquadive_reader`, "membership"],
+        [`ALTER ROLE ${role} INHERIT`, "inherits"],
+        [`ALTER ROLE ${role} CREATEDB`, "elevated"],
+      ];
+      if (key !== "identity") {
+        cases.push([
+          `REVOKE EXECUTE ON FUNCTION pg_catalog.${kept} FROM ${role}`,
+          "advisory-missing",
+        ]);
+      }
+      // The migrator owns the database, so it is implicitly a member of pg_database_owner.
+      cases.push([
+        grant("pg_advisory_lock(bigint)", "pg_database_owner"),
+        key === "migrator" ? "advisory-excess" : "ok",
+      ]);
+      for (const [ddl, want] of cases) {
+        expect([key, ddl, await verdictAfter(ddl, key)]).toEqual([key, ddl, want]);
+      }
+      expect(await verdictAfter("", key)).toBe("ok"); // all rolled back
     }
   }, 60_000);
 });

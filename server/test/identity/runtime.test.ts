@@ -1,6 +1,7 @@
 // P8-8 runtime identity wiring (main.ts, config.ts parseIdentityConfig, identity-runtime.ts), with
 // the P8-9 identity runtime adoption (owner decisions O-1 … O-5): the runtime accepts only
-// aquadive_identity, checked R1 (role) → migrations → R2 (exact 0009 privileges).
+// aquadive_identity, checked R1 (role) → migrations → R2 (exact 0009 privileges) → R3 (the
+// advisory-lock hardening, P8-9 O-9, D-O9-4).
 //
 // Without PostgreSQL: the configuration rules, the migrations directory, the startup checks
 // against a FAKE pool (the decision logic only: NOT database evidence), the real driver's
@@ -28,8 +29,12 @@ import {
 } from "../../src/identity-runtime";
 import { readMigrations } from "../../src/persistence/migrate";
 import {
+  ADVISORY_CHECK_SQL,
+  ADVISORY_FUNCTIONS,
+  type AdvisoryPrivilegeFailure,
   IDENTITY_CONTRACT,
   IDENTITY_ROLE_SQL,
+  prepareSchema,
   verifyIdentityPrivileges,
   type IdentityRoleFailure,
 } from "../../src/persistence/roles";
@@ -90,12 +95,13 @@ const appliedRows = (files = EXPECTED) =>
 // ── A FAKE catalog: what a correct aquadive_identity login answers (NOT database evidence) ──────
 
 const MIGRATIONS_SQL = "SELECT version, sha256 FROM schema_migrations ORDER BY version";
-type Query = keyof typeof IDENTITY_ROLE_SQL | "migrations";
+type Query = keyof typeof IDENTITY_ROLE_SQL | "migrations" | "advisory";
 const QUERY_OF = new Map<string, Query>([
   ...(Object.entries(IDENTITY_ROLE_SQL) as [Query, string][]).map(
     ([name, sql]) => [sql, name] as [string, Query],
   ),
   [MIGRATIONS_SQL, "migrations"],
+  [ADVISORY_CHECK_SQL, "advisory"],
 ]);
 
 const ROLE_ROW = Object.freeze({
@@ -151,6 +157,20 @@ const FUNCTION_ROWS = [
   "identity_tickets_guard",
 ].map(guardRow);
 
+/** R3 on a hardened database: aquadive_identity and PUBLIC execute no advisory function. */
+const ADVISORY_ROWS = ADVISORY_FUNCTIONS.map((signature) => ({
+  session_role: "aquadive_identity",
+  current_role: "aquadive_identity",
+  elevated: false,
+  inherits: false,
+  memberships: "0",
+  signature,
+  built_in: true,
+  public_execute: false,
+  execute: false,
+  grant_option: false,
+}));
+
 type Answer = () => unknown; // the whole result (or a throw), so malformed results can be tested
 /** A FAKE pool answering the startup queries (decision logic only; NOT database evidence). */
 function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
@@ -160,6 +180,7 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
     grants: () => ({ rows: GRANT_ROWS }),
     effective: () => ({ rows: EFFECTIVE_ROWS }),
     functions: () => ({ rows: FUNCTION_ROWS }),
+    advisory: () => ({ rows: ADVISORY_ROWS }),
   };
   const calls: Query[] = [];
   return {
@@ -176,8 +197,8 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
 const rows = (r: unknown[]) => () => ({ rows: r });
 const role = (patch: Record<string, unknown>) => ({ role: rows([{ ...ROLE_ROW, ...patch }]) });
 
-/** Every startup query, in the required order: R1, migrations, then R2 (three queries). */
-const ALL: Query[] = ["role", "migrations", "grants", "effective", "functions"];
+/** Every startup query, in the required order: R1, migrations, R2 (three queries), then R3. */
+const ALL: Query[] = ["role", "migrations", "grants", "effective", "functions", "advisory"];
 
 const sqlError = (code: string) => Object.assign(new Error(`driver message ${SECRET}`), { code });
 
@@ -300,7 +321,7 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     return null;
   };
 
-  it("passes for aquadive_identity with current migrations and exactly 0009's privileges, in the order R1 → migrations → R2", async () => {
+  it("passes for aquadive_identity with current migrations and exactly 0009's privileges on a hardened database, in the order R1 → migrations → R2 → R3", async () => {
     const pool = fakePool();
     expect(await refusal(pool)).toBeNull();
     expect(pool.calls).toEqual(ALL);
@@ -542,6 +563,31 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     const pool = fakePool(answers);
     expect(await refusal(pool)).toEqual({ stage: "role", detail });
     expect(pool.calls.slice(0, 2)).toEqual(["role", "migrations"]);
+    expect(pool.calls).not.toContain("advisory");
+  });
+
+  // R3: refused last, after everything else has passed.
+  const advisory = (patch: Record<string, unknown>) => ({
+    advisory: rows(ADVISORY_ROWS.map((r, i) => (i === 0 ? { ...r, ...patch } : r))),
+  });
+  it.each<[string, Partial<Record<Query, Answer>>, AdvisoryPrivilegeFailure]>([
+    [
+      "a database that was never hardened (PUBLIC executes all 21)",
+      { advisory: rows(ADVISORY_ROWS.map((r) => ({ ...r, public_execute: true, execute: true }))) },
+      "advisory-excess",
+    ],
+    ["one PUBLIC grant", advisory({ public_execute: true, execute: true }), "advisory-excess"],
+    ["one advisory function of its own", advisory({ execute: true }), "advisory-excess"],
+    ["a missing function", { advisory: rows(ADVISORY_ROWS.slice(1)) }, "advisory-inventory"],
+    ["no rows", { advisory: rows([]) }, "advisory-inventory"],
+    ["a null result", { advisory: () => null }, "advisory-inventory"],
+    ["an unknown (NULL) privilege", advisory({ execute: null }), "advisory-inventory"],
+    ["a role that changed since R1", advisory({ current_role: "aquadive_app" }), "unexpected-role"],
+    ["a membership added since R1", advisory({ memberships: "1" }), "membership"],
+  ])("R3 refuses %s → role/%s, as the last check", async (_name, answers, detail) => {
+    const pool = fakePool(answers);
+    expect(await refusal(pool)).toEqual({ stage: "role", detail });
+    expect(pool.calls).toEqual(ALL);
   });
 
   it("aquadive_app with every one of app's privileges is refused by R1 AND by R2 alone", async () => {
@@ -638,6 +684,8 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     ["effective", sqlError("ECONNRESET"), { stage: "database", detail: "ECONNRESET" }],
     ["functions", new RangeError(SECRET), { stage: "database", detail: "RangeError" }],
     ["functions", SECRET, { stage: "database", detail: "string" }],
+    ["advisory", sqlError("57014"), { stage: "database", detail: "57014" }],
+    ["advisory", new RangeError(SECRET), { stage: "database", detail: "RangeError" }],
   ])(
     "a failing %s query is a database failure, never a role verdict (%#)",
     async (query, error, expected) => {
@@ -678,6 +726,11 @@ describe("startIdentityRuntime on a FAKE pool (decision logic and pool ownership
       [role({ inherits: true }), "inherits"],
       [{ grants: rows([...GRANT_ROWS, aclRow("SELECT public.rounds")]) }, "grants"],
       [{ functions: rows([]) }, "functions"],
+      [{ advisory: rows([]) }, "advisory-inventory"],
+      [
+        { advisory: rows(ADVISORY_ROWS.map((r) => ({ ...r, public_execute: true }))) },
+        "advisory-excess",
+      ],
     ] as [Partial<Record<Query, Answer>>, string][]) {
       const pool = fakePool(answers);
       nextPool.fake = pool;
@@ -1045,6 +1098,31 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     } finally {
       await bare.drop();
       await changed.drop();
+    }
+  }, 60_000);
+
+  it("R3 refuses a database that is not hardened, and starts again after prepareSchema", async () => {
+    // pg_proc privileges are per database: committing them in a throwaway database is contained.
+    const open = await freshDatabase();
+    const owner = open.pool({ max: 1 });
+    try {
+      const all = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
+      await owner.query(`GRANT EXECUTE ON FUNCTION ${all} TO PUBLIC`); // PostgreSQL's default
+      const url = open.roleUrl("identity");
+      const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);
+      expect(error).toMatchObject({ stage: "role", detail: "advisory-excess" });
+      for (let i = 0; i < 30 && (await identityConnections(open.name)) > 0; i += 1)
+        await sleep(100);
+      expect(await identityConnections(open.name)).toBe(0);
+      const c = await owner.connect();
+      try {
+        await prepareSchema(c);
+      } finally {
+        c.release();
+      }
+      await (await startIdentityRuntime({ databaseUrl: url })).close();
+    } finally {
+      await open.drop();
     }
   }, 60_000);
 

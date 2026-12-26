@@ -16,16 +16,35 @@
 //      lease is RELEASED and standby D takes over at once (no TTL wait) with nothing to recover;
 //      every epoch-3 write precedes D's acquisition (no overlap).
 // Every harness connects as the least-privilege runtime role aquadive_app (a superuser is refused).
+//
+// Startup refusals (P8-9 O-9, D-O9-4), twice: with a FAKE `pg` driver under the REAL compiled
+// harness (runs without PostgreSQL: order and cleanup only, NOT database evidence), and on
+// PostgreSQL (lease row and migrations unchanged).
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readMigrations } from "../../src/persistence/migrate";
+import {
+  ADVISORY_ALLOWED,
+  ADVISORY_CHECK_SQL,
+  ADVISORY_FUNCTIONS,
+  prepareSchema,
+  ROLES,
+} from "../../src/persistence/roles";
 import { SERVER, buildServer } from "../helpers/engine-build";
 import { connect } from "../helpers/client";
 import { waitFor } from "../helpers/server";
-import { describePg, freshDatabase, PG_URL, sleep, type TestDatabase } from "../helpers/pg";
+import {
+  describePg,
+  freshDatabase,
+  MIGRATIONS,
+  PG_URL,
+  sleep,
+  type TestDatabase,
+} from "../helpers/pg";
 
 const RUNNER = join(SERVER, "dev", "authority-pg-dev.cjs");
 // Wider than the unit tests: the harness has measured startup event-loop stalls of 0.4 – 0.8 s
@@ -50,9 +69,9 @@ let probe: Pool;
 const procs: ChildProcess[] = [];
 
 beforeAll(async () => {
-  if (!PG_URL) return;
   tmp = mkdtempSync(join(tmpdir(), "aqd-p87-"));
   dist = buildServer(tmp);
+  if (!PG_URL) return;
   db = await freshDatabase();
   probe = db.pool({ max: 2 });
 }, 300_000);
@@ -64,17 +83,26 @@ afterAll(async () => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-function start(name: string, chain: "vectors-A" | "random" = "random"): Harness {
+function start(
+  name: string,
+  chain: "vectors-A" | "random" = "random",
+  options: { args?: string[]; env?: Record<string, string> } = {},
+): Harness {
   const proc = spawn(
     process.execPath,
-    [RUNNER, "--port", "0", "--chain", chain, "--dist", dist, "--debug-commands", "1", ...TIMING],
+    [
+      RUNNER,
+      ...["--port", "0", "--chain", chain, "--dist", dist, "--debug-commands", "1"],
+      ...TIMING,
+      ...(options.args ?? []),
+    ],
     {
       cwd: SERVER,
       env: {
         ...process.env,
         NODE_ENV: "test",
         NODE_PATH: join(SERVER, "node_modules"),
-        AQUADIVE_DATABASE_URL: db.roleUrl("app"),
+        ...(options.env ?? { AQUADIVE_DATABASE_URL: db.roleUrl("app") }),
       },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -385,3 +413,324 @@ async function until(
     await sleep(100);
   }
 }
+
+// ── Startup refusals (D-O9-4) ─────────────────────────────────────────────────────────────────────
+
+/** A refused start: exit 2, nothing on stdout (never standby), one fixed line on stderr. */
+async function refusalOf(h: Harness): Promise<Line> {
+  expect(await h.exited).toBe(2);
+  expect(h.lines).toEqual([]);
+  const { level, msg, ...rest } = JSON.parse(h.stderr()); // exactly one JSON line
+  expect({ level, msg }).toEqual({ level: "fatal", msg: "startup refused" });
+  return rest;
+}
+
+/** Stands in for `pg`: scripted answers; records every query, listen() and pool end, in order. */
+const FAKE_PG = `"use strict";
+const { appendFileSync } = require("node:fs");
+const net = require("node:net");
+const plan = JSON.parse(process.env.AQD_FAKE_PG);
+const log = (line) => appendFileSync(plan.log, line + "\\n");
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+  log("listen");
+  return listen.apply(this, args);
+};
+const nameOf = (text) =>
+  text === plan.advisorySql ? "advisory"
+  : text.includes("AS schema_create") ? "role"
+  : text.includes("has_table_privilege") ? "tables"
+  : text.startsWith("SELECT version, sha256 FROM schema_migrations") ? "migrations"
+  : "other";
+class Pool {
+  constructor(config) {
+    this.app = config.application_name;
+  }
+  on() {}
+  async query(text) {
+    const name = nameOf(text);
+    log(this.app + " " + name);
+    const answer = plan.answers[this.app + " " + name] ?? plan.answers[name];
+    if (answer === undefined) return { rows: [], rowCount: 0 };
+    if (answer.error) throw Object.assign(new Error(answer.error.message), answer.error);
+    return { rows: answer, rowCount: answer.length };
+  }
+  async connect() {
+    log(this.app + " connect");
+    return { query: (text) => this.query(text), release() {}, on() {}, removeListener() {} };
+  }
+  async end() {
+    log(this.app + " end");
+  }
+}
+module.exports = { Pool };
+`;
+
+describe("authority harness startup order (FAKE pg driver: NOT database evidence)", () => {
+  const SECRET = `canary-${Math.random().toString(36).slice(2)}-pw`;
+  const url = (role: string) => `postgres://${role}:${SECRET}@127.0.0.1:1/aquadive`;
+  const files = readMigrations(MIGRATIONS).map(({ version, sha256 }) => ({ version, sha256 }));
+  const catalog = (role: string, patch: Record<string, unknown> = {}) =>
+    ADVISORY_FUNCTIONS.map((signature) => ({
+      session_role: role,
+      current_role: role,
+      elevated: false,
+      inherits: false,
+      memberships: "0",
+      signature,
+      built_in: true,
+      public_execute: false,
+      execute: signature === ADVISORY_ALLOWED.signature,
+      grant_option: false,
+      ...patch,
+    }));
+  const plain = { role: ROLES.app, elevated: false, owns: 0, schema_create: false };
+  const GOOD: Record<string, unknown> = {
+    role: [{ ...plain, db_create: false }],
+    tables: [],
+    advisory: catalog(ROLES.app),
+    "aquadive-migrate advisory": catalog(ROLES.migrator),
+    migrations: files,
+  };
+  const failing = (code?: string) => ({ error: { message: `driver ${SECRET}`, code } });
+  let runs = 0;
+
+  function run(answers: Record<string, unknown>, args: string[] = []) {
+    const modules = join(tmp, "fake-modules");
+    mkdirSync(join(modules, "pg"), { recursive: true });
+    writeFileSync(join(modules, "pg", "index.js"), FAKE_PG);
+    const log = join(tmp, `fake-${(runs += 1)}.log`);
+    const harness = start(`fake-${runs}`, "random", {
+      args,
+      env: {
+        NODE_PATH: [modules, join(SERVER, "node_modules")].join(delimiter),
+        AQUADIVE_DATABASE_URL: url(ROLES.app),
+        AQUADIVE_MIGRATION_DATABASE_URL: url(ROLES.migrator),
+        AQD_FAKE_PG: JSON.stringify({
+          log,
+          advisorySql: ADVISORY_CHECK_SQL,
+          answers: { ...GOOD, ...answers },
+        }),
+      },
+    });
+    const events = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+    return { harness, events };
+  }
+
+  const LEAST = ["aquadive-data role", "aquadive-data tables"];
+  const ADVISORY = ["aquadive-lease advisory", "aquadive-data advisory"];
+  const CHECKS = [...LEAST, ...ADVISORY, "aquadive-data migrations"];
+  const ENDED = ["aquadive-lease end", "aquadive-data end"];
+
+  it("checks the role, both pools' advisory privileges and the migrations; only then listens, probes and asks for the lease", async () => {
+    const { harness, events } = run({});
+    await harness.next((l) => l.standby, 15_000);
+    await waitFor(() => events().includes("aquadive-lease connect") || events().length > 8, 10_000);
+    harness.proc.kill();
+    await harness.exited;
+    const seen = events();
+    expect(seen.slice(0, 7)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
+    expect(seen.slice(7).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
+  }, 40_000);
+
+  it("--migrate 1: the migrator is verified on the migration pool before migrate() opens a transaction", async () => {
+    const { harness, events } = run({}, ["--migrate", "1"]);
+    await harness.next((l) => l.standby, 15_000);
+    harness.proc.kill();
+    await harness.exited;
+    const seen = events();
+    expect(seen.slice(0, 2)).toEqual(["aquadive-migrate advisory", "aquadive-migrate connect"]);
+    const ended = seen.indexOf("aquadive-migrate end");
+    expect(seen.slice(ended + 1, ended + 1 + CHECKS.length)).toEqual(CHECKS);
+  }, 40_000);
+
+  it.each<[string, Record<string, unknown>, Line, string[]]>([
+    [
+      "a privileged role",
+      { role: [{ ...plain, elevated: true, db_create: false }] },
+      { stage: "role", detail: "privileged-role" },
+      LEAST,
+    ],
+    [
+      "another low-privilege role",
+      { advisory: catalog(ROLES.identity, { execute: false }) },
+      { stage: "role", detail: "unexpected-role" },
+      [...LEAST, ADVISORY[0]!],
+    ],
+    [
+      "a database that is not hardened",
+      { advisory: catalog(ROLES.app, { public_execute: true, execute: true }) },
+      { stage: "role", detail: "advisory-excess" },
+      [...LEAST, ADVISORY[0]!],
+    ],
+    [
+      "a missing grant, seen on the data pool only",
+      { "aquadive-data advisory": catalog(ROLES.app, { execute: false }) },
+      { stage: "role", detail: "advisory-missing" },
+      [...LEAST, ...ADVISORY],
+    ],
+    [
+      "an empty catalog result",
+      { advisory: [] },
+      { stage: "role", detail: "advisory-inventory" },
+      [...LEAST, ADVISORY[0]!],
+    ],
+    [
+      "a failing check (SQLSTATE only)",
+      { advisory: failing("57014") },
+      { stage: "database", detail: "57014" },
+      [...LEAST, ADVISORY[0]!],
+    ],
+    [
+      "a failing check without a code",
+      { role: failing() },
+      { stage: "database", detail: "Error" },
+      LEAST.slice(0, 1),
+    ],
+    [
+      "a database that is behind",
+      { migrations: files.slice(0, -1) },
+      { stage: "migrations", detail: "behind" },
+      CHECKS,
+    ],
+    [
+      "a changed migration",
+      { migrations: files.map((f) => ({ ...f, sha256: "0".repeat(64) })) },
+      { stage: "migrations", detail: "changed" },
+      CHECKS,
+    ],
+    [
+      "a database that was never migrated",
+      { migrations: failing("42P01") },
+      { stage: "migrations", detail: "missing" },
+      CHECKS,
+    ],
+  ])(
+    "refuses %s: both pools ended, no listen, no lease query, no secret",
+    async (_name, answers, want, asked) => {
+      const { harness, events } = run(answers);
+      expect(await refusalOf(harness)).toEqual(want);
+      expect(events()).toEqual([...asked, ...ENDED]);
+      expect(harness.stderr()).not.toContain(SECRET);
+    },
+    30_000,
+  );
+
+  it.each<[string, unknown, Line]>([
+    [
+      "an unhardened database",
+      catalog(ROLES.migrator, { public_execute: true }),
+      { stage: "role", detail: "advisory-excess" },
+    ],
+    ["another role", catalog(ROLES.app), { stage: "role", detail: "unexpected-role" }],
+    ["a failing check", failing("28P01"), { stage: "database", detail: "28P01" }],
+  ])(
+    "--migrate 1 refuses %s: migrate() never runs and nothing else is opened",
+    async (_name, answer, want) => {
+      const { harness, events } = run({ "aquadive-migrate advisory": answer }, ["--migrate", "1"]);
+      expect(await refusalOf(harness)).toEqual(want);
+      expect(events()).toEqual(["aquadive-migrate advisory", "aquadive-migrate end"]);
+      expect(harness.stderr()).not.toContain(SECRET);
+    },
+    30_000,
+  );
+});
+
+describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
+  const every = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
+  const UNHARDEN = `GRANT EXECUTE ON FUNCTION ${every} TO PUBLIC`; // PostgreSQL's default
+  async function harden(pool: Pool) {
+    const c = await pool.connect();
+    try {
+      await prepareSchema(c);
+    } finally {
+      c.release();
+    }
+  }
+
+  it("refuses a wrong role, an unhardened database and one that is behind; the lease row and the audit log are unchanged", async () => {
+    const own = await freshDatabase();
+    try {
+      const owner = own.pool({ max: 1 });
+      const app = { AQUADIVE_DATABASE_URL: own.roleUrl("app") };
+      const state = async () =>
+        (
+          await owner.query(
+            `SELECT (SELECT jsonb_agg(to_jsonb(l)) FROM authority_lease l) AS lease,
+                    (SELECT count(*)::int FROM audit_log) AS audited`,
+          )
+        ).rows;
+      const before = await state();
+      for (const [role, detail] of [
+        ["identity", "unexpected-role"],
+        ["auditor", "unexpected-role"],
+        ["migrator", "privileged-role"],
+      ] as const) {
+        const h = start(`as-${role}`, "random", {
+          env: { AQUADIVE_DATABASE_URL: own.roleUrl(role) },
+        });
+        expect([role, await refusalOf(h)]).toEqual([role, { stage: "role", detail }]);
+      }
+
+      await owner.query(UNHARDEN);
+      expect(await refusalOf(start("unhardened", "random", { env: app }))).toEqual({
+        stage: "role",
+        detail: "advisory-excess",
+      });
+      await harden(owner);
+
+      const last = readMigrations(MIGRATIONS).at(-1)!;
+      await owner.query("DELETE FROM schema_migrations WHERE version = $1", [last.version]);
+      expect(await refusalOf(start("behind", "random", { env: app }))).toEqual({
+        stage: "migrations",
+        detail: "behind",
+      });
+      expect(await state()).toEqual(before);
+
+      await owner.query("INSERT INTO schema_migrations (version, sha256) VALUES ($1, $2)", [
+        last.version,
+        last.sha256,
+      ]);
+      const h = start("restored", "random", { env: app });
+      expect(await h.next((l) => l.ready)).toMatchObject({ role: "authority", epoch: "1" });
+      h.proc.kill("SIGKILL");
+      await h.exited;
+    } finally {
+      await own.drop();
+    }
+  }, 120_000);
+
+  it("--migrate 1 applies nothing on an unhardened database, and migrates once it is hardened", async () => {
+    const own = await freshDatabase({ migrate: false });
+    try {
+      const owner = own.pool({ max: 1 });
+      const options = {
+        args: ["--migrate", "1"],
+        env: {
+          AQUADIVE_DATABASE_URL: own.roleUrl("app"),
+          AQUADIVE_MIGRATION_DATABASE_URL: own.roleUrl("migrator"),
+        },
+      };
+      const relations = async () =>
+        (
+          await owner.query(
+            "SELECT count(*)::int AS n FROM pg_class WHERE relnamespace = 'public'::regnamespace",
+          )
+        ).rows[0].n as number;
+      await owner.query(UNHARDEN);
+      expect(await refusalOf(start("migrate-open", "random", options))).toEqual({
+        stage: "role",
+        detail: "advisory-excess",
+      });
+      expect(await relations()).toBe(0);
+      await harden(owner);
+      const h = start("migrate-hardened", "random", options);
+      await h.next((l) => l.ready);
+      h.proc.kill("SIGKILL");
+      await h.exited;
+      expect(await relations()).toBeGreaterThan(0);
+    } finally {
+      await own.drop();
+    }
+  }, 120_000);
+});

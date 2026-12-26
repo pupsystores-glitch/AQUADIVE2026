@@ -18,10 +18,13 @@
 //                 migrator role stays an operator step;
 //   role (R2)     the role's privileges are exactly migration 0009's identity grants: tables,
 //                 columns, EXECUTE on the three identity guards; no other relation, function,
-//                 grant option or PUBLIC grant (`verifyIdentityPrivileges`).
+//                 grant option or PUBLIC grant (`verifyIdentityPrivileges`);
+//   role (R3)     the database's advisory-lock functions are hardened: neither PUBLIC nor the role
+//                 can execute any of them (`verifyAdvisoryPrivileges`; P8-9 O-9, D-O9-4).
 // A role failure carries a fixed detail: unexpected-role, elevated, inherits, membership, owner,
-// create, grants or functions. The roles are checked once, at startup (O-6: no re-check per
-// connection). `assertLeastPrivilege` stays the Authority's check and is not used here.
+// create, grants, functions, advisory-inventory or advisory-excess. The roles are checked once, at
+// startup (O-6: no re-check per connection). `assertLeastPrivilege` stays the Authority's check and
+// is not used here.
 // The identity rules themselves (sessions, tickets, limits, logout, sweep) are IdentityService
 // and PgIdentityStore unchanged.
 //
@@ -40,7 +43,9 @@ import { createPool, PersistenceError, sqlState } from "./persistence/db";
 import { PgIdentityStore } from "./persistence/identity-store";
 import { readMigrations, type MigrationFile } from "./persistence/migrate";
 import {
+  AdvisoryPrivilegeError,
   IdentityRoleError,
+  verifyAdvisoryPrivileges,
   verifyIdentityPrivileges,
   verifyIdentityRole,
   type CatalogQueryable,
@@ -93,7 +98,7 @@ export function serverMigrationsDir(from: string = __dirname): string {
 }
 
 /** A value-free description of a failure: SQLSTATE, Node error code, or the error's name. */
-function failureDetail(error: unknown): string {
+export function failureDetail(error: unknown): string {
   const state = sqlState(error);
   if (state !== null) return state;
   const code = (error as { code?: unknown } | null)?.code;
@@ -122,12 +127,14 @@ async function roleCheck(check: Promise<void>): Promise<void> {
   try {
     await check;
   } catch (error) {
-    if (error instanceof IdentityRoleError) throw new IdentityStartupError("role", error.detail);
+    if (error instanceof IdentityRoleError || error instanceof AdvisoryPrivilegeError) {
+      throw new IdentityStartupError("role", error.detail);
+    }
     throw new IdentityStartupError("database", failureDetail(error));
   }
 }
 
-/** The startup checks R1 → migrations → R2 (see the file comment); throws IdentityStartupError. */
+/** The startup checks R1 → migrations → R2 → R3 (see the file comment); throws IdentityStartupError. */
 export async function verifyIdentityDatabase(
   pool: Pick<Pool, "query">,
   expected: readonly Pick<MigrationFile, "version" | "sha256">[],
@@ -146,6 +153,7 @@ export async function verifyIdentityDatabase(
   const state = migrationState(expected, applied);
   if (state !== "current") throw new IdentityStartupError("migrations", state);
   await roleCheck(verifyIdentityPrivileges(db));
+  await roleCheck(verifyAdvisoryPrivileges(db, "identity"));
 }
 
 /** The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool`. */
