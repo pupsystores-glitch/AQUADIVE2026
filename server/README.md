@@ -971,6 +971,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 
 **Status (2026-12-27): IMPLEMENTED LOCALLY, uncommitted, on `2af2b67`. Windows PostgreSQL 16.16 Stage B PASSED; the owner accepted the results as Windows development qualification evidence.** This is not production or Linux qualification. Nothing is operationally activated.
 
+> **Checkpoint update (2026-12-27; the status line above and §33 – §33.5 are kept as recorded before the commit).** Migration 0010 and its documentation were then committed and pushed to `origin/develop` as `582068fbd9d087ba7fdb2b6455ac624bf7f15789` (parent `2af2b67`). This changes the Git status only: the qualification level, the limitations and the open items are unchanged.
+
 ### 33.1 What changed
 
 - **Migration `0010_p8_9_identity_revoke`** (LF-normalized SHA-256 `985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580`). It only revokes. It removes exactly the 19 privileges that 0005 granted to `aquadive_app`:

@@ -2861,6 +2861,8 @@ The failure records are kept.
 
 **Status: IMPLEMENTED LOCALLY, uncommitted, on `2af2b67`; Windows PostgreSQL 16.16 Stage B PASSED.** The owner accepted the results as Windows development qualification evidence. This is not production or Linux qualification, and nothing is operationally activated. Details: `server/README.md` §33. **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
+> **Checkpoint update (2026-12-27; the record in this section is kept as written before the commit).** The migration and its documentation were then committed and pushed to `origin/develop` as `582068fbd9d087ba7fdb2b6455ac624bf7f15789` (parent `2af2b67`). The qualification level, the limitations and the open items are unchanged.
+
 ### 56.1 Implementation
 
 - Migration `0010_p8_9_identity_revoke` (LF-normalized SHA-256 `985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580`) revokes exactly the 19 identity privileges that 0005 granted to `aquadive_app`. It changes nothing else; migrations 0001 – 0009 are byte-identical.
