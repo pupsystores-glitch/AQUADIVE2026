@@ -7,7 +7,7 @@
 // + an offset, placed BEFORE pg_catalog in the database's search_path. Every session and every
 // trigger (fence_epoch, rounds_transition) of that database then reads the stepped clock — the
 // same effect an NTP / VM clock step of the database host has on `now()`.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { Client, type Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -15,12 +15,15 @@ import { registerHealthRoutes } from "../../src/http/health";
 import { Readiness } from "../../src/ops/readiness";
 import { createPool, sqlState } from "../../src/persistence/db";
 import { DrainController } from "../../src/persistence/drain";
+import { PgLedgerStore } from "../../src/persistence/ledger-store";
 import { LeaseKeeper, type LeaseOptions, type LostReason } from "../../src/persistence/lease";
 import { renderMetrics } from "../../src/persistence/metrics";
 import { readMigrations } from "../../src/persistence/migrate";
 import { PersistenceReadiness } from "../../src/persistence/readiness";
 import { assertLeastPrivilege, ROLES } from "../../src/persistence/roles";
 import { RoundStore } from "../../src/persistence/round-store";
+import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
+import { reconcile } from "../../src/ledger/reconcile";
 import {
   describePg,
   freshDatabase,
@@ -30,7 +33,7 @@ import {
   sleep,
   type TestDatabase,
 } from "../helpers/pg";
-import { takeLease } from "../helpers/pg-ledger";
+import { addPlayers, AQC, ledgerDatabase, takeLease } from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -367,9 +370,8 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "ledger_currencies:SELECT",
         "ledger_entries:SELECT",
         "ledger_transactions:SELECT",
-        // P8-8 (migration 0005): identity tables, read only at table level; INSERT is granted per
-        // column (OD-18.18 S-2, checked below), so no table-level identity INSERT may appear here.
-        "players:SELECT",
+        // P8-8 (migration 0005) granted SELECT on players, sessions and ws_tickets here; migration
+        // 0010 revoked it (security-roles.test.ts checks both sides of that boundary).
         "round_reveals:INSERT",
         "round_reveals:SELECT",
         "rounds:INSERT",
@@ -377,8 +379,6 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "schema_migrations:SELECT",
         "seed_chains:INSERT",
         "seed_chains:SELECT",
-        "sessions:SELECT",
-        "ws_tickets:SELECT",
       ].sort(),
     );
     const cols = await admin.query(
@@ -412,16 +412,11 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "seed_chains.retired_at",
         "seed_chains.retired_reason",
         "seed_chains.write_epoch",
-        // P8-8 (migration 0005): only the moving session / ticket columns.
-        "sessions.last_seen_at",
-        "sessions.revoked_at",
-        "sessions.revoked_reason",
-        "ws_tickets.used_at",
+        // No session / ticket column: 0005's grants were revoked by migration 0010.
       ].sort(),
     );
-    // P8-8 (migration 0005, OD-18.18 S-2): identity INSERT is column-scoped to exactly the columns
-    // the application supplies; timestamps, tenant, status and revocation/use columns take their
-    // defaults. (A table-level INSERT would list every column here.)
+    // The identity tables stay in the query: since migration 0010 no identity column may appear. (A
+    // table-level INSERT would list every column here.)
     const inserts = await admin.query(
       `SELECT table_name || '.' || column_name AS c FROM information_schema.column_privileges
         WHERE grantee = $1 AND privilege_type = 'INSERT'
@@ -451,15 +446,6 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "ledger_transactions.player_id",
         "ledger_transactions.round_number",
         "ledger_transactions.stake_minor",
-        "players.id",
-        "players.kind",
-        "sessions.expires_at",
-        "sessions.id",
-        "sessions.player_id",
-        "sessions.token_hash",
-        "ws_tickets.expires_at",
-        "ws_tickets.session_id",
-        "ws_tickets.ticket_hash",
       ].sort(),
     );
     // Column grants must not have created a table-level INSERT on any identity or ledger table.
@@ -471,7 +457,79 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
       [ROLES.app],
     );
     expect(tableInsert.rows[0].any).toBe(false);
+    // Migration 0010: no privilege of any kind on the identity tables, direct or through PUBLIC, and
+    // no EXECUTE on their guards. (DELETE, TRUNCATE and TRIGGER exist only at table level.)
+    const identity = await admin.query(
+      `SELECT bool_or(has_table_privilege($1, c.oid,
+                       'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                     OR has_any_column_privilege($1, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')) AS any,
+              count(*)::int AS n
+         FROM pg_class c
+        WHERE c.oid IN ('players'::regclass, 'sessions'::regclass, 'ws_tickets'::regclass)`,
+      [ROLES.app],
+    );
+    expect(identity.rows).toEqual([{ any: false, n: 3 }]);
+    const guards = await admin.query(
+      `SELECT p.proname FROM pg_proc p
+        WHERE p.proname LIKE 'identity\\_%' AND has_function_privilege($1, p.oid, 'EXECUTE')`,
+      [ROLES.app],
+    );
+    expect(guards.rows).toEqual([]);
   });
+
+  // The ledger's foreign keys to players(id): PostgreSQL runs the check as the owner of the
+  // referenced table, so the Authority's role needs no privilege on it (migration 0010's header).
+  it("migration 0010: the ledger's player foreign keys work and are still enforced without any app privilege on players", async () => {
+    const ledger = await ledgerDatabase();
+    dbs.push(ledger);
+    const runtime = ledger.rolePool("app", { max: 2 });
+    for (const sql of [
+      "SELECT id FROM players",
+      "SELECT id FROM players FOR KEY SHARE",
+      "INSERT INTO players (id, kind) VALUES (gen_random_uuid(), 'guest')",
+    ]) {
+      expect([sql, await code(runtime, sql)]).toEqual([sql, "42501"]);
+    }
+    // A registered player: both foreign keys (ledger_accounts, ledger_transactions) pass as app.
+    const [player] = await addPlayers(ledger.admin, 1);
+    const store = new PgLedgerStore(runtime);
+    const granted = await new InternalLedgerWallet(store).grant({
+      playerId: player!,
+      currency: AQC,
+      amountMinor: 500n,
+    });
+    expect(granted.status).toBe("ok");
+    const counts = async () =>
+      (
+        await ledger.admin.query(
+          `SELECT (SELECT count(*)::int FROM ledger_accounts WHERE player_id IS NOT NULL) AS accounts,
+                  (SELECT count(*)::int FROM ledger_transactions) AS transactions,
+                  (SELECT count(*)::int FROM ledger_entries) AS entries`,
+        )
+      ).rows[0];
+    expect(await counts()).toEqual({ accounts: 1, transactions: 1, entries: 2 });
+    expect(reconcile(await store.snapshot()).findings).toEqual([]);
+    // An unregistered player: refused by the foreign key (23503), not by a privilege (42501).
+    const unknown = randomUUID();
+    for (const [constraint, sql] of [
+      [
+        "ledger_accounts_player_id_fkey",
+        `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${unknown}', '${AQC}')`,
+      ],
+      [
+        "ledger_transactions_player_id_fkey",
+        `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency,
+                                          amount_minor, entry_count)
+         VALUES ('grant:${unknown}:initial', repeat('0', 64), 'grant', '${unknown}', '${AQC}', 500, 2)`,
+      ],
+    ] as const) {
+      await expect(runtime.query(sql), constraint).rejects.toMatchObject({
+        code: "23503",
+        constraint,
+      });
+    }
+    expect(await counts()).toEqual({ accounts: 1, transactions: 1, entries: 2 });
+  }, 60_000);
 });
 
 describePg("P8-7 hardening: readiness and metrics", () => {

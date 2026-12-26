@@ -133,6 +133,7 @@ describePg("P8-7 migrations", () => {
         "0007_p8_9d_fencing",
         "0008_p8_9d_lease_integrity",
         "0009_p8_9_security_roles",
+        "0010_p8_9_identity_revoke",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -229,7 +230,7 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
     expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
   });
 
-  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read", async () => {
+  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read; 0010 revokes the app's identity privileges", async () => {
     const other = await freshDatabase({ migrate: false });
     const dir = mkdtempSync(join(tmpdir(), "aqd-0006-"));
     try {
@@ -237,14 +238,15 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const admin = other.pool({ max: 1 });
       const files = readMigrations(MIGRATIONS);
       const versions = files.map((f) => f.version);
-      expect(versions.slice(-3)).toEqual([
+      expect(versions.slice(-4)).toEqual([
         "0007_p8_9d_fencing",
         "0008_p8_9d_lease_integrity",
         "0009_p8_9_security_roles",
+        "0010_p8_9_identity_revoke",
       ]);
       const stage = (version: string) =>
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
-      for (const v of versions.slice(0, -3)) stage(v);
+      for (const v of versions.slice(0, -4)) stage(v);
       expect((await migrate(migrator, dir)).applied).toHaveLength(6);
       // Before 0008 no transition guard exists: the superuser seeds a held lease directly.
       await admin.query(
@@ -279,7 +281,12 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       // P8-9 Security & Roles: 0009 on top of 0008 writes no data, keeps the lease row, the key
       // constraints and every existing lease grant, and adds exactly the auditor's column SELECT
       // on (game, epoch). Nothing for aquadive_identity on the lease; nothing revoked (D-4).
-      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual(["0009_p8_9_security_roles"]);
+      // P8-9 revoke: 0010 on top of 0009 removes the runtime role's 0005 identity privileges
+      // (the lease grants and the two 0009 roles are untouched).
+      expect((await migrate(migrator, MIGRATIONS)).applied).toEqual([
+        "0009_p8_9_security_roles",
+        "0010_p8_9_identity_revoke",
+      ]);
       const after = await snapshot();
       expect(after.lease).toEqual(before.lease);
       type Priv = { kind: string; grantee: string; privilege_type: string; col: string };

@@ -270,8 +270,8 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0009_p8_9_security_roles");
-    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0008_p8_9d_lease_integrity");
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0010_p8_9_identity_revoke");
+    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0009_p8_9_security_roles");
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
     // A database migrated only through 0008 (before P8-9 Security & Roles), 0007 (before
     // P8-9d-4) or 0006 (before P8-9d-3) is behind, never current.

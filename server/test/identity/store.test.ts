@@ -1,7 +1,8 @@
 // P8-8 identity against a REAL PostgreSQL (test/helpers/pg.ts; skipped without AQUADIVE_PG_TEST_URL).
 // Migration 0005 rules, least privilege, single use under concurrency, expiry, idle timeout,
-// revocation, disabled players, cross-process revocation sweep. The lifecycle suite runs as both
-// aquadive_app and aquadive_identity (P8-9 G-1).
+// revocation, disabled players, cross-process revocation sweep. Every identity operation runs as
+// aquadive_identity (migration 0009, P8-9 G-1); aquadive_app, whose identity privileges migration 0010
+// revoked, is proven unable to run any of them.
 import type { Pool, PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { sqlState } from "../../src/persistence/db";
@@ -33,10 +34,13 @@ const LOOSE = {
 };
 
 let db: TestDatabase;
+/** aquadive_identity: the login every identity operation runs as. */
+let identity: Pool;
+/** aquadive_app: refused everywhere (migration 0010). */
 let app: Pool;
 let admin: Pool;
 let reader: Pool;
-/** The runtime pool service() uses: aquadive_app in the first suite, the login under test after. */
+/** The runtime pool service() uses: aquadive_identity in both suites. */
 let runtime: Pool;
 const service = (o: IdentityOptions = {}) =>
   new IdentityService(new PgIdentityStore(runtime), { ...LOOSE, ...o });
@@ -50,8 +54,9 @@ async function guest(svc: IdentityService) {
 describePg("P8-8 identity: database rules and privileges", () => {
   beforeAll(async () => {
     db = await freshDatabase();
-    app = db.rolePool("app", { max: 8 });
-    runtime = app;
+    identity = db.rolePool("identity", { max: 6 });
+    app = db.rolePool("app", { max: 2 });
+    runtime = identity;
     admin = db.pool({ max: 2 });
     reader = db.rolePool("reader", { max: 1 });
   }, 60_000);
@@ -158,8 +163,8 @@ describePg("P8-8 identity: database rules and privileges", () => {
     ).toBe("23514");
   });
 
-  it("aquadive_app: no DELETE / TRUNCATE / DDL / identity-column UPDATE; reader and PUBLIC see nothing", async () => {
-    await assertLeastPrivilege(app); // still a least-privilege role after 0005
+  it("aquadive_identity: no DELETE / TRUNCATE / DDL / identity-column UPDATE; reader and PUBLIC see nothing", async () => {
+    await assertLeastPrivilege(identity); // a least-privilege role
     for (const sql of [
       "DELETE FROM sessions",
       "DELETE FROM ws_tickets",
@@ -172,7 +177,7 @@ describePg("P8-8 identity: database rules and privileges", () => {
       "ALTER TABLE sessions DISABLE TRIGGER sessions_guard",
       "DROP TRIGGER ws_tickets_guard ON ws_tickets",
     ]) {
-      expect([sql, await code(app, sql)]).toEqual([sql, "42501"]);
+      expect([sql, await code(identity, sql)]).toEqual([sql, "42501"]);
     }
     for (const t of ["players", "sessions", "ws_tickets"]) {
       expect(await code(reader, `SELECT count(*) FROM ${t}`)).toBe("42501");
@@ -182,6 +187,76 @@ describePg("P8-8 identity: database rules and privileges", () => {
         WHERE relname IN ('players', 'sessions', 'ws_tickets')`,
     );
     expect(pub.rows[0].s).toBe(false);
+  });
+
+  it("migration 0010: aquadive_app runs no identity operation: every store method and every direct read, write or lock is 42501; nothing changes", async () => {
+    const svc = service();
+    const g = await guest(svc);
+    const t = await svc.issueTicket(cookie(g.token), "a");
+    if (t.kind !== "issued") throw new Error(t.kind);
+    const rows = async () =>
+      (
+        await admin.query(
+          `SELECT (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM players p) AS players,
+                  (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM sessions s) AS sessions,
+                  (SELECT jsonb_agg(to_jsonb(k) ORDER BY k.ticket_hash) FROM ws_tickets k) AS tickets`,
+        )
+      ).rows[0];
+    const sid = await sessionOf(g.playerId);
+    const before = await rows();
+    const store = new PgIdentityStore(app);
+    const digest = () => secretDigest(newSecret());
+    for (const [what, run] of [
+      [
+        "createGuest",
+        () =>
+          store.createGuest({
+            playerId: uuidv7(),
+            sessionId: uuidv7(),
+            tokenHash: digest(),
+            absoluteSeconds: 3600,
+          }),
+      ],
+      ["authenticate", () => store.authenticate(secretDigest(g.token), 3600)],
+      ["issueTicket", () => store.issueTicket(sid, digest(), 30, 3600)],
+      ["redeemTicket", () => store.redeemTicket(secretDigest(t.ticket), 3600)],
+      ["revoke", () => store.revoke(sid, "admin")],
+      ["revokeByToken", () => store.revokeByToken(secretDigest(g.token), "logout")],
+      ["liveSessions", () => store.liveSessions([sid], 3600)],
+    ] as [string, () => Promise<unknown>][]) {
+      const got = await run().then(
+        () => "ok",
+        (e: unknown) => sqlState(e),
+      );
+      expect([what, got]).toEqual([what, "42501"]);
+    }
+    for (const [sql, params] of [
+      ["SELECT id FROM players", []],
+      ["SELECT id FROM sessions", []],
+      ["SELECT session_id FROM ws_tickets", []],
+      ["SELECT id FROM players FOR KEY SHARE", []],
+      ["INSERT INTO players (id, kind) VALUES ($1, 'guest')", [uuidv7()]],
+      [
+        "INSERT INTO sessions (id, player_id, token_hash, expires_at) VALUES ($1, $2, $3, now() + interval '1 day')",
+        [uuidv7(), g.playerId, digest()],
+      ],
+      [
+        "INSERT INTO ws_tickets (ticket_hash, session_id, expires_at) VALUES ($1, $2, now() + interval '10 seconds')",
+        [digest(), sid],
+      ],
+      // No WHERE: only the UPDATE privilege decides (a WHERE would also need SELECT).
+      ["UPDATE sessions SET last_seen_at = now()", []],
+      ["UPDATE sessions SET revoked_at = now(), revoked_reason = 'admin'", []],
+      ["UPDATE ws_tickets SET used_at = now()", []],
+      ["DELETE FROM sessions", []],
+      ["TRUNCATE ws_tickets", []],
+      ["SET ROLE aquadive_identity", []],
+    ] as [string, unknown[]][]) {
+      expect([sql, await code(app, sql, params)]).toEqual([sql, "42501"]);
+    }
+    expect(await rows()).toEqual(before);
+    await assertLeastPrivilege(app); // still an ordinary runtime role for the Authority
+    expect(await svc.redeemTicket(t.ticket, "a")).toMatchObject({ kind: "ok" }); // unconsumed
   });
 
   // OD-18.18 S-2 (migration 0005, option C): column-scoped INSERT grants + BEFORE INSERT OR UPDATE
@@ -356,7 +431,7 @@ describePg("P8-8 identity: database rules and privileges", () => {
     }
   });
 
-  it("S-2 aquadive_app: INSERT names only the supplied columns (42501); non-guest kinds AQ020; caps 23514", async () => {
+  it("S-2 aquadive_identity: INSERT names only the supplied columns (42501); non-guest kinds AQ020; caps 23514", async () => {
     const g = await guest(service());
     const sid = await sessionOf(g.playerId);
     const digest = () => secretDigest(newSecret());
@@ -388,33 +463,33 @@ describePg("P8-8 identity: database rules and privileges", () => {
       ],
     ];
     for (const [sql, params] of forbidden) {
-      expect([sql, await code(app, sql, params)]).toEqual([sql, "42501"]);
+      expect([sql, await code(identity, sql, params)]).toEqual([sql, "42501"]);
     }
     for (const kind of ["oauth", "password", "operator"]) {
       const sql = `INSERT INTO players (id, kind) VALUES ($1, '${kind}')`;
-      expect([sql, await code(app, sql, [uuidv7()])]).toEqual([sql, "AQ020"]);
+      expect([sql, await code(identity, sql, [uuidv7()])]).toEqual([sql, "AQ020"]);
     }
     expect(
       await code(
-        app,
+        identity,
         "INSERT INTO sessions (id, player_id, token_hash, expires_at) VALUES ($1, $2, $3, now() + interval '8 days')",
         [uuidv7(), g.playerId, digest()],
       ),
     ).toBe("23514");
     expect(
       await code(
-        app,
+        identity,
         "INSERT INTO ws_tickets (ticket_hash, session_id, expires_at) VALUES ($1, $2, now() + interval '31 seconds')",
         [digest(), sid],
       ),
     ).toBe("23514");
     // The supplied columns alone still work for the runtime role.
-    expect(await code(app, "INSERT INTO players (id, kind) VALUES ($1, 'guest')", [uuidv7()])).toBe(
-      "ok",
-    );
+    expect(
+      await code(identity, "INSERT INTO players (id, kind) VALUES ($1, 'guest')", [uuidv7()]),
+    ).toBe("ok");
     expect(
       await code(
-        app,
+        identity,
         "INSERT INTO ws_tickets (ticket_hash, session_id, expires_at) VALUES ($1, $2, now() + interval '30 seconds')",
         [digest(), sid],
       ),
@@ -450,32 +525,32 @@ describePg("P8-8 identity: database rules and privileges", () => {
       ["UPDATE ws_tickets SET used_at = now() - interval '1 hour' WHERE ticket_hash = $1", [hash]],
       ["UPDATE ws_tickets SET used_at = now() + interval '1 hour' WHERE ticket_hash = $1", [hash]],
     ] as [string, unknown[]][]) {
-      expect([sql, await code(app, sql, params)]).toEqual([sql, "AQ020"]);
+      expect([sql, await code(identity, sql, params)]).toEqual([sql, "AQ020"]);
     }
     // Unchanged values pass even though they are historical (no-op updates).
     for (const sql of [
       "UPDATE sessions SET last_seen_at = last_seen_at WHERE id = $1",
       "UPDATE sessions SET revoked_at = revoked_at, revoked_reason = revoked_reason WHERE id = $1",
     ]) {
-      expect([sql, await code(app, sql, [sid])]).toEqual([sql, "ok"]);
+      expect([sql, await code(identity, sql, [sid])]).toEqual([sql, "ok"]);
     }
     // Redemption at the database time succeeds once; replay and un-use are refused.
     const redeem = "UPDATE ws_tickets SET used_at = now() WHERE ticket_hash = $1";
-    expect(await code(app, redeem, [hash])).toBe("ok");
-    expect(await code(app, redeem, [hash])).toBe("AQ020");
+    expect(await code(identity, redeem, [hash])).toBe("ok");
+    expect(await code(identity, redeem, [hash])).toBe("AQ020");
     expect(
-      await code(app, "UPDATE ws_tickets SET used_at = NULL WHERE ticket_hash = $1", [hash]),
+      await code(identity, "UPDATE ws_tickets SET used_at = NULL WHERE ticket_hash = $1", [hash]),
     ).toBe("AQ020");
     // Revocation at the database time succeeds once; reversal and rewriting are refused.
     const revoke =
       "UPDATE sessions SET revoked_at = now(), revoked_reason = 'security' WHERE id = $1";
-    expect(await code(app, revoke, [sid])).toBe("ok");
+    expect(await code(identity, revoke, [sid])).toBe("ok");
     for (const sql of [
       "UPDATE sessions SET revoked_at = NULL, revoked_reason = NULL WHERE id = $1",
       "UPDATE sessions SET revoked_reason = 'logout' WHERE id = $1",
       revoke,
     ]) {
-      expect([sql, await code(app, sql, [sid])]).toEqual([sql, "AQ020"]);
+      expect([sql, await code(identity, sql, [sid])]).toEqual([sql, "AQ020"]);
     }
     // Immutable fields, also for the superuser.
     for (const [sql, params] of [
@@ -539,36 +614,36 @@ describePg("P8-8 identity: database rules and privileges", () => {
       "ALTER TABLE ws_tickets DISABLE TRIGGER ws_tickets_guard",
       "DROP TRIGGER players_guard ON players",
       "CREATE OR REPLACE FUNCTION identity_players_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
-      "ALTER FUNCTION identity_sessions_guard() OWNER TO aquadive_app",
-      "ALTER ROLE aquadive_app SUPERUSER",
+      "ALTER FUNCTION identity_sessions_guard() OWNER TO aquadive_identity",
+      "ALTER ROLE aquadive_identity SUPERUSER",
       "CREATE TABLE players_shadow (x int)",
     ]) {
-      expect([sql, await code(app, sql)]).toEqual([sql, "42501"]);
+      expect([sql, await code(identity, sql)]).toEqual([sql, "42501"]);
     }
     // A self-GRANT has no grant option: PostgreSQL refuses it or grants nothing (a warning). Either
     // way the forged columns stay out of reach.
     for (const sql of [
-      "GRANT INSERT ON players TO aquadive_app",
-      "GRANT INSERT (created_at, last_seen_at, revoked_at) ON sessions TO aquadive_app",
-      "GRANT INSERT (created_at, used_at) ON ws_tickets TO aquadive_app",
-      "GRANT UPDATE (expires_at) ON sessions TO aquadive_app",
+      "GRANT INSERT ON players TO aquadive_identity",
+      "GRANT INSERT (created_at, last_seen_at, revoked_at) ON sessions TO aquadive_identity",
+      "GRANT INSERT (created_at, used_at) ON ws_tickets TO aquadive_identity",
+      "GRANT UPDATE (expires_at) ON sessions TO aquadive_identity",
     ]) {
-      expect(["ok", "42501"]).toContain(await code(app, sql));
+      expect(["ok", "42501"]).toContain(await code(identity, sql));
     }
     const still = await admin.query(
-      `SELECT has_column_privilege('aquadive_app', 'players', 'tenant_id', 'INSERT')
-           OR has_column_privilege('aquadive_app', 'sessions', 'created_at', 'INSERT')
-           OR has_column_privilege('aquadive_app', 'sessions', 'revoked_at', 'INSERT')
-           OR has_column_privilege('aquadive_app', 'ws_tickets', 'used_at', 'INSERT')
-           OR has_column_privilege('aquadive_app', 'sessions', 'expires_at', 'UPDATE') AS widened`,
+      `SELECT has_column_privilege('aquadive_identity', 'players', 'tenant_id', 'INSERT')
+           OR has_column_privilege('aquadive_identity', 'sessions', 'created_at', 'INSERT')
+           OR has_column_privilege('aquadive_identity', 'sessions', 'revoked_at', 'INSERT')
+           OR has_column_privilege('aquadive_identity', 'ws_tickets', 'used_at', 'INSERT')
+           OR has_column_privilege('aquadive_identity', 'sessions', 'expires_at', 'UPDATE') AS widened`,
     );
     expect(still.rows[0].widened).toBe(false);
     expect(
-      await code(app, "INSERT INTO players (id, kind, tenant_id) VALUES ($1, 'guest', 'x')", [
+      await code(identity, "INSERT INTO players (id, kind, tenant_id) VALUES ($1, 'guest', 'x')", [
         uuidv7(),
       ]),
     ).toBe("42501");
-    await assertLeastPrivilege(app); // P8-7 runtime-role invariant unchanged
+    await assertLeastPrivilege(identity); // P8-7 runtime-role invariant unchanged
   });
 
   // OD-18.18 S-2 DST correction: the session cap is CHECK (expires_at <= created_at + interval
@@ -616,7 +691,7 @@ describePg("P8-8 identity: database rules and privileges", () => {
       const before = await settingsOf(c);
       expect(before.role).toBe("origin");
       const who = await c.query(
-        `SELECT current_user <> 'aquadive_app' AND rolsuper AS privileged
+        `SELECT current_user NOT IN ('aquadive_app', 'aquadive_identity') AND rolsuper AS privileged
            FROM pg_roles WHERE rolname = current_user`,
       );
       expect(who.rows[0].privileged).toBe(true);
@@ -733,10 +808,10 @@ describePg("P8-8 identity: database rules and privileges", () => {
       [g.playerId],
     );
     expect(life.rows[0].s).toBe(WEEK);
-    // PgIdentityStore.createGuest itself, as aquadive_app with every guard live, in each TimeZone;
+    // PgIdentityStore.createGuest itself, as aquadive_identity with every guard live, in each TimeZone;
     // nothing is committed.
     for (const zone of DST_ZONES) {
-      const c = await app.connect();
+      const c = await identity.connect();
       try {
         await c.query("BEGIN");
         await c.query("SELECT set_config('TimeZone', $1, true)", [zone]);
@@ -763,7 +838,7 @@ describePg("P8-8 identity: database rules and privileges", () => {
       }
     }
     // The guard bypass used above is out of the runtime role's reach.
-    expect(await code(app, "SET LOCAL session_replication_role = replica")).toBe("42501");
+    expect(await code(identity, "SET LOCAL session_replication_role = replica")).toBe("42501");
   });
 
   it("the 30 s ticket cap is unchanged, also across DST instants and in any TimeZone", async () => {
@@ -788,27 +863,25 @@ describePg("P8-8 identity: database rules and privileges", () => {
     // At the database time, as the runtime role (guards live), the existing limits hold.
     const insert =
       "INSERT INTO ws_tickets (ticket_hash, session_id, expires_at) VALUES ($1, $2, now() + $3::interval)";
-    expect(await code(app, insert, [secretDigest(newSecret()), sid, "30 seconds"])).toBe("ok");
+    expect(await code(identity, insert, [secretDigest(newSecret()), sid, "30 seconds"])).toBe("ok");
     expect(
-      await code(app, insert, [secretDigest(newSecret()), sid, "30 seconds 1 millisecond"]),
+      await code(identity, insert, [secretDigest(newSecret()), sid, "30 seconds 1 millisecond"]),
     ).toBe("23514");
   });
 });
 
-// P8-9 G-1: the lifecycle suite runs once per runtime login, aquadive_app (its original title,
-// unchanged) and aquadive_identity (migration 0009; the role the identity runtime adopts). Each
-// pass connects AS that login (test/helpers/pg.ts rolePool: the role's own URL and password, never
-// the superuser with SET ROLE) and refuses to run unless the backend's session_user and
-// current_user are that role. The identity pass also runs the production verifier (R1 + R2), so it
-// passes only with the exact 0009 identity grants. The first suite above stays aquadive_app only:
-// it qualifies app's 0005 privileges (security-roles.test.ts qualifies identity's). Identity pools
-// are smaller: its test connection limit is 64 (test/helpers/pg.ts), app's 180.
-type RuntimeLogin = "app" | "identity";
+// P8-9 G-1: the lifecycle suite runs as aquadive_identity (migration 0009; the identity runtime's
+// role). It also ran as aquadive_app until migration 0010 revoked that role's identity privileges
+// (security-roles.test.ts keeps app's 0009-boundary behaviour). It connects AS its login
+// (test/helpers/pg.ts rolePool: the role's own URL and password, never the superuser with SET ROLE)
+// and refuses to run unless the backend's session_user and current_user are that role; it also runs
+// the production verifier (R1 + R2), so it passes only with the exact 0009 identity grants. Small
+// pools: the role's test connection limit is 64 (test/helpers/pg.ts).
+type RuntimeLogin = "identity";
 const RUNTIME_LOGINS: [label: string, role: RuntimeLogin][] = [
-  ["", "app"],
   [" (aquadive_identity login)", "identity"],
 ];
-const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { identity: 6 };
 
 /** Fails unless `pool` is a real, non-superuser login as `role` (no SET ROLE, no fallback). */
 async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
@@ -819,10 +892,8 @@ async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
   expect(who.rows).toEqual([
     { session_user: ROLES[role], current_user: ROLES[role], rolsuper: false },
   ]);
-  if (role === "identity") {
-    await verifyIdentityRole(pool);
-    await verifyIdentityPrivileges(pool);
-  }
+  await verifyIdentityRole(pool);
+  await verifyIdentityPrivileges(pool);
 }
 
 describePg.each(RUNTIME_LOGINS)(
@@ -1016,7 +1087,7 @@ describePg.each(RUNTIME_LOGINS)(
       // Logout under the same failure: logout.test.ts ("database failure: logout rejects …").
     });
 
-    // P8-9 G-1 additions (both logins): revoke, liveSessions and the sweep.
+    // P8-9 G-1 additions: revoke, liveSessions and the sweep.
 
     const sessionIdOf = async (playerId: string) =>
       (await admin.query("SELECT id FROM sessions WHERE player_id = $1", [playerId])).rows[0]

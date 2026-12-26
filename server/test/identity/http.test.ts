@@ -1,9 +1,11 @@
-// P8-8 identity over HTTP: a real app (buildApp + IdentityService + PostgreSQL as aquadive_app) on
-// an ephemeral loopback port. CSRF, cookie attributes, fixation, token-not-in-URL, brute force,
+// P8-8 identity over HTTP: a real app (buildApp + IdentityService + PostgreSQL as
+// aquadive_identity, migration 0009) on an ephemeral loopback port. aquadive_app, which migration 0010
+// left without any identity privilege, fails closed on every route. CSRF, cookie attributes, fixation, token-not-in-URL, brute force,
 // ticket rate limit, logout, restart, log hygiene, gateway/spectator behaviour unchanged,
 // ticket-issue latency.
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { buildApp, type ServerApp } from "../../src/app";
 import { SESSION_COOKIE } from "../../src/identity/cookie";
@@ -67,11 +69,11 @@ interface Running extends ServerApp {
 }
 const running: Running[] = [];
 
-async function start(options: IdentityOptions = {}): Promise<Running> {
-  const identity = new IdentityService(
-    new PgIdentityStore(db.rolePool("app", { max: 6 })),
-    options,
-  );
+async function start(
+  options: IdentityOptions = {},
+  pool: Pool = db.rolePool("identity", { max: 4 }),
+): Promise<Running> {
+  const identity = new IdentityService(new PgIdentityStore(pool), options);
   const logs: string[] = [];
   const config = testConfig();
   const server = await buildApp(config, {
@@ -287,6 +289,36 @@ describePg("P8-8 identity HTTP", () => {
     const s2 = await start();
     expect((await req(s2.port, "GET", "/auth/session", withCookie(token, {}))).status).toBe(200);
     expect((await req(s2.port, "POST", "/ws-ticket", withCookie(token))).status).toBe(200);
+  });
+
+  it("migration 0010: with an aquadive_app pool every identity route fails closed (500; logout 503), sets no cookie and changes nothing", async () => {
+    const live = await start();
+    const token = tokenOf(await req(live.port, "POST", "/auth/guest", ORIGIN));
+    const admin = db.pool({ max: 1 });
+    const rows = async () =>
+      (
+        await admin.query(
+          `SELECT (SELECT count(*)::int FROM players) AS players,
+                  (SELECT count(*)::int FROM ws_tickets) AS tickets,
+                  (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM sessions s) AS sessions`,
+        )
+      ).rows[0];
+    const before = await rows();
+    const s = await start({}, db.rolePool("app", { max: 2 }));
+    for (const [method, path, headers, status, error] of [
+      ["POST", "/auth/guest", ORIGIN, 500, "internal"],
+      ["GET", "/auth/session", withCookie(token, {}), 500, "internal"],
+      ["POST", "/ws-ticket", withCookie(token), 500, "internal"],
+      ["POST", "/auth/logout", withCookie(token), 503, "unavailable"],
+    ] as const) {
+      const r = await req(s.port, method, path, headers);
+      expect([path, r.status, r.json()]).toEqual([path, status, { error }]);
+      expect(r.headers["set-cookie"]).toBeUndefined();
+    }
+    expect(await rows()).toEqual(before);
+    expect(s.logs.join("\n")).not.toContain(token);
+    // The same cookie still works through the identity login.
+    expect((await req(live.port, "GET", "/auth/session", withCookie(token, {}))).status).toBe(200);
   });
 
   // OD-18.15 (2026-12-07) replaced the OD-18.14 assertion "auth.resume still refused and does NOT

@@ -27,7 +27,7 @@
 //      no CREATE on any schema; outside the system schemas no table or column grant other than
 //      SELECT to the role or to PUBLIC (no write, TRUNCATE, REFERENCES, TRIGGER, lease or posting
 //      capability), and EXECUTE on no function            otherwise → incomplete (role-unverified)
-//   3  schema_migrations = exactly 0001–0009, in order, with their pinned checksums
+//   3  schema_migrations = exactly 0001–0010, in order, with their pinned checksums
 //                                                                       otherwise → incomplete
 //   4  row counts of every table read below, BEFORE any row is loaded; above a cap → incomplete
 //   5  keyset pages (ORDER BY key LIMIT pageSize) of currencies, accounts, transactions, entries
@@ -129,6 +129,8 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
   // P8-9 Security & Roles: aquadive_identity and aquadive_auditor (grants only).
   "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
+  // P8-9 (revoke): the runtime role's 0005 identity privileges, now the identity role's.
+  "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
 });
 
 /** The only role a run accepts (migration 0009; roles.ts ROLES.auditor). */

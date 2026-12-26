@@ -9,8 +9,8 @@
 //
 // The service and HTTP sections use the in-memory MemoryIdentityStore, which is NOT database
 // evidence: PostgreSQL is not available on this machine. The last section runs the real statement
-// against PostgreSQL, once as aquadive_app and once as aquadive_identity (P8-9 G-1); it is skipped
-// without AQUADIVE_PG_TEST_URL and reported as skipped.
+// against PostgreSQL as aquadive_identity (P8-9 G-1), and proves that aquadive_app is refused
+// (migration 0010); it is skipped without AQUADIVE_PG_TEST_URL and reported as skipped.
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { SESSION_COOKIE } from "../../src/identity/cookie";
@@ -305,19 +305,16 @@ describe("S-3 POST /auth/logout over HTTP (real app on loopback, in-memory store
   });
 });
 
-// P8-9 G-1: every PostgreSQL case runs twice, once per runtime login: aquadive_app (the
-// compatibility path it always ran on) and aquadive_identity (the role the identity runtime adopts,
-// migration 0009). Each pass connects AS that login (test/helpers/pg.ts rolePool: the role's own
-// URL and password, never the superuser with SET ROLE) and refuses to run if the backend's
-// session_user / current_user is anything else. The identity pass also runs the production
-// verifier (R1 + R2) on its pool, so it can only pass with the exact 0009 identity grants. Smaller
-// pools for identity: its test connection limit is 64 (test/helpers/pg.ts), app's 180.
-type RuntimeLogin = "app" | "identity";
-const RUNTIME_LOGINS: [login: string, role: RuntimeLogin][] = [
-  [ROLES.app, "app"],
-  [ROLES.identity, "identity"],
-];
-const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
+// P8-9 G-1: every PostgreSQL case runs as aquadive_identity (the identity runtime's role, migration
+// 0009). It also ran as aquadive_app until migration 0010 revoked that role's identity privileges;
+// the suite after this one proves app is refused. The pass connects AS its login
+// (test/helpers/pg.ts rolePool: the role's own URL and password, never the superuser with SET ROLE)
+// and refuses to run if the backend's session_user / current_user is anything else. It also runs the
+// production verifier (R1 + R2) on its pool, so it can only pass with the exact 0009 identity
+// grants. Small pools: the role's test connection limit is 64 (test/helpers/pg.ts).
+type RuntimeLogin = "identity";
+const RUNTIME_LOGINS: [login: string, role: RuntimeLogin][] = [[ROLES.identity, "identity"]];
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { identity: 6 };
 
 /** Fails unless `pool` is a real, non-superuser login as `role` (no SET ROLE, no fallback). */
 async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
@@ -328,15 +325,13 @@ async function assertRealLogin(pool: Pool, role: RuntimeLogin) {
   expect(who.rows).toEqual([
     { session_user: ROLES[role], current_user: ROLES[role], rolsuper: false },
   ]);
-  if (role === "identity") {
-    await verifyIdentityRole(pool);
-    await verifyIdentityPrivileges(pool);
-  }
+  await verifyIdentityRole(pool);
+  await verifyIdentityPrivileges(pool);
 }
 
 describePg.each(RUNTIME_LOGINS)("S-3 logout against PostgreSQL (%s)", (_login, role) => {
   let db: TestDatabase;
-  let runtime: Pool; // the login under test: aquadive_app or aquadive_identity
+  let runtime: Pool; // the login under test: aquadive_identity
   let admin: Pool;
   beforeAll(async () => {
     db = await freshDatabase();
@@ -455,7 +450,7 @@ describePg.each(RUNTIME_LOGINS)("S-3 logout against PostgreSQL (%s)", (_login, r
     }
   });
 
-  // P8-9 G-1 additions (both logins).
+  // P8-9 G-1 additions.
 
   it("revokeByToken in a transaction: a rollback leaves the session live; a refused reason (23514) changes nothing; the committed revocation is final", async () => {
     const svc = new IdentityService(new PgIdentityStore(runtime), LOOSE);
@@ -524,5 +519,49 @@ describePg.each(RUNTIME_LOGINS)("S-3 logout against PostgreSQL (%s)", (_login, r
     } finally {
       await app.close();
     }
+  });
+});
+
+describePg("S-3 logout against PostgreSQL: aquadive_app is refused (migration 0010)", () => {
+  let db: TestDatabase;
+  beforeAll(async () => {
+    db = await freshDatabase();
+  }, 60_000);
+  afterAll(async () => {
+    await db?.drop();
+  });
+
+  it("revokeByToken fails 42501 and logout answers 503 with the cookie kept; the session stays live and unchanged", async () => {
+    const identity = new IdentityService(
+      new PgIdentityStore(db.rolePool("identity", { max: 2 })),
+      LOOSE,
+    );
+    const admin = db.pool({ max: 1 });
+    const g = await guest(identity);
+    const row = async () =>
+      (
+        await admin.query("SELECT to_jsonb(s) AS s FROM sessions s WHERE player_id = $1", [
+          g.playerId,
+        ])
+      ).rows;
+    const before = await row();
+    expect(before).toHaveLength(1);
+    const appStore = new PgIdentityStore(db.rolePool("app", { max: 2 }));
+    await expect(appStore.revokeByToken(secretDigest(g.token), "logout")).rejects.toMatchObject({
+      code: "42501",
+    });
+    await expect(
+      new IdentityService(appStore, LOOSE).logout(cookie(g.token), ADDR),
+    ).rejects.toMatchObject({ code: "42501" });
+    const app = await startIdentityApp(appStore, LOOSE);
+    try {
+      const r = await req(app.port, "POST", "/auth/logout", withCookie(g.token));
+      expect([r.status, r.json()]).toEqual([503, { error: "unavailable" }]);
+      expect(r.headers["set-cookie"]).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+    expect(await row()).toEqual(before);
+    expect(await identity.authenticateSession(g.token, ADDR)).toMatchObject({ kind: "ok" });
   });
 });

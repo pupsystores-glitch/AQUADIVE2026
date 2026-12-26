@@ -1,6 +1,6 @@
 // PostgreSQL identity store (P8-8; migration 0005). PLAY MONEY ONLY; LOCAL DEVELOPMENT ONLY.
 //
-// Runs as the least-privilege runtime role (aquadive_app). Every statement is ONE round trip and
+// Runs as the least-privilege identity role (aquadive_identity). Every statement is ONE round trip and
 // decides validity against the database clock (`now()`), so the answer is consistent across
 // concurrent requests and processes:
 //

@@ -2619,7 +2619,7 @@ The owner deferred Stage 4 on 2026-12-08. It is **not** passed, waived or replac
 - **`/health/ready` ignores the identity database.** With identity enabled the server reports `ready` while the identity database is unreachable; identity requests then fail with store errors.
 - **Empty browser Origin allow-list.** `AQUADIVE_WS_ALLOWED_ORIGINS` defaults to empty. Identity still starts, but every identity POST (`/auth/guest`, `/auth/logout`, `/ws-ticket`) needs an allow-listed `Origin` and is refused with 403, from a browser or not.
 - **No standalone migration command.** The runtime never applies migrations, and the server package has no migration script; today only the development harness `dev/authority-pg-dev.cjs` and the test helpers apply them.
-- **Separate identity database role (audit finding S-1): OPEN.** The runtime accepts any role that passes `assertLeastPrivilege`; in practice that is `aquadive_app`, which the P8-7 Authority also uses. _(Since §54.7, implemented locally and not yet qualified on PostgreSQL: the runtime accepts only `aquadive_identity`.)_
+- **Separate identity database role (audit finding S-1): OPEN.** The runtime accepts any role that passes `assertLeastPrivilege`; in practice that is `aquadive_app`, which the P8-7 Authority also uses. _(Since §54.7, implemented locally and not yet qualified on PostgreSQL: the runtime accepts only `aquadive_identity`.)_ _(Update 2026-12-27: qualified on Windows PostgreSQL 16.16, §55.1; migration 0010 then revoked the identity grants of `aquadive_app`, §56. Linux is pending.)_
 - **Not qualified on a real database:** role enforcement, migration-checksum refusal and connection cleanup (M10).
 - Every other open P8-8 security and policy decision above stays open.
 
@@ -2736,6 +2736,8 @@ Owner decisions O-1 – O-5, O-7, O-8 and O-10 (2026-12-10) on `8517f3e`; O-6 (r
 ## 55. P8-9 security decision record and qualification reconciliation (documentation only, 2026-12-10)
 
 **Status of this section.** Documentation only: owner authorization "P8-9 — Security Decision Record and Documentation Reconciliation, docs-only local Stage A", on `93316d2`. No source, test, migration, grant, credential or deployment changed. The operational record is in `server/README.md` §30 – §32. **This section makes no production-readiness claim. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+> **Status update (2026-12-27; the 2026-12-10 record below is unchanged).** Migration 0010 was later implemented and qualified on Windows PostgreSQL 16.16 under separate owner authorizations: see §56. This supersedes the statements below that 0010 is not implemented, that `aquadive_app` still holds its identity grants and that the `aquadive_identity` HTTP path is untested. Every other decision, risk and gate below is unchanged.
 
 ### 55.1 Qualification history (VERIFIED; Windows PostgreSQL 16.16 development evidence only)
 
@@ -2854,5 +2856,44 @@ The failure records are kept.
   - the Holder-Binding gate;
   - Linux qualification;
   - the final P8-9 closure gate.
+
+## 56. P8-9 Migration 0010 development record (2026-12-27)
+
+**Status: IMPLEMENTED LOCALLY, uncommitted, on `2af2b67`; Windows PostgreSQL 16.16 Stage B PASSED.** The owner accepted the results as Windows development qualification evidence. This is not production or Linux qualification, and nothing is operationally activated. Details: `server/README.md` §33. **P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 56.1 Implementation
+
+- Migration `0010_p8_9_identity_revoke` (LF-normalized SHA-256 `985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580`) revokes exactly the 19 identity privileges that 0005 granted to `aquadive_app`. It changes nothing else; migrations 0001 – 0009 are byte-identical.
+- `LedgerReconciler` expects exactly 0001 – 0010.
+- The identity tests, including HTTP (D-HTTP), run as `aquadive_identity`; `aquadive_app` is tested for refusal.
+- Stage A.1 corrected two defects in the migration's self-check before any PostgreSQL run. Either would have made 0010 impossible to apply. The REVOKE statements did not change.
+
+### 56.2 Qualification (VERIFIED; Windows PostgreSQL 16.16 development evidence only)
+
+- PostgreSQL regression 338/338; fence races 5/5 twice; all 196 PostgreSQL cases that are skipped without a database were executed and passed.
+- Without PostgreSQL: sweep timeout 9/9 (fake wire server); checksum pin files 118/118.
+- Verified on the real catalog:
+  - exactly the 19 grants disappear, for `aquadive_app` only;
+  - `aquadive_identity` keeps working, and the same operations as `aquadive_app` are refused (`42501`);
+  - the ledger's foreign keys to `players` work, and are enforced, without any `aquadive_app` privilege on `players`;
+  - an upgrade from 0009 and a fresh install end with equal grants;
+  - a failed apply rolls back completely.
+- Evidence, outside the repository: `p89-0010-stage-b`, 43 manifest entries, SHA-256 of `SHA256SUMS` `5a7df2d25aebc394abbb6499b9e6ddf813bf6889c8e57ed1d5c2ace360ee16d2`.
+
+### 56.3 Deviations and limitations
+
+- The existing private test cluster was reused instead of a new disposable cluster. Temporary databases were used.
+- The test helper re-salted the SCRAM verifiers of the test roles; the passwords did not change.
+- The first privilege probe gave 33/35 because of a probe defect; the corrected probe gave 35/35. Both are kept.
+- The HTTP refusal test asserts the status and unchanged rows, not the `42501` cause. Other tests assert the cause.
+- One lint error in `test/identity/http.test.ts` predates this work and is not fixed.
+- After 0010 a code-only rollback is insufficient: older code refuses the newer schema. Recovery is a forward migration or a new disposable database; no procedure is decided.
+
+### 56.4 Effect on the §55 register
+
+- **D-HTTP:** the `aquadive_identity` HTTP coverage exists and passed on Windows.
+- **D-0010:** the readiness review was followed by separately authorized implementation and Windows qualification. Credential rotation is NOT done and is still not authorized.
+- **Unchanged and unresolved:** D-O6, D-O9, D-A10, D-ACT, D-HB, D-LNX and D-CLOSE, and the open items of §54.4.
+- **Risks accepted:** none.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

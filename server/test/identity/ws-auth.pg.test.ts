@@ -3,8 +3,9 @@
 //
 // The same flows as ws-auth.test.ts, but every decision (single use, expiry, revocation, disabled
 // player, idle) is made by the PostgreSQL statements of src/persistence/identity-store.ts under the
-// least-privilege runtime login: the suite runs once as aquadive_app (its original title, unchanged)
-// and once as aquadive_identity (migration 0009, P8-9 G-1). "Another process" = a second
+// least-privilege identity login aquadive_identity (migration 0009, P8-9 G-1). It also ran as
+// aquadive_app until migration 0010 revoked that role's identity privileges; the last suite proves app
+// is refused. "Another process" = a second
 // IdentityService with its own pool on the same database (it shares no memory with the app's
 // bindings).
 import type { Pool } from "pg";
@@ -61,17 +62,16 @@ const sessionIdOf = async (playerId: string) =>
   (await admin.query("SELECT id FROM sessions WHERE player_id = $1", [playerId])).rows[0]
     .id as string;
 
-// P8-9 G-1: each pass connects AS its login (test/helpers/pg.ts rolePool: the role's own URL and
+// P8-9 G-1: the suite connects AS its login (test/helpers/pg.ts rolePool: the role's own URL and
 // password, never the superuser with SET ROLE) and refuses to run unless the backend's
-// session_user and current_user are that role; the identity pass also runs the production verifier
-// (R1 + R2), so it passes only with the exact 0009 identity grants. Identity pools are smaller: its
-// test connection limit is 64 (test/helpers/pg.ts), app's 180.
-type RuntimeLogin = "app" | "identity";
+// session_user and current_user are that role; it also runs the production verifier (R1 + R2), so it
+// passes only with the exact 0009 identity grants. Small pools: the role's test connection limit is
+// 64 (test/helpers/pg.ts).
+type RuntimeLogin = "identity";
 const RUNTIME_LOGINS: [label: string, role: RuntimeLogin][] = [
-  ["", "app"],
   [", aquadive_identity login", "identity"],
 ];
-const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { app: 12, identity: 6 };
+const POOL_MAX: Readonly<Record<RuntimeLogin, number>> = { identity: 6 };
 
 /** Fails unless `pool` is a real, non-superuser login as `login` (no SET ROLE, no fallback). */
 async function assertRealLogin(pool: Pool, login: RuntimeLogin) {
@@ -82,10 +82,8 @@ async function assertRealLogin(pool: Pool, login: RuntimeLogin) {
   expect(who.rows).toEqual([
     { session_user: ROLES[login], current_user: ROLES[login], rolsuper: false },
   ]);
-  if (login === "identity") {
-    await verifyIdentityRole(pool);
-    await verifyIdentityPrivileges(pool);
-  }
+  await verifyIdentityRole(pool);
+  await verifyIdentityPrivileges(pool);
 }
 
 describePg.each(RUNTIME_LOGINS)("P8-8 WebSocket authentication (PostgreSQL%s)", (_label, login) => {
@@ -237,7 +235,7 @@ describePg.each(RUNTIME_LOGINS)("P8-8 WebSocket authentication (PostgreSQL%s)", 
     expect(logs).not.toContain(a.token);
   });
 
-  // P8-9 G-1 additions (both logins).
+  // P8-9 G-1 additions.
 
   it("G-1 logout on ANOTHER app instance (revokeByToken there): this instance's sweep closes the socket with 4003 in < 1 s; the session is revoked once", async () => {
     const [a1, a2] = [await start(), await start()];
@@ -275,5 +273,45 @@ describePg.each(RUNTIME_LOGINS)("P8-8 WebSocket authentication (PostgreSQL%s)", 
     );
     expect(row.rows).toEqual([{ revoked_at: null, revoked_reason: null, expired: true }]);
     expect((await req(app.port, "POST", "/ws-ticket", withCookie(a.token))).status).toBe(401);
+  });
+});
+
+describePg("P8-8 WebSocket authentication: aquadive_app is refused (migration 0010)", () => {
+  beforeAll(async () => {
+    role = "identity";
+    db = await freshDatabase();
+    admin = db.pool({ max: 2 });
+  }, 60_000);
+  afterEach(async () => {
+    for (const c of clients.splice(0)) c.close();
+    await Promise.all(running.splice(0).map((a) => a.close()));
+  });
+  afterAll(async () => {
+    await db?.drop();
+  });
+
+  it("auth.resume with a valid ticket on an aquadive_app gateway → error internal, 1011, nothing bound, the ticket unconsumed; the identity gateway then redeems it", async () => {
+    const good = await start();
+    const g = await good.guest();
+    const ticket = await good.ticket(g.token);
+    const refused = await startIdentityApp(new PgIdentityStore(db.rolePool("app", { max: 2 })));
+    running.push(refused);
+    const c = await session(refused);
+    sendResume(c, ticket);
+    expect(decoded(await c.next())).toMatchObject({ t: "error", p: { code: "internal" } });
+    expect((await c.closed).code).toBe(CLOSE.INTERNAL);
+    expect(refused.gateway.authenticatedCount()).toBe(0);
+    const used = await admin.query(
+      `SELECT count(*) FILTER (WHERE t.used_at IS NOT NULL)::int AS used, count(*)::int AS n
+         FROM ws_tickets t JOIN sessions s ON s.id = t.session_id WHERE s.player_id = $1`,
+      [g.playerId],
+    );
+    expect(used.rows[0]).toEqual({ used: 0, n: 1 });
+    const again = await session(good);
+    sendResume(again, ticket);
+    expect(decoded(await again.next())).toMatchObject({
+      t: "auth.ok",
+      p: { playerId: g.playerId },
+    });
   });
 });

@@ -767,13 +767,14 @@ describe("schema gate", () => {
   const replaced = (i: number, row: { version: string; sha256: string }) =>
     all.map((r, j) => (j === i ? row : r));
   for (const [what, rows] of [
-    ["0009 missing (a database migrated only through 0008)", all.slice(0, 8)],
-    ["0008 and 0009 missing (a database migrated only through 0007)", all.slice(0, 7)],
-    ["0007, 0008 and 0009 missing (a database migrated only through 0006)", all.slice(0, 6)],
+    ["0010 missing (a database migrated only through 0009)", all.slice(0, 9)],
+    ["0009 and 0010 missing (a database migrated only through 0008)", all.slice(0, 8)],
+    ["0008, 0009 and 0010 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0009 missing", without(8)],
     ["0008 missing", without(7)],
     ["0007 missing", without(6)],
     ["0006 missing", without(5)],
-    ["an unexpected 0010", [...all, { version: "0010_x", sha256: "0".repeat(64) }]],
+    ["an unexpected 0011", [...all, { version: "0011_x", sha256: "0".repeat(64) }]],
     [
       "a foreign 0007 in place of 0007_p8_9d_fencing",
       replaced(6, { version: "0007_x", sha256: all[6]!.sha256 }),
@@ -785,6 +786,10 @@ describe("schema gate", () => {
     [
       "a foreign 0009 in place of 0009_p8_9_security_roles",
       replaced(8, { version: "0009_x", sha256: all[8]!.sha256 }),
+    ],
+    [
+      "a foreign 0010 in place of 0010_p8_9_identity_revoke",
+      replaced(9, { version: "0010_x", sha256: all[9]!.sha256 }),
     ],
     [
       "a changed 0006 checksum",
@@ -802,10 +807,15 @@ describe("schema gate", () => {
       "a changed 0009 checksum",
       all.map((r, i) => (i === 8 ? { ...r, sha256: "f".repeat(64) } : r)),
     ],
+    [
+      "a changed 0010 checksum",
+      all.map((r, i) => (i === 9 ? { ...r, sha256: "f".repeat(64) } : r)),
+    ],
     ["0006 and 0007 swapped (order)", [...all.slice(0, 5), all[6]!, all[5]!, ...all.slice(7)]],
-    ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!, all[8]!]],
-    ["0008 and 0009 swapped (order)", [...all.slice(0, 7), all[8]!, all[7]!]],
-    ["a duplicated row", [...all, all[8]!]],
+    ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!, ...all.slice(8)]],
+    ["0008 and 0009 swapped (order)", [...all.slice(0, 7), all[8]!, all[7]!, ...all.slice(9)]],
+    ["0009 and 0010 swapped (order)", [...all.slice(0, 8), all[9]!, all[8]!]],
+    ["a duplicated row", [...all, all[9]!]],
     ["nothing", []],
   ] as const) {
     it(`${what} → incomplete (schema-mismatch), before any count or row`, async () => {
@@ -831,8 +841,8 @@ describe("schema gate", () => {
     }
   });
 
-  it("the expected checksums are migrate()'s pins, 0001–0009 only, in version order", () => {
-    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(9);
+  it("the expected checksums are migrate()'s pins, 0001–0010 only, in version order", () => {
+    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(10);
     expect(Object.keys(EXPECTED_MIGRATIONS)).toEqual(Object.keys(EXPECTED_MIGRATIONS).sort());
     expect(EXPECTED_MIGRATIONS["0005_p8_8_identity"]).toBe(
       "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
@@ -849,10 +859,13 @@ describe("schema gate", () => {
     expect(EXPECTED_MIGRATIONS["0009_p8_9_security_roles"]).toBe(
       "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
     );
-    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0009_p8_9_security_roles");
+    expect(EXPECTED_MIGRATIONS["0010_p8_9_identity_revoke"]).toBe(
+      "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
+    );
+    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0010_p8_9_identity_revoke");
   });
 
-  it("the exact inventory (0001–0009, in order) passes the schema gate", async () => {
+  it("the exact inventory (0001–0010, in order) passes the schema gate", async () => {
     const c = new FakeClient();
     c.override.schema = () => all as unknown as Row[];
     const r = await reconcile(c);

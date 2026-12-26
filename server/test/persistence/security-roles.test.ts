@@ -1,19 +1,24 @@
 // P8-9 Security & Roles (migration 0009; owner decisions D-1 … D-6): the identity and auditor
-// roles. The first part needs no database (the bootstrap's decisions on a scripted administrator
+// roles; and migration 0010, which revokes aquadive_app's 0005 identity privileges. The first part needs no database (the bootstrap's decisions on a scripted administrator
 // connection: NOT database evidence). The second part runs against a REAL PostgreSQL
 // (AQUADIVE_PG_TEST_URL; skipped, never passed, without it): the exact catalog, the migration's
 // precondition and self-check refusing every widened variant, and both roles' live refusals.
 //
+// 0009's own self-check requires aquadive_app to KEEP its identity privileges (D-4), so it holds only
+// at the 0009 boundary: those tests run on a database migrated through 0009 (databaseThrough). All
+// others run on the final state.
+//
 // Cluster-wide changes (role attributes, memberships, ownership) are made only inside a
 // transaction that is rolled back, so parallel suites sharing the cluster's roles never see them.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Pool, PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sqlState } from "../../src/persistence/db";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
-import { readMigrations } from "../../src/persistence/migrate";
+import { migrate, readMigrations } from "../../src/persistence/migrate";
 import {
   assertLeastPrivilege,
   bootstrapRoles,
@@ -30,6 +35,7 @@ import {
 import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../helpers/pg";
 
 const VERSION = "0009_p8_9_security_roles";
+const REVOKE_VERSION = "0010_p8_9_identity_revoke";
 
 /** A scripted administrator connection: records every statement. */
 function fakeAdmin(superuser: boolean) {
@@ -145,6 +151,92 @@ describe("P8-9 identity runtime role contract (static: the committed migration 0
   });
 });
 
+/** 0010's text (LF) and its one DO block, the self-check. */
+function revokeMigration(): { sql: string; check: string } {
+  const sql = readFileSync(join(MIGRATIONS, `${REVOKE_VERSION}.sql`), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  if (blocks.length !== 1) throw new Error(`${REVOKE_VERSION}: expected exactly one self-check`);
+  return { sql, check: blocks[0]! };
+}
+
+/** The statements of `sql` outside comments and DO blocks, one line each. */
+const statementsOf = (sql: string) =>
+  sql
+    .replace(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm, "")
+    .replace(/--.*$/gm, "")
+    .split(";")
+    .map((x) => x.replace(/\s+/g, " ").trim())
+    .filter((x) => x !== "");
+
+describe("P8-9 migration 0010 (static: the migration's text, NOT database evidence)", () => {
+  const { sql, check } = revokeMigration();
+
+  it("revokes exactly 0005's identity grants to aquadive_app, statement for statement, and does nothing else", () => {
+    const granted = statementsOf(
+      readFileSync(join(MIGRATIONS, "0005_p8_8_identity.sql"), "utf8").replace(/\r\n/g, "\n"),
+    ).filter((x) => /^GRANT .* TO aquadive_app$/.test(x));
+    expect(granted).toHaveLength(7);
+    expect(statementsOf(sql).sort()).toEqual(
+      granted
+        .map((x) =>
+          x.replace(/^GRANT /, "REVOKE ").replace(/ TO aquadive_app$/, " FROM aquadive_app"),
+        )
+        .sort(),
+    );
+  });
+
+  it("the self-check asks each privilege function only for privileges it accepts", () => {
+    // PostgreSQL 16 raises 22023 on any other name, which would fail the migration.
+    const TABLE = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
+    const COLUMN = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+    const calls = [
+      ...check.matchAll(/(has_\w+_privilege)\(((?:'[^']*'|[^()']|\([^()]*\))*)\)/g),
+    ].map((c) => ({ fn: c[1]!, privileges: /'([^']*)'\s*$/.exec(c[2]!)![1]!.split(", ") }));
+    expect(calls).toHaveLength([...check.matchAll(/has_\w+_privilege\(/g)].length);
+    const accepted: Readonly<Record<string, readonly string[]>> = {
+      has_table_privilege: TABLE,
+      has_any_column_privilege: COLUMN,
+      has_column_privilege: COLUMN,
+      has_function_privilege: ["EXECUTE"],
+    };
+    for (const { fn, privileges } of calls) {
+      for (const p of privileges) expect([fn, accepted[fn]?.includes(p)]).toEqual([fn, true]);
+    }
+    // Every table and every column privilege is forbidden to app on each identity table.
+    const flat = check.replace(/\s+/g, " ");
+    for (const t of ["players", "sessions", "ws_tickets"]) {
+      expect(flat).toContain(
+        `has_table_privilege('aquadive_app', 'public.${t}', '${TABLE.join(", ")}')`,
+      );
+      expect(flat).toContain(
+        `has_any_column_privilege('aquadive_app', 'public.${t}', '${COLUMN.join(", ")}')`,
+      );
+    }
+  });
+
+  it("every retained table-level privilege it requires was granted at table level (0006 grants the ledger's INSERT per column)", () => {
+    const grants = readMigrations(MIGRATIONS)
+      .filter((m) => m.version < VERSION)
+      .flatMap((m) => statementsOf(m.sql));
+    const required = [
+      ...check.matchAll(/NOT has_table_privilege\('aquadive_app', 'public\.(\w+)', '(\w+)'\)/g),
+    ];
+    expect(required.length).toBeGreaterThan(5);
+    for (const [, table, privilege] of required) {
+      const found = grants.some((g) => {
+        const m = /^GRANT ([A-Z, ]+) ON ([\w, ]+) TO aquadive_app$/.exec(g);
+        return (
+          m !== null && m[1]!.split(", ").includes(privilege!) && m[2]!.split(", ").includes(table!)
+        );
+      });
+      expect([table, privilege, found]).toEqual([table, privilege, true]);
+    }
+  });
+});
+
 /** 0009's two DO blocks: [precondition, self-check]. */
 function blocksOf0009(): [string, string] {
   const sql = readFileSync(join(MIGRATIONS, `${VERSION}.sql`), "utf8").replace(/\r\n/g, "\n");
@@ -171,15 +263,42 @@ async function txCode(pool: Pool, sql: string, values: unknown[] = []): Promise<
   }
 }
 
+/** A fresh database migrated, as aquadive_migrator, through `last` only. */
+async function databaseThrough(last: string): Promise<TestDatabase> {
+  const db = await freshDatabase({ migrate: false });
+  const dir = mkdtempSync(join(tmpdir(), "aqd-roles-"));
+  try {
+    const versions = readMigrations(MIGRATIONS)
+      .map((m) => m.version)
+      .filter((v) => v <= last);
+    for (const v of versions) copyFileSync(join(MIGRATIONS, `${v}.sql`), join(dir, `${v}.sql`));
+    const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), dir);
+    expect(applied).toEqual(versions);
+    expect(applied.at(-1)).toBe(last);
+    return db;
+  } catch (error) {
+    await db.drop();
+    throw error;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusals", () => {
   let db: TestDatabase;
   let admin: Pool;
+  /** Migrated through 0009 only: where 0009's own precondition and self-check hold. */
+  let db0009: TestDatabase;
+  let admin0009: Pool;
   beforeAll(async () => {
     db = await freshDatabase();
     admin = db.pool({ max: 2 });
+    db0009 = await databaseThrough(VERSION);
+    admin0009 = db0009.pool({ max: 1 });
   }, 60_000);
   afterAll(async () => {
     await db?.drop();
+    await db0009?.drop();
   }, 60_000);
 
   it("is applied with its LF checksum; both roles login, NOINHERIT, unelevated, with no membership or ownership", async () => {
@@ -287,15 +406,15 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
     ]);
   });
 
-  it("the precondition refuses missing roles or a missing CONNECT (AQ010); the real catalog passes", async () => {
+  it("at the 0009 boundary: the precondition refuses missing roles or a missing CONNECT (AQ010); the real catalog passes", async () => {
     const [pre] = blocksOf0009();
-    const c = await admin.connect();
+    const c = await admin0009.connect();
     try {
       await c.query(pre);
       for (const [what, ddl] of [
         ["auditor missing", "ALTER ROLE aquadive_auditor RENAME TO aqd_t_renamed_auditor"],
         ["identity missing", "ALTER ROLE aquadive_identity RENAME TO aqd_t_renamed_identity"],
-        ["no CONNECT", `REVOKE CONNECT ON DATABASE ${db.name} FROM aquadive_auditor`],
+        ["no CONNECT", `REVOKE CONNECT ON DATABASE ${db0009.name} FROM aquadive_auditor`],
       ] as const) {
         await c.query("BEGIN");
         try {
@@ -311,9 +430,9 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
     }
   });
 
-  it("the self-check refuses every widened, narrowed or linked variant (AQ011); each is rolled back", async () => {
+  it("at the 0009 boundary: the self-check refuses every widened, narrowed or linked variant (AQ011); each is rolled back", async () => {
     const [, check] = blocksOf0009();
-    const c: PoolClient = await admin.connect();
+    const c: PoolClient = await admin0009.connect();
     try {
       await c.query(check); // the real catalog passes
       for (const [what, ddl] of [
@@ -328,10 +447,10 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
           "identity owns a function",
           "ALTER FUNCTION aquadive_assert(boolean, text, text) OWNER TO aquadive_identity",
         ],
-        ["auditor TEMPORARY", `GRANT TEMPORARY ON DATABASE ${db.name} TO aquadive_auditor`],
+        ["auditor TEMPORARY", `GRANT TEMPORARY ON DATABASE ${db0009.name} TO aquadive_auditor`],
         [
           "identity CREATE on the database",
-          `GRANT CREATE ON DATABASE ${db.name} TO aquadive_identity`,
+          `GRANT CREATE ON DATABASE ${db0009.name} TO aquadive_identity`,
         ],
         ["auditor CREATE on public", "GRANT CREATE ON SCHEMA public TO aquadive_auditor"],
         ["auditor INSERT on the ledger", "GRANT INSERT ON ledger_entries TO aquadive_auditor"],
@@ -579,3 +698,191 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
     expect(await asIdentityAfter("", verifyIdentityPrivileges)).toBe("ok"); // all rolled back
   }, 60_000);
 });
+
+describePg(
+  "P8-9 migration 0010 on PostgreSQL: aquadive_app's identity privileges are revoked",
+  () => {
+    let db: TestDatabase;
+    let admin: Pool;
+    beforeAll(async () => {
+      db = await freshDatabase();
+      admin = db.pool({ max: 1 });
+    }, 60_000);
+    afterAll(async () => {
+      await db?.drop();
+    }, 60_000);
+
+    /** Every ACL entry on public's relations, columns and functions, for every grantee. */
+    const aclOf = async (pool: Pool): Promise<string[]> =>
+      (
+        await pool.query(
+          `WITH acl AS (
+           SELECT c.relname::text AS obj, a.* FROM pg_class c
+             CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.relnamespace = 'public'::regnamespace
+           UNION ALL
+           SELECT c.relname || '.' || t.attname, a.* FROM pg_attribute t
+             JOIN pg_class c ON c.oid = t.attrelid
+             CROSS JOIN LATERAL aclexplode(t.attacl) a WHERE c.relnamespace = 'public'::regnamespace
+           UNION ALL
+           SELECT p.oid::regprocedure::text, a.* FROM pg_proc p
+             CROSS JOIN LATERAL aclexplode(p.proacl) a WHERE p.pronamespace = 'public'::regnamespace)
+         SELECT CASE grantee WHEN 0 THEN 'PUBLIC' ELSE grantee::regrole::text END || ' ' || privilege_type
+                || ' ' || obj || CASE WHEN is_grantable THEN ' +grant' ELSE '' END AS g
+           FROM acl ORDER BY 1`,
+        )
+      ).rows.map((r) => r.g as string);
+
+    it("0009 → 0010: app runs the identity store before and is refused after (42501); exactly 0005's 19 grants disappear, for app only; data is unchanged", async () => {
+      const staged = await databaseThrough(VERSION);
+      try {
+        const owner = staged.pool({ max: 1 });
+        const app = new PgIdentityStore(staged.rolePool("app", { max: 1 }));
+        const identity = new PgIdentityStore(staged.rolePool("identity", { max: 1 }));
+        const digest = () => createHash("sha256").update(randomBytes(32)).digest();
+        const guest = (tokenHash: Buffer) => ({
+          playerId: randomUUID(),
+          sessionId: randomUUID(),
+          tokenHash,
+          absoluteSeconds: 3600,
+        });
+        // At the 0009 boundary (D-4) the runtime role still runs every identity operation.
+        const [tokenHash, ticketHash, spare] = [digest(), digest(), digest()];
+        const g = guest(tokenHash);
+        await app.createGuest(g);
+        expect(await app.authenticate(tokenHash, 3600)).toMatchObject({ playerId: g.playerId });
+        expect(await app.issueTicket(g.sessionId, ticketHash, 30, 3600)).not.toBeNull();
+        expect(await app.redeemTicket(ticketHash, 3600)).toMatchObject({ playerId: g.playerId });
+        expect(await app.liveSessions([g.sessionId], 3600)).toEqual(new Set([g.sessionId]));
+        const ended = digest();
+        await app.createGuest(guest(ended));
+        expect(await app.revokeByToken(ended, "logout")).toMatchObject({ revokedNow: true });
+        expect(await app.issueTicket(g.sessionId, spare, 30, 3600)).not.toBeNull();
+
+        const rows = async () =>
+          (
+            await owner.query(
+              `SELECT (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM players p) AS players,
+                    (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM sessions s) AS sessions,
+                    (SELECT jsonb_agg(to_jsonb(k) ORDER BY k.ticket_hash) FROM ws_tickets k) AS tickets`,
+            )
+          ).rows[0];
+        const [aclBefore, rowsBefore] = [await aclOf(owner), await rows()];
+        const { applied } = await migrate(staged.rolePool("migrator", { max: 1 }), MIGRATIONS);
+        expect(applied).toEqual([REVOKE_VERSION]);
+        const aclAfter = await aclOf(owner);
+        expect(await rows()).toEqual(rowsBefore);
+
+        expect(aclAfter.filter((g) => !aclBefore.includes(g))).toEqual([]);
+        expect(aclBefore.filter((g) => !aclAfter.includes(g)).sort()).toEqual(
+          [
+            "EXECUTE identity_players_guard()",
+            "EXECUTE identity_sessions_guard()",
+            "EXECUTE identity_tickets_guard()",
+            "INSERT players.id",
+            "INSERT players.kind",
+            "INSERT sessions.expires_at",
+            "INSERT sessions.id",
+            "INSERT sessions.player_id",
+            "INSERT sessions.token_hash",
+            "INSERT ws_tickets.expires_at",
+            "INSERT ws_tickets.session_id",
+            "INSERT ws_tickets.ticket_hash",
+            "SELECT players",
+            "SELECT sessions",
+            "SELECT ws_tickets",
+            "UPDATE sessions.last_seen_at",
+            "UPDATE sessions.revoked_at",
+            "UPDATE sessions.revoked_reason",
+            "UPDATE ws_tickets.used_at",
+          ]
+            .map((g) => `aquadive_app ${g}`)
+            .sort(),
+        );
+
+        // Refused on the SAME connections that worked before.
+        for (const [what, run] of [
+          ["createGuest", () => app.createGuest(guest(digest()))],
+          ["authenticate", () => app.authenticate(tokenHash, 3600)],
+          ["issueTicket", () => app.issueTicket(g.sessionId, digest(), 30, 3600)],
+          ["redeemTicket", () => app.redeemTicket(spare, 3600)],
+          ["revoke", () => app.revoke(g.sessionId, "admin")],
+          ["revokeByToken", () => app.revokeByToken(tokenHash, "logout")],
+          ["liveSessions", () => app.liveSessions([g.sessionId], 3600)],
+        ] as [string, () => Promise<unknown>][]) {
+          expect([what, await code(run())]).toEqual([what, "42501"]);
+        }
+        expect(await rows()).toEqual(rowsBefore);
+        // The identity role takes over the sessions and tickets app created.
+        expect(await identity.redeemTicket(spare, 3600)).toMatchObject({ playerId: g.playerId });
+        expect(await identity.revoke(g.sessionId, "admin")).toBe(true);
+      } finally {
+        await staged.drop();
+      }
+    }, 60_000);
+
+    it("is applied with its LF checksum; its self-check passes and refuses every regranted, lost or changed privilege (AQ011; rolled back)", async () => {
+      const f = readMigrations(MIGRATIONS).find((m) => m.version === REVOKE_VERSION)!;
+      const rec = await admin.query("SELECT sha256 FROM schema_migrations WHERE version = $1", [
+        REVOKE_VERSION,
+      ]);
+      expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
+      const { check } = revokeMigration();
+      const c = await admin.connect();
+      try {
+        await c.query(check); // the real catalog passes
+        for (const ddl of [
+          // 1. app regains an identity privilege: table level…
+          ...["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"].flatMap(
+            (p) =>
+              ["players", "sessions", "ws_tickets"].map(
+                (t) => `GRANT ${p} ON ${t} TO aquadive_app`,
+              ),
+          ),
+          // …or on one column only…
+          "GRANT SELECT (id) ON players TO aquadive_app",
+          "GRANT SELECT (token_hash) ON sessions TO aquadive_app",
+          "GRANT SELECT (ticket_hash) ON ws_tickets TO aquadive_app",
+          "GRANT INSERT (id) ON players TO aquadive_app",
+          "GRANT UPDATE (revoked_at) ON sessions TO aquadive_app",
+          "GRANT UPDATE (used_at) ON ws_tickets TO aquadive_app",
+          "GRANT REFERENCES (id) ON players TO aquadive_app",
+          // …or through PUBLIC, or a guard function.
+          "GRANT SELECT (id) ON players TO PUBLIC",
+          "GRANT DELETE ON sessions TO PUBLIC",
+          "GRANT EXECUTE ON FUNCTION identity_players_guard() TO aquadive_app",
+          "GRANT EXECUTE ON FUNCTION identity_sessions_guard() TO aquadive_app",
+          "GRANT EXECUTE ON FUNCTION identity_tickets_guard() TO PUBLIC",
+          // 2. app loses a privilege it must keep.
+          "REVOKE UPDATE (epoch) ON authority_lease FROM aquadive_app",
+          "REVOKE INSERT ON audit_log FROM aquadive_app",
+          "REVOKE INSERT (idempotency_key) ON ledger_transactions FROM aquadive_app",
+          "REVOKE INSERT (amount_minor) ON ledger_entries FROM aquadive_app",
+          "REVOKE UPDATE (balance_minor) ON ledger_accounts FROM aquadive_app",
+          "REVOKE EXECUTE ON FUNCTION lease_transition_guard() FROM aquadive_app",
+          // 3. a 0009 role loses one of its privileges.
+          "REVOKE SELECT ON sessions FROM aquadive_identity",
+          "REVOKE UPDATE (used_at) ON ws_tickets FROM aquadive_identity",
+          "REVOKE EXECUTE ON FUNCTION identity_players_guard() FROM aquadive_identity",
+          "REVOKE SELECT (id) ON players FROM aquadive_auditor",
+        ]) {
+          await c.query("BEGIN");
+          try {
+            await c.query(ddl);
+            expect([ddl, await code(c.query(check))]).toEqual([ddl, "AQ011"]);
+          } finally {
+            await c.query("ROLLBACK");
+          }
+        }
+        await c.query(check); // every variant was rolled back
+      } finally {
+        c.release();
+      }
+    }, 60_000);
+
+    it("0009's self-check refuses the 0010 state (AQ011): it holds only at its own boundary", async () => {
+      const [pre, check] = blocksOf0009();
+      expect(await code(admin.query(pre))).toBe("ok");
+      expect(await code(admin.query(check))).toBe("AQ011");
+    });
+  },
+);

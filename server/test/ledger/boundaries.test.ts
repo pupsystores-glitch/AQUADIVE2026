@@ -35,7 +35,8 @@ const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
  * migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's; 0007 is
  * P8-9d-3 Stage A's (authority epoch fencing hardening); 0008 is P8-9d-4 Stage A1's (OD-H2 lease
  * transition guard, acquisition-audit constraint trigger, partial audit index); 0009 is P8-9
- * Security & Roles Stage A's (aquadive_identity and aquadive_auditor, grants only).
+ * Security & Roles Stage A's (aquadive_identity and aquadive_auditor, grants only); 0010 is
+ * P8-9's revocation of the runtime role's 0005 identity privileges.
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -47,6 +48,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0007_p8_9d_fencing": "b7565e4669c06679440f122d829b270d72939ca4c867dacdec1d5221751321db",
   "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
   "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
+  "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
 };
 
 const walk = (dir: string): string[] =>
@@ -231,7 +233,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0009 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0008 unchanged", () => {
+  it("migration inventory: 0010 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0009 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -245,6 +247,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0007_p8_9d_fencing.sql",
       "0008_p8_9d_lease_integrity.sql",
       "0009_p8_9_security_roles.sql",
+      "0010_p8_9_identity_revoke.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
