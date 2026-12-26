@@ -2896,4 +2896,55 @@ The failure records are kept.
 - **Unchanged and unresolved:** D-O6, D-O9, D-A10, D-ACT, D-HB, D-LNX and D-CLOSE, and the open items of §54.4.
 - **Risks accepted:** none.
 
+## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
+
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 57.1 Decision register
+
+- **D-O9-1.** Option B (revoke and isolate unnecessary advisory-lock privileges) is the approved first implementation target. Option C (Option B plus ledger row locks, removing the capability from `aquadive_app`) is the preferred later direction, subject to a separate ledger feasibility and correctness review before P8-10 activation. Option C implementation is NOT authorized.
+- **D-O9-2.** The capability `aquadive_app` keeps under Option B is accepted temporarily, for isolated local development only. Option B alone is not full O-9 closure. No production or public/network acceptance is granted.
+- **D-O9-3.** Restricting application roles to their designated databases is an approved design objective. CONNECT and `pg_hba.conf` compatibility is to be evaluated, including bootstrap, migration, maintenance and recovery. No cluster change, CONNECT revocation or `pg_hba.conf` edit is authorized.
+- **D-O9-4.** Fail-closed startup is the intended objective for the relevant runtime paths when required hardening is absent or cannot be verified. It is designed consistently with the identity checks, Authority readiness and O-6; startup verification is distinct from continuous drift detection. No runtime change is authorized.
+- **D-O9-5.** Closure requires demonstrated effective privilege restrictions, database isolation, bootstrap and migration compatibility, regression coverage and an explicit decision on the remaining app and migrator capabilities. Verification is bounded and non-disruptive where possible. Intentional lock-table exhaustion is NOT authorized. Linux qualification is required before final P8-9 closure.
+
+### 57.2 Architecture (static analysis; not executed)
+
+- PostgreSQL lets every role take advisory locks by default. Two harms follow: a role can block another's computable lock key in the same database, and one session in any database may exhaust the cluster-wide lock table (not demonstrated).
+- Option B revokes PUBLIC EXECUTE per application database, as the administrator, and grants `pg_advisory_xact_lock(bigint)` back to the app and migrator only. It is not a numbered migration.
+- The function inventory (21 signatures in the local PostgreSQL 16 catalog files) must be verified against each actual target server.
+- Effective privileges include PUBLIC grants and privileges reachable through role membership; both must be verified.
+- New databases, templates and restored databases may be unhardened; they need preparation and verification.
+
+### 57.3 Residual risks, dependencies and open decisions
+
+- **Temporary residual (local development only):** a compromised `aquadive_app` credential can still cause both harms under Option B. The migrator keeps the same function.
+- **Unresolved until authorized:** cross-database CONNECT, continuous drift detection (O-6) and Linux behaviour.
+- **Dependencies:** O-6 should cover these privileges; A10 is independent; Holder-Binding is designed alongside Option C and decided before P8-10; only Option C requires ledger requalification (G-1, G-3); P8-10 stays blocked until O-9 is qualified, Option C is reviewed and Holder-Binding is decided.
+- **Rollback:** Option B is reversed by re-granting to PUBLIC, without touching data; if startup enforcement is enabled, both must be reversed together. Option C would need more than a code revert.
+- **Open:** whether to implement Option C; CONNECT revocation versus `pg_hba.conf`; template hardening; which paths enforce at startup and when; the remaining app and migrator capabilities; the closing evidence for lock-table exhaustion.
+- **Next proposed task** (at decision time): authorization of Option B Stage A. Given on 2026-12-27 (§57.4).
+
+### 57.4 Option B Stage A (local only, 2026-12-27)
+
+> Kept as recorded at the end of Stage A. The Windows qualification listed as outstanding below has since passed (§57.5).
+
+- **Placement:** `prepareSchema` (`server/src/persistence/roles.ts`) gained one atomic `DO` statement, run per database by a superuser. No numbered migration, no runtime change.
+- **Policy:** all 21 built-in advisory signatures lose PUBLIC and five-role EXECUTE; `aquadive_app` and `aquadive_migrator` keep only `pg_advisory_xact_lock(bigint)`; identity, reader and auditor keep none. Other roles' direct grants are untouched.
+- **Fail closed:** not a superuser, unexpected inventory, or any effective difference from the policy (PUBLIC and role membership included) changes no advisory privilege (`AQ060` – `AQ062`).
+- **Residual:** the app and migrator keep both harms, and unprepared databases stay open. **Partial mitigation only.**
+- **Outstanding:** database isolation (D-O9-3), startup enforcement (D-O9-4), drift detection (O-6), Option C review, Windows and Linux qualification. **O-9 stays OPEN.**
+- Details, bootstrap requirements and recovery: `server/README.md` §34.13.
+
+### 57.5 Option B Stage B: Windows PostgreSQL qualification (2026-12-27)
+
+- **Result: PASSED on Windows (PostgreSQL 16.16).** Focused tests 30 passed, 0 failed; regression 786 passed, 0 failed, 5 skipped (the fence races); fence races 5/5 twice, run separately from an external test copy in which only the pinned cluster identifier was changed. Not Linux qualification and not production readiness.
+- **Correction:** the first focused attempt was 29/30 because of a test defect, a connection pool of one. Only the test changed (maximum 2), not `roles.ts`.
+- **Privileges:** the policy of §57.4 holds effectively and in live calls; all other calls by the five roles are refused (`42501`).
+- **Rollback:** a failed run changes no advisory privilege, a caller's `ROLLBACK` reverts the hardening, and re-granting to PUBLIC restores PostgreSQL's open access.
+- **Known defect, not fixed:** concurrent `prepareSchema` calls on one database can fail with `XX000`. The cause is the two older schema statements, not the hardening statement. No runtime path calls it; prepare each database from one caller at a time.
+- **Remaining exposure:** databases that were not prepared, such as `postgres`, still let PUBLIC execute all 21 functions.
+- **Outstanding:** database isolation (D-O9-3), startup enforcement (D-O9-4), drift detection (O-6), dump and restore qualification, the decision on the remaining app and migrator capability (with the Option C review), the closing evidence for lock-table exhaustion, and Linux qualification. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Next proposed task:** the D-O9-4 design; it needs its own authorization. Details and evidence: `server/README.md` §34.14.
+
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

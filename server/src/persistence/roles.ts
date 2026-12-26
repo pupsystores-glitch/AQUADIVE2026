@@ -3,7 +3,9 @@
 // Administrator steps (a SUPERUSER, never the Authority):
 //   bootstrapRoles   creates or updates the five login roles, cluster-wide, with passwords the
 //                    operator supplies (never generated, printed or logged here);
-//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the five roles only.
+//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the five roles only;
+//   prepareSchema    per database, connected to it: the public schema, and the advisory-lock
+//                    function privileges (O-9, Option B).
 // Migrations 0003 (migrator, app, reader) and 0009 (identity, auditor) then grant the table
 // privileges (as the schema owner).
 //
@@ -135,14 +137,122 @@ export async function prepareDatabase(admin: Admin, dbName: string): Promise<voi
   );
 }
 
+// ── Advisory-lock function privileges (P8-9 O-9, Option B: owner decisions D-O9-1 … D-O9-5) ──────
+//
+// PostgreSQL lets every role execute the built-in advisory-lock functions. prepareSchema removes
+// that in the database it is connected to: PUBLIC and the five roles lose EXECUTE on all of them,
+// and only the app (ledger subject lock) and the migrator (migration lock) get back
+// pg_advisory_xact_lock(bigint). PARTIAL mitigation: those two can still block a computable key or
+// fill the cluster-wide lock table, and other databases are not covered. O-9 stays open.
+
+/** PostgreSQL 16's built-in advisory-lock functions, as "<name>(<argument types>)". */
+export const ADVISORY_FUNCTIONS: readonly string[] = Object.freeze([
+  ...[
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+  ].flatMap((name) => [`${name}(bigint)`, `${name}(integer, integer)`]),
+  "pg_advisory_unlock_all()",
+]);
+
+/** The one advisory function any of the five roles keeps, and the roles that keep it. */
+export const ADVISORY_ALLOWED = Object.freeze({
+  signature: "pg_advisory_xact_lock(bigint)",
+  roles: Object.freeze([ROLES.app, ROLES.migrator]),
+});
+
+const sqlList = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ");
+const FIVE_ROLES = Object.values(ROLES);
+/** pg_proc rows of pg_catalog that carry an advisory-lock name, with their signature. */
+const ADVISORY_PROCS = `SELECT p.oid, p.prolang,
+         (p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')') COLLATE "C" AS signature
+    FROM pg_catalog.pg_proc p
+   WHERE p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+     AND p.proname ~ '^pg_(try_)?advisory_'`;
+
 /**
- * Per database, connected TO that database as the administrator: the `public` schema belongs to
- * the migrator (on PostgreSQL 15+ it belongs to pg_database_owner, which prepareDatabase made the
- * migrator) and PUBLIC may not create in it.
+ * ONE statement, so it runs on one physical connection and is atomic without BEGIN / COMMIT (a
+ * caller's own transaction stays the caller's): any failure leaves every advisory privilege as it
+ * was. Fails closed:
+ *   AQ060  not a superuser (PostgreSQL would only WARN on a REVOKE it cannot perform);
+ *   AQ061  the catalog's advisory functions are not exactly ADVISORY_FUNCTIONS, all built in
+ *          (initdb OID, internal language);
+ *   AQ062  after the change some role still holds, itself or through any role it is a member of
+ *          (SET ROLE included), more or less than ADVISORY_ALLOWED, or a grant option. A grant
+ *          made by another grantor survives the REVOKE and ends up here.
+ * Grants to other roles, and all other privileges, are left alone.
+ */
+export const ADVISORY_HARDENING_SQL = `DO $o9$
+DECLARE
+  present text[];
+  wanted text[];
+BEGIN
+  IF (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user) IS NOT TRUE THEN
+    RAISE EXCEPTION 'advisory privileges: a superuser is required' USING ERRCODE = 'AQ060';
+  END IF;
+  -- Concurrent runs of this statement on one database serialize (same catalog rows).
+  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('aquadive|advisory-privileges'));
+
+  SELECT pg_catalog.array_agg(a.signature ORDER BY a.signature) INTO present
+    FROM (${ADVISORY_PROCS}) a;
+  SELECT pg_catalog.array_agg(w COLLATE "C" ORDER BY w COLLATE "C") INTO wanted
+    FROM pg_catalog.unnest(ARRAY[${sqlList(ADVISORY_FUNCTIONS)}]) w;
+  IF present IS DISTINCT FROM wanted OR EXISTS (
+    SELECT 1 FROM (${ADVISORY_PROCS}) a JOIN pg_catalog.pg_language l ON l.oid = a.prolang
+     WHERE a.oid >= 16384::oid OR l.lanname <> 'internal'
+  ) THEN
+    RAISE EXCEPTION 'advisory privileges: unexpected function inventory' USING ERRCODE = 'AQ061';
+  END IF;
+
+  REVOKE ALL ON FUNCTION
+    ${ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(",\n    ")}
+    FROM PUBLIC, ${FIVE_ROLES.join(", ")};
+  GRANT EXECUTE ON FUNCTION pg_catalog.${ADVISORY_ALLOWED.signature}
+    TO ${ADVISORY_ALLOWED.roles.join(", ")};
+
+  IF EXISTS (
+    SELECT 1 FROM (${ADVISORY_PROCS}) a
+     WHERE pg_catalog.has_function_privilege('public', a.oid, 'EXECUTE')
+  ) OR EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_roles login
+      JOIN pg_catalog.pg_roles held ON pg_catalog.pg_has_role(login.oid, held.oid, 'MEMBER')
+     CROSS JOIN (${ADVISORY_PROCS}) a
+     WHERE login.rolname IN (${sqlList(FIVE_ROLES)})
+       AND (pg_catalog.has_function_privilege(held.oid, a.oid, 'EXECUTE WITH GRANT OPTION')
+            OR (pg_catalog.has_function_privilege(held.oid, a.oid, 'EXECUTE')
+                AND NOT (login.rolname IN (${sqlList(ADVISORY_ALLOWED.roles)})
+                         AND a.signature = '${ADVISORY_ALLOWED.signature}')))
+  ) OR EXISTS (
+    SELECT 1 FROM (${ADVISORY_PROCS}) a
+     CROSS JOIN pg_catalog.unnest(ARRAY[${sqlList(ADVISORY_ALLOWED.roles)}]) keeper
+     WHERE a.signature = '${ADVISORY_ALLOWED.signature}'
+       AND NOT pg_catalog.has_function_privilege(keeper, a.oid, 'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'advisory privileges: effective privileges differ from the policy'
+      USING ERRCODE = 'AQ062';
+  END IF;
+END
+$o9$`;
+
+/**
+ * Per database, connected TO that database as the administrator (a superuser): the `public` schema
+ * belongs to the migrator (on PostgreSQL 15+ it belongs to pg_database_owner, which
+ * prepareDatabase made the migrator), PUBLIC may not create in it, and the advisory-lock
+ * privileges are hardened (above). Idempotent. A database that is new or restored is not hardened
+ * until this has run on it.
  */
 export async function prepareSchema(admin: Admin): Promise<void> {
   await admin.query(`ALTER SCHEMA public OWNER TO ${ROLES.migrator}`);
   await admin.query("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
+  await admin.query(ADVISORY_HARDENING_SQL);
 }
 
 export interface PrivilegeReport {
@@ -235,7 +345,8 @@ export async function assertLeastPrivilege(pool: Pool): Promise<PrivilegeReport>
 // belong to (fail closed). A query that fails is rethrown unchanged: the caller classifies it as a
 // database failure. Catalog formats are PostgreSQL 16 behaviour and qualified only by the
 // PostgreSQL tests. NOT checked here (separately gated): a re-check per connection or while the
-// runtime runs (O-6); PUBLIC advisory locks (O-9); large objects, types, languages, foreign data,
+// runtime runs (O-6); advisory-function privileges (O-9: hardened by prepareSchema, not checked
+// at startup); large objects, types, languages, foreign data,
 // and grants in other databases of the cluster.
 
 /** The fixed, value-free reasons `verifyIdentityRole` / `verifyIdentityPrivileges` refuse a role. */

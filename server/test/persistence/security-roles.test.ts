@@ -20,6 +20,9 @@ import { sqlState } from "../../src/persistence/db";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
 import {
+  ADVISORY_ALLOWED,
+  ADVISORY_FUNCTIONS,
+  ADVISORY_HARDENING_SQL,
   assertLeastPrivilege,
   bootstrapRoles,
   type CatalogQueryable,
@@ -27,6 +30,7 @@ import {
   IDENTITY_CONTRACT,
   IDENTITY_ROLE_SQL,
   prepareDatabase,
+  prepareSchema,
   ROLES,
   type RoleKey,
   verifyIdentityPrivileges,
@@ -114,6 +118,64 @@ describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database 
       "REVOKE ALL ON DATABASE aqd_t_000000000000 FROM PUBLIC",
       "GRANT CONNECT ON DATABASE aqd_t_000000000000 TO aquadive_migrator, aquadive_app, aquadive_reader, aquadive_identity, aquadive_auditor",
     ]);
+  });
+});
+
+describe("O-9 advisory-lock hardening (static and scripted administrator, NOT database evidence)", () => {
+  const PAIRED = [
+    "lock",
+    "lock_shared",
+    "unlock",
+    "unlock_shared",
+    "xact_lock",
+    "xact_lock_shared",
+  ].map((n) => `pg_advisory_${n}`);
+  const TRY = ["lock", "lock_shared", "xact_lock", "xact_lock_shared"].map(
+    (n) => `pg_try_advisory_${n}`,
+  );
+
+  it("the inventory is PostgreSQL 16's 21 signatures; app and migrator keep only xact_lock(bigint)", () => {
+    const expected = [...PAIRED, ...TRY].flatMap((n) => [`${n}(bigint)`, `${n}(integer, integer)`]);
+    expected.push("pg_advisory_unlock_all()");
+    expect(expected).toHaveLength(21);
+    expect([...ADVISORY_FUNCTIONS].sort()).toEqual(expected.sort());
+    expect(Object.isFrozen(ADVISORY_FUNCTIONS)).toBe(true);
+    expect(ADVISORY_ALLOWED).toEqual({
+      signature: "pg_advisory_xact_lock(bigint)",
+      roles: ["aquadive_app", "aquadive_migrator"],
+    });
+  });
+
+  it("prepareSchema keeps its two statements and adds one atomic DO statement, with no transaction control", async () => {
+    const admin = fakeAdmin(true);
+    await prepareSchema(admin as never);
+    expect(admin.log).toEqual([
+      "ALTER SCHEMA public OWNER TO aquadive_migrator",
+      "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+      ADVISORY_HARDENING_SQL,
+    ]);
+    expect(ADVISORY_HARDENING_SQL).toMatch(/^DO \$o9\$\n[\s\S]*\nEND\n\$o9\$$/);
+    expect(ADVISORY_HARDENING_SQL).not.toMatch(/\b(COMMIT|ROLLBACK|SAVEPOINT|EXCEPTION WHEN)\b/);
+  });
+
+  it("the statement refuses before it changes anything, revokes all 21, grants only xact_lock(bigint), then verifies", () => {
+    const sql = ADVISORY_HARDENING_SQL;
+    const at = (needle: string) => {
+      const i = sql.indexOf(needle);
+      expect(i, needle).toBeGreaterThan(-1);
+      return i;
+    };
+    const order = ["'AQ060'", "'AQ061'", "REVOKE ALL ON FUNCTION", "GRANT EXECUTE", "'AQ062'"];
+    expect(order.map(at)).toEqual(order.map(at).sort((a, b) => a - b));
+    const revoke = /REVOKE ALL ON FUNCTION\s+([\s\S]*?)\s+FROM ([^;]+);/.exec(sql)!;
+    expect(revoke[1]!.split(",\n").map((f) => f.trim())).toEqual(
+      ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`),
+    );
+    expect(revoke[2]!.split(", ")).toEqual(["PUBLIC", ...Object.values(ROLES)]);
+    expect(sql.match(/\bGRANT EXECUTE ON\b[^;]+;/g)).toEqual([
+      "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint)\n    TO aquadive_app, aquadive_migrator;",
+    ]);
+    expect(sql).not.toMatch(/\bCASCADE\b|\bON DATABASE\b|\bALL FUNCTIONS\b/);
   });
 });
 
@@ -886,3 +948,187 @@ describePg(
     });
   },
 );
+
+/** SQL argument list for one signature of ADVISORY_FUNCTIONS (arbitrary keys, never contended). */
+const advisoryCall = (signature: string) =>
+  `SELECT ${signature.replace(/\(.*\)$/, "")}(${
+    signature.endsWith("()") ? "" : signature.endsWith("(bigint)") ? "919191::bigint" : "9191, 9191"
+  })`;
+
+describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per database)", () => {
+  let db: TestDatabase;
+  let admin: Pool;
+  beforeAll(async () => {
+    db = await freshDatabase(); // prepareDatabase + prepareSchema + every migration
+    admin = db.pool({ max: 2 });
+  }, 60_000);
+  afterAll(async () => {
+    await db?.drop();
+  }, 60_000);
+
+  /** The stored ACL of every advisory function of this database. */
+  const advisoryAcl = async (pool: Pool) =>
+    (
+      await pool.query(
+        `SELECT p.oid::regprocedure::text AS f, p.proacl::text AS acl FROM pg_proc p
+          WHERE p.pronamespace = 'pg_catalog'::regnamespace
+            AND p.proname ~ '^pg_(try_)?advisory_' ORDER BY 1`,
+      )
+    ).rows as { f: string; acl: string | null }[];
+  const publicCanRun = async (pool: Pool) =>
+    (
+      await pool.query(
+        `SELECT count(*)::int AS n FROM pg_proc p
+          WHERE p.pronamespace = 'pg_catalog'::regnamespace
+            AND p.proname ~ '^pg_(try_)?advisory_'
+            AND has_function_privilege('public', p.oid, 'EXECUTE')`,
+      )
+    ).rows[0].n as number;
+
+  /** prepareSchema after `ddl`, on the administrator in one transaction that is rolled back. */
+  async function prepareAfter(ddl: string): Promise<string> {
+    const c = await admin.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query(ddl);
+      return await code(prepareSchema(c));
+    } finally {
+      await c.query("ROLLBACK").catch(() => undefined);
+      c.release();
+    }
+  }
+
+  it("the server's inventory is exactly the 21 expected signatures; PUBLIC executes none", async () => {
+    const r = await admin.query(
+      `SELECT proname || '(' || oidvectortypes(proargtypes) || ')' AS s FROM pg_proc
+        WHERE pronamespace = 'pg_catalog'::regnamespace AND proname ~ '^pg_(try_)?advisory_'`,
+    );
+    expect(r.rows.map((x) => x.s as string).sort()).toEqual([...ADVISORY_FUNCTIONS].sort());
+    expect(await publicCanRun(admin)).toBe(0);
+  });
+
+  it("effective matrix over every reachable role: app and migrator xact_lock(bigint) only; identity, reader, auditor nothing", async () => {
+    const r = await admin.query(
+      `SELECT login.rolname AS role,
+              p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS s
+         FROM pg_roles login
+         JOIN pg_roles held ON pg_has_role(login.oid, held.oid, 'MEMBER')
+        CROSS JOIN pg_proc p
+        WHERE login.rolname = ANY ($1) AND p.pronamespace = 'pg_catalog'::regnamespace
+          AND p.proname ~ '^pg_(try_)?advisory_'
+          AND has_function_privilege(held.oid, p.oid, 'EXECUTE')
+        ORDER BY 1, 2`,
+      [Object.values(ROLES)],
+    );
+    expect(r.rows).toEqual(
+      ADVISORY_ALLOWED.roles.map((role) => ({ role, s: ADVISORY_ALLOWED.signature })),
+    );
+  });
+
+  it("live: only app and migrator run xact_lock(bigint); every other call by any of the five roles is 42501", async () => {
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      const pool = db.rolePool(key, { max: 1 });
+      const keeps = key === "app" || key === "migrator";
+      for (const f of ADVISORY_FUNCTIONS) {
+        const want = keeps && f === ADVISORY_ALLOWED.signature ? "ok" : "42501";
+        expect([key, f, await txCode(pool, advisoryCall(f))]).toEqual([key, f, want]);
+      }
+    }
+  }, 60_000);
+
+  it("repeat and concurrent runs leave the same ACLs; grants to other roles and unrelated functions are preserved", async () => {
+    const own = await freshDatabase({ migrate: false });
+    try {
+      const pool = own.pool({ max: 2 });
+      await pool.query(
+        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO pg_monitor",
+      );
+      const unrelated = async () =>
+        (
+          await pool.query(
+            `SELECT proname, proacl::text AS acl FROM pg_proc
+              WHERE proname IN ('hashtext', 'pg_sleep', 'pg_backend_pid') ORDER BY 1, 2`,
+          )
+        ).rows;
+      const [acl, other] = [await advisoryAcl(pool), await unrelated()];
+      const run = async () => {
+        const c = await pool.connect();
+        try {
+          await prepareSchema(c);
+        } finally {
+          c.release();
+        }
+      };
+      await run();
+      // Only the hardening statement serializes itself; the two schema statements do not.
+      await Promise.all([pool.query(ADVISORY_HARDENING_SQL), pool.query(ADVISORY_HARDENING_SQL)]);
+      expect(await advisoryAcl(pool)).toEqual(acl);
+      expect(await unrelated()).toEqual(other);
+      expect(
+        (
+          await pool.query(
+            "SELECT has_function_privilege('pg_monitor', 'pg_advisory_lock(bigint)', 'EXECUTE') AS x",
+          )
+        ).rows,
+      ).toEqual([{ x: true }]);
+    } finally {
+      await own.drop();
+    }
+  }, 60_000);
+
+  it("direct grants to the five roles are removed; inherited or SET ROLE access, a non-superuser and an unknown function are refused (rolled back)", async () => {
+    const direct = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
+    expect(
+      await prepareAfter(
+        `GRANT EXECUTE ON FUNCTION ${direct} TO PUBLIC;
+         GRANT EXECUTE ON FUNCTION ${direct} TO ${Object.values(ROLES).join(", ")}`,
+      ),
+    ).toBe("ok");
+    for (const [ddl, sqlstate] of [
+      ["GRANT aquadive_app TO aquadive_identity", "AQ062"],
+      ["GRANT aquadive_migrator TO aquadive_reader", "AQ062"],
+      [
+        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO pg_monitor; GRANT pg_monitor TO aquadive_auditor",
+        "AQ062",
+      ],
+      [
+        "CREATE FUNCTION pg_catalog.pg_advisory_aqd_t() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "AQ061",
+      ],
+      ["SET LOCAL ROLE aquadive_migrator", "AQ060"], // owns public: only the DO statement refuses
+    ] as const) {
+      expect([ddl, await prepareAfter(ddl)]).toEqual([ddl, sqlstate]);
+    }
+    expect(await publicCanRun(admin)).toBe(0);
+  }, 60_000);
+
+  it("a failure after the REVOKE leaves no partial hardening (committed state, autocommit)", async () => {
+    const own = await freshDatabase({ migrate: false });
+    try {
+      const pool = own.pool({ max: 2 });
+      const all = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
+      const c = await pool.connect();
+      try {
+        // Back to PostgreSQL's open default, plus a grant by another grantor, which a
+        // superuser's REVOKE does not remove: the final verification must then refuse.
+        await c.query(`GRANT EXECUTE ON FUNCTION ${all} TO PUBLIC`);
+        await c.query(
+          "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO pg_monitor WITH GRANT OPTION",
+        );
+        await c.query("SET ROLE pg_monitor");
+        await c.query(
+          "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO aquadive_reader",
+        );
+        await c.query("RESET ROLE");
+        const before = await advisoryAcl(pool);
+        expect(await code(prepareSchema(c))).toBe("AQ062");
+        expect(await advisoryAcl(pool)).toEqual(before);
+        expect(await publicCanRun(pool)).toBe(ADVISORY_FUNCTIONS.length);
+      } finally {
+        c.release();
+      }
+    } finally {
+      await own.drop();
+    }
+  }, 60_000);
+});
