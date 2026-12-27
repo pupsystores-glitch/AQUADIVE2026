@@ -702,10 +702,16 @@ describePg(
     it("drains without interrupting: the open round ends, its reveal is stored, nothing opens; no stop", async () => {
       const { pool, k, store, chainId, ev } = await setup("drain-ok");
       const timeline: string[] = [];
+      let drainHandled = () => {};
+      const drained = new Promise<void>((resolve) => (drainHandled = resolve));
       const authority = {
         drain: async () => {
           timeline.push("drain");
-          await store.ingest(chainId, ev.halting);
+          try {
+            await store.ingest(chainId, ev.halting);
+          } finally {
+            drainHandled();
+          }
           return "halting";
         },
         stop: async () => void timeline.push("stop"),
@@ -713,7 +719,14 @@ describePg(
       const drain = new DrainController({ pool, lease: k, chainId, authority, pollMs: 25 });
       const run = drain.run();
       expect(drain.run()).toBe(run); // idempotent: one drain, one report
-      await sleep(300);
+      // Wait for the Authority's drain itself (it follows two database round trips), bounded; a run
+      // that ends or fails first ends the wait too.
+      let timer: NodeJS.Timeout | undefined;
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("the drain was never invoked")), 10_000);
+      });
+      await Promise.race([drained, run, expired]).finally(() => clearTimeout(timer));
+      await sleep(300); // observation only: several polls pass with the round still open
       expect(timeline).toEqual(["drain"]); // round 1 still diving: waiting, never stopping
       await store.ingest(chainId, ev.end1);
       await sleep(300);
