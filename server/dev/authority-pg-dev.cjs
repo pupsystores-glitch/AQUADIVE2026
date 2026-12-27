@@ -14,7 +14,10 @@
 //      anything listens or the lease is touched (P8-9 O-9, D-O9-4): any role but aquadive_app, a
 //      database whose advisory-lock functions are not hardened exactly (persistence/roles.ts
 //      `verifyAdvisoryPrivileges`; --migrate 1 checks aquadive_migrator the same way before it
-//      migrates), and migrations that are not current. A refusal prints a fixed stage and detail;
+//      migrates), a cluster where the role can connect to a database that is not AQUADIVE's
+//      (D-O9-3, `verifyDatabaseIsolation`, again for both roles; isolate it with
+//      dev/pg-roles-dev.cjs --isolate 1), and migrations that are not current. A refusal prints a
+//      fixed stage and detail;
 //   2. STANDBY: listen (GET /health/ready → 200 {"status":"standby"}), poll the lease every
 //      --poll-ms until acquired (prints {"standby":true,…} once). A lease that was not released is
 //      taken only after it was seen unchanged for a full TTL (persistence/lease.ts);
@@ -149,8 +152,13 @@ async function main() {
   const { FencedRoundSource } = p("persistence/fenced-source.js");
   const { PublicationGate } = p("persistence/publication-gate.js");
   const { latestRounds } = p("persistence/history.js");
-  const { AdvisoryPrivilegeError, assertLeastPrivilege, verifyAdvisoryPrivileges } =
-    p("persistence/roles.js");
+  const {
+    AdvisoryPrivilegeError,
+    assertLeastPrivilege,
+    DatabaseIsolationError,
+    verifyAdvisoryPrivileges,
+    verifyDatabaseIsolation,
+  } = p("persistence/roles.js");
   const { PersistenceReadiness } = p("persistence/readiness.js");
   const { renderMetrics } = p("persistence/metrics.js");
   const { DrainController } = p("persistence/drain.js");
@@ -163,7 +171,9 @@ async function main() {
       return await check();
     } catch (error) {
       await Promise.allSettled(pools.map((pool) => pool.end()));
-      if (error instanceof AdvisoryPrivilegeError) refuse("role", error.detail);
+      if (error instanceof AdvisoryPrivilegeError || error instanceof DatabaseIsolationError) {
+        refuse("role", error.detail);
+      }
       if (error?.code === "privileged-role") refuse("role", "privileged-role");
       refuse("database", failureDetail(error));
     }
@@ -173,7 +183,10 @@ async function main() {
     if (!migUrl) fail("--migrate 1 needs AQUADIVE_MIGRATION_DATABASE_URL (aquadive_migrator)");
     const mp = createPool(migUrl, { max: 1, applicationName: "aquadive-migrate" });
     // The same pool (one connection) then runs the migrations.
-    await checked([mp], () => verifyAdvisoryPrivileges(mp, "migrator"));
+    await checked([mp], async () => {
+      await verifyAdvisoryPrivileges(mp, "migrator");
+      await verifyDatabaseIsolation(mp);
+    });
     try {
       await migrate(mp, migrations);
     } finally {
@@ -188,6 +201,7 @@ async function main() {
   await checked(pools, async () => {
     await assertLeastPrivilege(dataPool);
     for (const pool of pools) await verifyAdvisoryPrivileges(pool, "app");
+    for (const pool of pools) await verifyDatabaseIsolation(pool);
   });
   const schema = await checked(pools, async () => {
     try {

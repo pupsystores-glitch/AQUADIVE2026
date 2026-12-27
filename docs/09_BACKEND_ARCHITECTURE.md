@@ -2900,7 +2900,7 @@ The failure records are kept.
 
 ## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
 
-**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one open regression failure (§57.7).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 57.1 Decision register
 
@@ -2953,6 +2953,8 @@ The failure records are kept.
 
 ### 57.6 D-O9-4 startup enforcement: Stage A and Windows Stage B (2026-12-27)
 
+> Kept as recorded. Database isolation (D-O9-3), listed as open below, has since been implemented (§57.7).
+
 - **Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED.** Committed locally on top of `4474cb4`, not pushed at the time of writing. Not Linux qualification and not production readiness.
 - **Architecture:** `verifyAdvisoryPrivileges` (`server/src/persistence/roles.ts`) compares the connected login and database with the exact §57.4 policy, using one read-only catalog query. Missing and extra privileges are both refused.
 - **Identity order:** migrations directory → database URL → R1 role → migrations → R2 identity grants → **R3 advisory check** → listen.
@@ -2965,5 +2967,22 @@ The failure records are kept.
 - **PostgreSQL log finding:** one idle-in-transaction `FATAL` is classified as an expected, test-induced disconnect (`lease.test.ts`, the paused-authority test). The match rests on timing, database, role and the test's 800 ms limit; the log does not name the test.
 - **Still open:** drift after startup (O-6), database isolation (D-O9-3), closure evidence and remaining app and migrator capability (D-O9-5), the Option C review, dump and restore, and Linux qualification. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 - **Next proposed task:** the D-O9-3 design; it needs its own authorization. Details and evidence: `server/README.md` §34.15.
+
+### 57.7 D-O9-3 database isolation: Stage A and Windows Stage B (2026-12-27)
+
+- **Status: IMPLEMENTED; conditionally accepted by the owner for a local development checkpoint.** The isolation behaviour passed on Windows PostgreSQL 16.16, but the regression run was **not fully green** (one failure, below). Committed locally on top of `9c9f16f`, not pushed at the time of writing. Not Linux qualification and not production readiness.
+- **Deployment requirement:** a PostgreSQL cluster **dedicated** to AQUADIVE, with **one designated database** in operation. The five roles can connect to no other database. A managed database is owned by `aquadive_migrator`, is not a template, and gives PUBLIC no CONNECT. Startup does not refuse a second managed database; that is an operational rule.
+- **Runtime enforcement:** `verifyDatabaseIsolation` (`server/src/persistence/roles.ts`), one read-only catalog query run by the runtime role itself. It never changes a privilege. Refusals: `role` with `database-inventory`, `designated-database` or `foreign-database`.
+- **Order:** identity runtime R1 → migrations → R2 → R3 → **R4 isolation** → listen. Authority harness: least privilege → advisory checks → **isolation on both pools** → migrations current → listen → lease. `--migrate 1`: advisory check → **isolation** → `migrate()`.
+- **Administrative enforcement:** `isolateCluster`, only through the explicit `pg-roles-dev.cjs --isolate 1`, as a superuser and in one transaction. It verifies the effective result and saves a restore record before it commits. It refuses unexpected databases, other non-superuser logins and conflicting sessions, and never ends a session. No startup runs it.
+- **Closed creation:** `createPreparedDatabase` creates a database with connections disabled and opens it only after PUBLIC has lost CONNECT.
+- **Maintenance window:** every runtime must be stopped first. The transaction does not block new logins, so this alone closes the login race.
+- **Recovery:** superusers bypass CONNECT and cannot be locked out. The record's statements restore the removed grants exactly; the runtimes then refuse to start until the cluster is isolated again.
+- **Confirmed with the real CLI:** 15 logins that worked before isolation failed with `42501` after it, worked again after restoration, and failed again after a second isolation. The superuser kept access throughout.
+- **Results:** Stage A 266 passed, 0 failed, 36 PostgreSQL skipped. Stage B: open-cluster checks 16/16, isolation-sensitive tests 5/5 (run separately), CLI checks 33/33, focused 297 passed, 0 failed, 5 skipped. **Regression 593 passed, 1 failed, 5 skipped.** The 5 skipped are the isolation-sensitive tests; the regression includes the focused files.
+- **Open test reliability issue:** the failure is `hardening.test.ts:717` (planned drain), which relies on a fixed 300 ms wait. The test and `drain.ts` are unchanged. Afterwards the file passed 19/19 alone and its drain tests 4/4 twice. Load from seven parallel lanes is a **hypothesis, not a confirmed root cause**. The proposed correction is a bounded wait for the condition, in the test only. **A complete regression run with no failure is required before final O-9 acceptance.**
+- **Limits:** drift after startup is not noticed until the next start (O-6). Sessions found after the commit (CLI exit 3) and a connection lost during COMMIT (outcome unknown) were not exercised on PostgreSQL.
+- **Still open:** the clean regression run, `pg_hba.conf` (deferred deployment layer), dump and restore, O-6, closure evidence and remaining app and migrator capability (D-O9-5), the Option C review, and Linux qualification. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Next proposed task:** the test correction and a clean regression run; it needs its own authorization. Procedure, details and evidence: `server/README.md` §34.16.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

@@ -17,11 +17,19 @@
 //      every epoch-3 write precedes D's acquisition (no overlap).
 // Every harness connects as the least-privilege runtime role aquadive_app (a superuser is refused).
 //
-// Startup refusals (P8-9 O-9, D-O9-4), twice: with a FAKE `pg` driver under the REAL compiled
+// Startup refusals (P8-9 O-9, D-O9-4 and D-O9-3), twice: with a FAKE `pg` driver under the REAL compiled
 // harness (runs without PostgreSQL: order and cleanup only, NOT database evidence), and on
 // PostgreSQL (lease row and migrations unchanged).
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { Pool } from "pg";
@@ -31,6 +39,8 @@ import {
   ADVISORY_ALLOWED,
   ADVISORY_CHECK_SQL,
   ADVISORY_FUNCTIONS,
+  CLUSTER_ISOLATION_SQL,
+  ISOLATION_CHECK_SQL,
   prepareSchema,
   ROLES,
 } from "../../src/persistence/roles";
@@ -39,6 +49,7 @@ import { connect } from "../helpers/client";
 import { waitFor } from "../helpers/server";
 import {
   describePg,
+  describePgExclusive,
   freshDatabase,
   MIGRATIONS,
   PG_URL,
@@ -438,6 +449,7 @@ net.Server.prototype.listen = function (...args) {
 };
 const nameOf = (text) =>
   text === plan.advisorySql ? "advisory"
+  : text === plan.isolationSql ? "isolation"
   : text.includes("AS schema_create") ? "role"
   : text.includes("has_table_privilege") ? "tables"
   : text.startsWith("SELECT version, sha256 FROM schema_migrations") ? "migrations"
@@ -484,12 +496,31 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       grant_option: false,
       ...patch,
     }));
+  const HOME = {
+    database_id: "16400",
+    designated: true,
+    connectable: true,
+    template: false,
+    migrator_owned: true,
+    public_connect: false,
+    reachable: true,
+  };
+  /** `postgres` as PostgreSQL creates it. */
+  const OPEN = {
+    ...HOME,
+    database_id: "5",
+    designated: false,
+    migrator_owned: false,
+    public_connect: true,
+  };
+  const CLOSED = { ...OPEN, public_connect: false, reachable: false };
   const plain = { role: ROLES.app, elevated: false, owns: 0, schema_create: false };
   const GOOD: Record<string, unknown> = {
     role: [{ ...plain, db_create: false }],
     tables: [],
     advisory: catalog(ROLES.app),
     "aquadive-migrate advisory": catalog(ROLES.migrator),
+    isolation: [HOME, CLOSED],
     migrations: files,
   };
   const failing = (code?: string) => ({ error: { message: `driver ${SECRET}`, code } });
@@ -509,6 +540,7 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
         AQD_FAKE_PG: JSON.stringify({
           log,
           advisorySql: ADVISORY_CHECK_SQL,
+          isolationSql: ISOLATION_CHECK_SQL,
           answers: { ...GOOD, ...answers },
         }),
       },
@@ -519,18 +551,22 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
 
   const LEAST = ["aquadive-data role", "aquadive-data tables"];
   const ADVISORY = ["aquadive-lease advisory", "aquadive-data advisory"];
-  const CHECKS = [...LEAST, ...ADVISORY, "aquadive-data migrations"];
+  const ISOLATION = ["aquadive-lease isolation", "aquadive-data isolation"];
+  const CHECKS = [...LEAST, ...ADVISORY, ...ISOLATION, "aquadive-data migrations"];
   const ENDED = ["aquadive-lease end", "aquadive-data end"];
 
-  it("checks the role, both pools' advisory privileges and the migrations; only then listens, probes and asks for the lease", async () => {
+  it("checks the role, both pools' advisory privileges and database isolation, and the migrations; only then listens, probes and asks for the lease", async () => {
     const { harness, events } = run({});
     await harness.next((l) => l.standby, 15_000);
-    await waitFor(() => events().includes("aquadive-lease connect") || events().length > 8, 10_000);
+    await waitFor(
+      () => events().includes("aquadive-lease connect") || events().length > 10,
+      10_000,
+    );
     harness.proc.kill();
     await harness.exited;
     const seen = events();
-    expect(seen.slice(0, 7)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
-    expect(seen.slice(7).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
+    expect(seen.slice(0, 9)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
+    expect(seen.slice(9).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
   }, 40_000);
 
   it("--migrate 1: the migrator is verified on the migration pool before migrate() opens a transaction", async () => {
@@ -539,7 +575,11 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     harness.proc.kill();
     await harness.exited;
     const seen = events();
-    expect(seen.slice(0, 2)).toEqual(["aquadive-migrate advisory", "aquadive-migrate connect"]);
+    expect(seen.slice(0, 3)).toEqual([
+      "aquadive-migrate advisory",
+      "aquadive-migrate isolation",
+      "aquadive-migrate connect",
+    ]);
     const ended = seen.indexOf("aquadive-migrate end");
     expect(seen.slice(ended + 1, ended + 1 + CHECKS.length)).toEqual(CHECKS);
   }, 40_000);
@@ -574,6 +614,36 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       { advisory: [] },
       { stage: "role", detail: "advisory-inventory" },
       [...LEAST, ADVISORY[0]!],
+    ],
+    [
+      "a cluster that is not isolated",
+      { isolation: [HOME, OPEN] },
+      { stage: "role", detail: "foreign-database" },
+      [...LEAST, ...ADVISORY, ISOLATION[0]!],
+    ],
+    [
+      "an open database, seen on the data pool only",
+      { "aquadive-data isolation": [HOME, OPEN] },
+      { stage: "role", detail: "foreign-database" },
+      [...LEAST, ...ADVISORY, ...ISOLATION],
+    ],
+    [
+      "a designated database that is open to PUBLIC",
+      { isolation: [{ ...HOME, public_connect: true }] },
+      { stage: "role", detail: "designated-database" },
+      [...LEAST, ...ADVISORY, ISOLATION[0]!],
+    ],
+    [
+      "an empty database inventory",
+      { isolation: [] },
+      { stage: "role", detail: "database-inventory" },
+      [...LEAST, ...ADVISORY, ISOLATION[0]!],
+    ],
+    [
+      "a failing isolation check",
+      { isolation: failing("57014") },
+      { stage: "database", detail: "57014" },
+      [...LEAST, ...ADVISORY, ISOLATION[0]!],
     ],
     [
       "a failing check (SQLSTATE only)",
@@ -634,7 +704,261 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     },
     30_000,
   );
+
+  it.each<[string, unknown, Line]>([
+    ["a cluster that is not isolated", [HOME, OPEN], { stage: "role", detail: "foreign-database" }],
+    ["a failing isolation check", failing("57014"), { stage: "database", detail: "57014" }],
+  ])(
+    "--migrate 1 refuses %s after the advisory check: migrate() never runs",
+    async (_name, answer, want) => {
+      const { harness, events } = run({ "aquadive-migrate isolation": answer }, ["--migrate", "1"]);
+      expect(await refusalOf(harness)).toEqual(want);
+      expect(events()).toEqual([
+        "aquadive-migrate advisory",
+        "aquadive-migrate isolation",
+        "aquadive-migrate end",
+      ]);
+      expect(harness.stderr()).not.toContain(SECRET);
+    },
+    30_000,
+  );
 });
+
+/** Stands in for `pg` under dev/pg-roles-dev.cjs: a scripted administrator that logs every query. */
+const FAKE_ADMIN_PG = `"use strict";
+const { appendFileSync } = require("node:fs");
+const plan = JSON.parse(process.env.AQD_FAKE_PG);
+const asked = {};
+class Client {
+  on() {}
+  async connect() {
+    if (plan.refuse) throw Object.assign(new Error(plan.refuse), { code: "28P01" });
+  }
+  escapeLiteral(s) {
+    return "'" + s + "'";
+  }
+  async query(text) {
+    const name = plan.names[text] ?? text;
+    appendFileSync(plan.log, name.replace(/PASSWORD .*/, "PASSWORD") + "\\n");
+    if (/SELECT rolsuper/.test(text)) return { rows: [{ rolsuper: true }], rowCount: 1 };
+    const list = plan.answers[name];
+    if (!list) return { rows: [], rowCount: 0 };
+    asked[name] = (asked[name] ?? 0) + 1;
+    const rows = list[Math.min(asked[name], list.length) - 1];
+    return { rows, rowCount: rows.length };
+  }
+  async end() {
+    appendFileSync(plan.log, "end\\n");
+  }
+}
+module.exports = { Client };
+`;
+
+describe("dev/pg-roles-dev.cjs --isolate 1 (FAKE pg driver: NOT database evidence)", () => {
+  const SECRET = `canary-${Math.random().toString(36).slice(2)}-pw`;
+  const FIVE = Object.values(ROLES);
+  const FOREIGN = "somebody_elses";
+  const row = (database_id: string, name: string, patch: Record<string, unknown> = {}) => ({
+    database_id,
+    name,
+    connectable: true,
+    template: false,
+    migrator_owned: false,
+    public_connect: true,
+    acl: null,
+    ...patch,
+  });
+  const databases = [
+    row("4", "template0", { connectable: false, template: true }),
+    row("5", "postgres"),
+    row("16400", "aquadive", { migrator_owned: true, public_connect: false }),
+  ];
+  const GOOD: Record<string, unknown[]> = {
+    administrator: [[{ administrator: true }]],
+    databases: [databases],
+    logins: [
+      FIVE.map((name) => ({
+        name,
+        login: true,
+        inherits: false,
+        elevated: false,
+        memberships: "0",
+      })),
+    ],
+    grants: [[{ database_id: "5", is_public: true, grantee: null, grantable: false }], []],
+    reach: [
+      FIVE.flatMap((role) =>
+        databases.map((d) => ({
+          database_id: d.database_id,
+          role,
+          reachable: d.name === "aquadive",
+        })),
+      ),
+    ],
+  };
+  const names = Object.fromEntries(Object.entries(CLUSTER_ISOLATION_SQL).map(([k, v]) => [v, k]));
+  let runs = 0;
+
+  function run(
+    args: string[],
+    plan: { answers?: Record<string, unknown[]>; refuse?: string } = {},
+    env: Record<string, string> = {},
+  ) {
+    const modules = join(tmp, "fake-admin-modules");
+    mkdirSync(join(modules, "pg"), { recursive: true });
+    writeFileSync(join(modules, "pg", "index.js"), FAKE_ADMIN_PG);
+    // The tool resolves "pg" from server/node_modules first: run a copy outside server/.
+    const tool = join(tmp, "pg-roles-dev.cjs");
+    copyFileSync(join(SERVER, "dev", "pg-roles-dev.cjs"), tool);
+    const log = join(tmp, `admin-${(runs += 1)}.log`);
+    const r = spawnSync(process.execPath, [tool, "--dist", dist, ...args], {
+      cwd: tmp,
+      encoding: "utf8",
+      timeout: 20_000,
+      env: {
+        PATH: process.env.PATH ?? "",
+        SystemRoot: process.env.SystemRoot ?? "",
+        NODE_PATH: modules,
+        AQUADIVE_PG_ADMIN_URL: `postgres://root:${SECRET}@127.0.0.1:1/postgres`,
+        AQD_FAKE_PG: JSON.stringify({ log, names, ...plan, answers: { ...GOOD, ...plan.answers } }),
+        ...env,
+      },
+    });
+    expect(r.stdout + r.stderr).not.toContain(SECRET);
+    const events = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, events };
+  }
+  const isolateArgs = (record: string) => [
+    ...["--isolate", "1", "--database", "aquadive"],
+    ...["--acl-record", record],
+  ];
+
+  it("isolates, with the restore record on disk; a second run never overwrites it and changes nothing", () => {
+    const record = join(tmp, "acl-1.json");
+    const first = run(isolateArgs(record));
+    expect([first.status, first.stderr]).toEqual([0, ""]);
+    expect(JSON.parse(first.stdout)).toEqual({
+      ok: true,
+      isolated: true,
+      database: "aquadive",
+      lateSessions: 0,
+    });
+    expect(first.events).toContain("COMMIT");
+    expect(first.events.at(-1)).toBe("end");
+    expect(first.events.some((e) => /ROLE|OWNER|SCHEMA|CREATE/.test(e))).toBe(false);
+    const saved = readFileSync(record, "utf8");
+    expect(JSON.parse(saved)).toEqual({
+      designated: "aquadive",
+      databases: [
+        {
+          name: "postgres",
+          aclBefore: null,
+          restore: ["GRANT CONNECT ON DATABASE postgres TO PUBLIC;"],
+        },
+      ],
+    });
+
+    const second = run(isolateArgs(record));
+    expect(second.status).toBe(1);
+    expect(JSON.parse(second.stderr)).toMatchObject({ error: "EEXIST" });
+    expect(second.events).not.toContain("COMMIT");
+    expect(second.events.slice(-2)).toEqual(["ROLLBACK", "end"]);
+    expect(readFileSync(record, "utf8")).toBe(saved);
+  }, 60_000);
+
+  it("a refusal exits 2 with a fixed reason and numbers only; no record is written", () => {
+    const record = join(tmp, "acl-2.json");
+    const r = run(isolateArgs(record), {
+      answers: { databases: [[...databases, row("9", FOREIGN)]] },
+    });
+    expect([r.status, r.stdout]).toEqual([2, ""]);
+    expect(JSON.parse(r.stderr)).toEqual({
+      level: "fatal",
+      msg: "isolation refused, nothing changed",
+      detail: "isolation-unexpected-database",
+      counts: { databases: 1 },
+    });
+    expect(r.events.slice(-2)).toEqual(["ROLLBACK", "end"]);
+    expect(existsSync(record)).toBe(false);
+  }, 30_000);
+
+  it("sessions opened during the change exit 3; a failed login exits 1 without driver text", () => {
+    const late = run(isolateArgs(join(tmp, "acl-3.json")), {
+      answers: { sessions: [[], [], [{ role: ROLES.app, sessions: "1" }]] },
+    });
+    expect(late.status).toBe(3);
+    expect(JSON.parse(late.stdout)).toMatchObject({ ok: false, isolated: true, lateSessions: 1 });
+    const failed = run(isolateArgs(join(tmp, "acl-4.json")), { refuse: `driver ${SECRET}` });
+    expect(failed.status).toBe(1);
+    expect(JSON.parse(failed.stderr)).toMatchObject({ error: "28P01" });
+  }, 60_000);
+
+  it("ordinary preparation never isolates; incomplete or mixed options are refused before connecting", () => {
+    const passwords = Object.fromEntries(
+      Object.keys(ROLES).map((k) => [`AQUADIVE_${k.toUpperCase()}_DB_PASSWORD`, `${SECRET}-${k}`]),
+    );
+    const r = run(["--database", "aquadive", "--create", "1"], {}, passwords);
+    expect(r.status).toBe(0);
+    expect(r.events).toContain("CREATE DATABASE aquadive ALLOW_CONNECTIONS false");
+    expect(r.events.some((e) => /REVOKE CONNECT|^lock$/.test(e))).toBe(false);
+    for (const args of [
+      ["--isolate", "1", "--database", "aquadive"],
+      [...isolateArgs("x.json"), "--create", "1"],
+      ["--database", "aquadive", "--acl-record", "x.json"],
+      ["--database", "aquadive", "--also-isolate", "other"],
+      ["--isolate", "yes", "--database", "aquadive"],
+    ]) {
+      const refused = run(args);
+      expect([args, refused.status, refused.events]).toEqual([args, 2, []]);
+    }
+  }, 60_000);
+});
+
+describePgExclusive(
+  "authority harness on a cluster with an open database (D-O9-3; private cluster, already isolated, run alone)",
+  () => {
+    it("--migrate 1 and the authority both refuse; nothing is migrated, listens or takes the lease", async () => {
+      const bare = await freshDatabase({ migrate: false });
+      const ready = await freshDatabase();
+      const owner = ready.pool({ max: 1 });
+      const foreign = `aqd_t_open_${Date.now().toString(36)}`;
+      const refused = { stage: "role", detail: "foreign-database" };
+      try {
+        await owner.query(`CREATE DATABASE ${foreign}`); // PostgreSQL's default: PUBLIC may connect
+        const migrating = start("migrate-foreign", "random", {
+          args: ["--migrate", "1"],
+          env: {
+            AQUADIVE_DATABASE_URL: bare.roleUrl("app"),
+            AQUADIVE_MIGRATION_DATABASE_URL: bare.roleUrl("migrator"),
+          },
+        });
+        expect(await refusalOf(migrating)).toEqual(refused);
+        const tables = await bare
+          .pool({ max: 1 })
+          .query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace");
+        expect(tables.rows).toEqual([]);
+
+        const app = { AQUADIVE_DATABASE_URL: ready.roleUrl("app") };
+        const lease = async () => (await owner.query("SELECT * FROM authority_lease")).rows;
+        const before = await lease();
+        const h = start("foreign", "random", { env: app });
+        expect(await refusalOf(h)).toEqual(refused);
+        expect(h.stderr()).not.toContain(foreign);
+        expect(await lease()).toEqual(before);
+
+        await owner.query(`DROP DATABASE ${foreign}`);
+        const again = start("isolated", "random", { env: app });
+        expect(await again.next((l) => l.ready)).toMatchObject({ role: "authority" });
+        again.proc.kill("SIGKILL");
+        await again.exited;
+      } finally {
+        await owner.query(`DROP DATABASE IF EXISTS ${foreign}`);
+        await ready.drop();
+        await bare.drop();
+      }
+    }, 120_000);
+  },
+);
 
 describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
   const every = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");

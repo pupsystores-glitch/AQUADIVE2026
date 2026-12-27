@@ -881,6 +881,8 @@ Owner authorization "P8-9 — Identity Runtime Adoption Stage A" with decisions 
 
 > **Status update (2026-12-27, D-O9-4).** Startup now has a further check, **R3**, after R2: the advisory-lock hardening of the database (§34.15). A database that was not prepared is refused.
 
+> **Status update (2026-12-27, D-O9-3).** Startup now has a further check, **R4**, after R3: database isolation (§34.16). A cluster where `aquadive_identity` can connect to a database that is not AQUADIVE's is refused.
+
 - **Only `aquadive_identity` (O-1, O-3).** When `AQUADIVE_IDENTITY_ENABLED=true`, `AQUADIVE_IDENTITY_DATABASE_URL` must log in as `aquadive_identity`. There is no fallback and no new variable: `aquadive_app`, `aquadive_reader`, `aquadive_auditor`, `aquadive_migrator` and a superuser are all refused at startup. Operators who ran identity as `aquadive_app` must switch the URL's login (credentials are the operator's; none is created, printed or rotated here). `aquadive_app` keeps all of its 0005 identity grants until a separately authorized contract migration; rollback is a code revert.
 - **Startup order (O-2):** `migrations-directory` → `database-url` → **R1** (role) → `migrations` → **R2** (role). R1 runs before `schema_migrations` is read. The two checks are new functions in `persistence/roles.ts`; `assertLeastPrivilege` and `privilegeReport` (the Authority's check, also used by `dev/authority-pg-dev.cjs`) are unchanged and no longer used by the identity runtime.
 - **R1 `verifyIdentityRole`:** `session_user = current_user = aquadive_identity`; not SUPERUSER, CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS; NOINHERIT; no `pg_auth_members` row in either direction (no inherited privilege, no SET ROLE path); owns nothing (`pg_shdepend` cluster-wide, plus `pg_class`, `pg_namespace`, `pg_proc` and `pg_database`); no CREATE or TEMPORARY on the database and no CREATE on any schema.
@@ -1039,6 +1041,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 > **Update (2026-12-27): Option B Stage A is implemented (§34.13) and its Stage B Windows PostgreSQL qualification PASSED (§34.14).** §34.1 – §34.12 are otherwise kept as recorded at decision time. O-9 stays OPEN.
 >
 > **Update (2026-12-27): D-O9-4 startup enforcement is implemented and passed its Windows PostgreSQL qualification (§34.15).** Statements in §34.2 – §34.14 that no runtime path checks these privileges, or that D-O9-4 is not designed or not authorized, are superseded.
+>
+> **Update (2026-12-27): D-O9-3 database isolation is implemented and conditionally accepted for local development (§34.16).** Its regression run had one failure, recorded there as an open issue. Statements in §34.2 – §34.15 that CONNECT is not restricted, or that D-O9-3 is not started or not authorized, are superseded; `pg_hba.conf` stays deferred.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1362,3 +1366,124 @@ The 215 focused tests are included in the 502: those three files ran twice, so t
 **Evidence**, outside the repository: `p89-d-o9-4-stage-b`, 31 manifest entries, SHA-256 of `SHA256SUMS` `880fc8275f41acb5adce57744a31689807823d7daff0c52cb1c5f7d7149c7ea3`.
 
 **Next proposed task:** the D-O9-3 database isolation design, read-only. It needs its own authorization.
+
+### 34.16 D-O9-3 database isolation: Stage A and Windows Stage B (2026-12-27)
+
+**Status: IMPLEMENTED; conditionally accepted by the owner for a local development checkpoint.** The isolation behaviour passed on Windows PostgreSQL 16.16. **The regression run was not fully green: 593 passed, 1 failed, 5 skipped** (see "Open test reliability issue"). Windows development evidence only: not Linux qualification and not production readiness. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `9c9f16f`; not pushed at the time of writing.
+
+**The problem.** PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the five AQUADIVE roles exist in the whole cluster. A role could therefore connect to an unprepared database such as `postgres` and take advisory locks there (§34.14).
+
+**Requirements this introduces.**
+
+- **Dedicated cluster.** AQUADIVE needs a PostgreSQL cluster of its own. Isolation is refused if any other non-superuser login exists.
+- **One designated database** in operation, the only one the five roles can connect to. A database is _managed_ if `aquadive_migrator` owns it, it is not a template, and PUBLIC cannot connect to it.
+- **Limit:** startup does not refuse a second _managed_ database. Keeping only one is an operational rule.
+
+**Two separate parts.**
+
+| Part                       | Who runs it                                      | What it does                                                                                                                    |
+| -------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime enforcement        | Every start, as the runtime role itself          | `verifyDatabaseIsolation`: one read-only catalog query. Refuses to start; never changes a privilege                             |
+| Administrative enforcement | A superuser, only on explicit request            | `isolateCluster`, through `dev/pg-roles-dev.cjs --isolate 1`: removes CONNECT from PUBLIC and the five roles on other databases |
+| Closed database creation   | A superuser, through `--create 1` (or the tests) | `createPreparedDatabase`: creates the database with connections disabled, removes PUBLIC's CONNECT, and only then opens it      |
+
+No startup isolates a cluster, and ordinary preparation does not either.
+
+**Where startup checks it.**
+
+- **Identity runtime:** new step **R4**, after R3 (§34.15) and before listening.
+- **Authority harness:** on the lease pool and the data pool, after both advisory checks and before the migration check, listening and the lease.
+- **`--migrate 1`:** as `aquadive_migrator`, after its advisory check and before `migrate()`.
+
+A refusal has stage `role` and one of these details. No message names a database.
+
+| Detail                | Meaning                                                                       |
+| --------------------- | ----------------------------------------------------------------------------- |
+| `database-inventory`  | The catalog's answer is missing, malformed or ambiguous                       |
+| `designated-database` | The connected database is not managed, or is not open to the role             |
+| `foreign-database`    | The role can reach a database that is not managed, directly or through a role |
+
+**Isolation procedure (maintenance window required).** A cluster that was never isolated used to start; both runtimes now refuse it with `role` / `foreign-database`. On the dedicated cluster:
+
+1. **Stop every runtime** and close every other session of the five roles. The tool never ends a session.
+2. Build this code (`npm run build`).
+3. Prepare the designated database: `dev/pg-roles-dev.cjs --database <name>`, with `--create 1` if it does not exist. This also sets the five role passwords from the environment.
+4. As a superuser (`AQUADIVE_PG_ADMIN_URL`), run `node dev/pg-roles-dev.cjs --isolate 1 --database <name> --acl-record <new file>`. Add `--also-isolate <database>` for each further database that is expected to exist. **Keep the record file:** it holds the statements that undo the change.
+5. Check the exit code (below). Then run `--migrate 1` if migrations are pending, and start the runtimes.
+
+| Exit | Meaning                                                                                                                                                        |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Isolated; no late session seen                                                                                                                                 |
+| 1    | A failure, such as an existing record file. Normally rolled back; if the connection was lost during COMMIT the outcome is **unknown**, so check the privileges |
+| 2    | Refused, or bad arguments; nothing changed. A refusal prints a fixed reason and counts only                                                                    |
+| 3    | Isolated, but sessions opened meanwhile must be ended, or could not be checked                                                                                 |
+
+It refuses if the administrator is not a superuser, the designated database is not managed, a database is unexpected or a named one is missing, another non-superuser login exists, one of the five roles is elevated or linked to another role, or one of the five has a session outside the designated database. The change is one transaction. The effective privileges are verified and the record is saved before the commit.
+
+`template0` is left unchanged: it still lists CONNECT for PUBLIC, but allows no connections.
+
+**Recovery.**
+
+- **Administrator access is kept.** Superusers bypass CONNECT, so isolation cannot lock them out.
+- **To undo:** stop the runtimes, then run the `restore` statements of the record file as a superuser. They return exactly the CONNECT grants that were removed. The effective privileges are the same as before, although the stored ACL may be explicit where it was `NULL`.
+- **After a restore the runtimes refuse to start** until the cluster is isolated again. Going back permanently needs a code revert as well.
+- **A database created later** with a plain `CREATE DATABASE` is open to PUBLIC, and the next start is refused. Use `--create 1`, or isolate again.
+
+**Results.** No source or test file changed during Stage B.
+
+| Run                                                                                               | Passed | Failed | Skipped                      |
+| ------------------------------------------------------------------------------------------------- | ------ | ------ | ---------------------------- |
+| Stage A, no database (recorded at Stage A; not in the evidence folder)                            | 266    | 0      | 36 (PostgreSQL)              |
+| Stage B, open cluster: original state and real startup refusals (checks)                          | 16     | 0      | 0                            |
+| Stage B, five isolation-sensitive tests, each file run alone (3 + 1 + 1)                          | 5      | 0      | 0                            |
+| Stage B, the real CLI: refusals, isolation, restoration, isolation again (checks)                 | 33     | 0      | 0                            |
+| Stage B focused: `security-roles` 135, `runtime` 133, `authority-e2e` 29                          | 297    | 0      | 5 (the isolation tests)      |
+| **Stage B regression:** `test/persistence`, `test/identity` and `test/ledger/pg-schema`, 22 files | 593    | **1**  | 5 (the same isolation tests) |
+| Diagnosis after the failure: `hardening.test.ts` alone                                            | 19     | 0      | 0                            |
+| Diagnosis after the failure: its four "planned drain" tests, run twice                            | 4 + 4  | 0      | 15 (not selected), each run  |
+
+The focused files ran again inside the regression, so the totals must not be added. The diagnosis runs do not turn the regression into a pass.
+
+**Confirmed on real PostgreSQL, with the real CLI.**
+
+- Before: all five roles could connect to `postgres`, `template1` and a third test database.
+- On that open cluster, `--migrate 1`, the identity entry point and the Authority harness each refused. Nothing listened, no migration was applied and the lease row did not change.
+- After isolation: all 15 logins (five roles, three databases) failed with `42501`. The five roles still reached the designated database, and the superuser reached every one.
+- Five kinds of refusal through the CLI changed no privilege and wrote no record. A conflicting session was refused and not ended.
+- The record's statements restored the earlier effective privileges exactly. A second run could not overwrite the record, and its change was rolled back.
+- After isolating again with a new record, `--migrate 1`, the Authority harness and the identity entry point all started.
+
+**Open test reliability issue (OPEN; not fixed).**
+
+- **What failed:** `test/persistence/hardening.test.ts:717`, "drains without interrupting: the open round ends, its reveal is stored, nothing opens; no stop". It expected `["drain"]` and found `[]`.
+- **What is known:** the test waits a fixed 300 ms for the drain call. Before that call, the drain controller first reads the open round and writes an audit record in the database. The test file and `src/persistence/drain.ts` are identical to `9c9f16f`. The file passed 19/19 alone.
+- **Hypothesis, not a confirmed root cause:** this run used seven parallel lanes instead of the five used for D-O9-4, and the extra load delayed the call. This was not measured, and the full regression was not repeated.
+- **Recommended correction (needs authorization):** in the test, replace the fixed wait with a bounded wait for the condition (the drain call was made), keeping the same assertions. No change to `drain.ts` is proposed.
+- **Required before final O-9 acceptance:** a complete regression run with no failure.
+
+**Limits that remain.**
+
+- **Login race.** The isolation transaction blocks database, grant and role changes, but not new logins. A login may complete between the last session check and the commit, and it keeps its access until it ends. Such sessions are reported, but one still logging in may be missed. Only the maintenance window closes this gap.
+- **Drift.** Startup sees one moment. A database opened to PUBLIC later is noticed only at the next start (O-6).
+- **Not run on PostgreSQL:** exit 3 (sessions found after the commit) and a connection lost during COMMIT. Exit 3 was tested with a fake driver only.
+- **Advisory locks inside the designated database** are unchanged: `aquadive_app` and the migrator keep what §34.13 gives them.
+
+**Tests now need an isolated cluster.** Every PostgreSQL suite that starts a runtime needs a cluster that is already isolated. The five isolation-sensitive tests open and isolate the whole cluster, so they run only with `AQUADIVE_PG_ISOLATION_EXCLUSIVE=1`, one file at a time, on a private cluster. `AQUADIVE_PG_ISOLATION_ALSO` names its expected extra databases.
+
+**Also corrected:** the outdated comment in `dev/pg-roles-dev.cjs` listed in §32 and §33.5.
+
+**Still open before O-9 can close.**
+
+- A regression run with no failure, after the test correction above.
+- **`pg_hba.conf`:** deferred, as a separate deployment layer. It was neither changed nor evaluated on a server.
+- **Dump and restore** (§34.6): required by the owner before closure; not run.
+- **O-6:** drift detection after startup.
+- **D-O9-5:** closing evidence, large-object locks, and the decision on what `aquadive_app` and the migrator keep.
+- **Option C:** not reviewed and not authorized.
+- **Linux qualification.**
+
+**PostgreSQL log.** The 95 `permission denied for database` entries match the refused logins of these tests. The one idle-in-transaction `FATAL` is consistent with the paused-authority test explained in §34.15.
+
+**Evidence**, outside the repository: `p89-d-o9-3-stage-b`, 72 manifest entries, SHA-256 of `SHA256SUMS` `1d3cbfd1904c69c299cf8a609711481db26489cb46801638398f1fceeace090c`.
+
+**Next proposed task:** the test correction and a clean regression run. It needs its own authorization.

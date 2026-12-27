@@ -16,7 +16,7 @@ import { createPool, type PoolLimits } from "../../src/persistence/db";
 import { migrate } from "../../src/persistence/migrate";
 import {
   bootstrapRoles,
-  prepareDatabase,
+  createPreparedDatabase,
   prepareSchema,
   ROLES,
   type RoleKey,
@@ -25,6 +25,20 @@ import {
 export const PG_URL = process.env.AQUADIVE_PG_TEST_URL ?? "";
 export const MIGRATIONS = fileURLToPath(new URL("../../migrations", import.meta.url));
 export const describePg = PG_URL ? describe : describe.skip;
+/**
+ * D-O9-3 tests that open, isolate or restore the WHOLE cluster: they need a private cluster and must
+ * run alone (one file at a time, no parallel suite), so they run only with
+ * AQUADIVE_PG_ISOLATION_EXCLUSIVE=1. AQUADIVE_PG_ISOLATION_ALSO names (comma-separated) the databases,
+ * beyond the built-in ones, that the private cluster is expected to hold.
+ *
+ * Every other PostgreSQL suite that starts a runtime needs a cluster that is already isolated:
+ * the runtimes refuse to start on any other, in tests as well.
+ */
+export const describePgExclusive =
+  PG_URL && process.env.AQUADIVE_PG_ISOLATION_EXCLUSIVE === "1" ? describe : describe.skip;
+export const ALSO_ISOLATE = (process.env.AQUADIVE_PG_ISOLATION_ALSO ?? "")
+  .split(",")
+  .filter((name) => name !== "");
 
 export interface TestDatabase {
   readonly url: string;
@@ -91,8 +105,7 @@ export async function freshDatabase(options: { migrate?: boolean } = {}): Promis
   const admin = new Client({ connectionString: PG_URL });
   await admin.connect();
   try {
-    await admin.query(`CREATE DATABASE ${name}`);
-    await prepareDatabase(admin, name);
+    await createPreparedDatabase(admin, name); // never open to PUBLIC, not even briefly
   } finally {
     await admin.end();
   }

@@ -1,7 +1,7 @@
 // P8-8 runtime identity wiring (main.ts, config.ts parseIdentityConfig, identity-runtime.ts), with
 // the P8-9 identity runtime adoption (owner decisions O-1 … O-5): the runtime accepts only
 // aquadive_identity, checked R1 (role) → migrations → R2 (exact 0009 privileges) → R3 (the
-// advisory-lock hardening, P8-9 O-9, D-O9-4).
+// advisory-lock hardening, P8-9 O-9, D-O9-4) → R4 (database isolation, D-O9-3).
 //
 // Without PostgreSQL: the configuration rules, the migrations directory, the startup checks
 // against a FAKE pool (the decision logic only: NOT database evidence), the real driver's
@@ -32,8 +32,10 @@ import {
   ADVISORY_CHECK_SQL,
   ADVISORY_FUNCTIONS,
   type AdvisoryPrivilegeFailure,
+  type DatabaseIsolationFailure,
   IDENTITY_CONTRACT,
   IDENTITY_ROLE_SQL,
+  ISOLATION_CHECK_SQL,
   prepareSchema,
   verifyIdentityPrivileges,
   type IdentityRoleFailure,
@@ -42,6 +44,7 @@ import { handshake } from "../helpers/client";
 import { decoded, ORIGIN, req, sendResume, tokenOf, withCookie } from "../helpers/identity-app";
 import {
   describePg,
+  describePgExclusive,
   freshDatabase,
   MIGRATIONS,
   rolePassword,
@@ -95,13 +98,14 @@ const appliedRows = (files = EXPECTED) =>
 // ── A FAKE catalog: what a correct aquadive_identity login answers (NOT database evidence) ──────
 
 const MIGRATIONS_SQL = "SELECT version, sha256 FROM schema_migrations ORDER BY version";
-type Query = keyof typeof IDENTITY_ROLE_SQL | "migrations" | "advisory";
+type Query = keyof typeof IDENTITY_ROLE_SQL | "migrations" | "advisory" | "isolation";
 const QUERY_OF = new Map<string, Query>([
   ...(Object.entries(IDENTITY_ROLE_SQL) as [Query, string][]).map(
     ([name, sql]) => [sql, name] as [string, Query],
   ),
   [MIGRATIONS_SQL, "migrations"],
   [ADVISORY_CHECK_SQL, "advisory"],
+  [ISOLATION_CHECK_SQL, "isolation"],
 ]);
 
 const ROLE_ROW = Object.freeze({
@@ -171,6 +175,34 @@ const ADVISORY_ROWS = ADVISORY_FUNCTIONS.map((signature) => ({
   grant_option: false,
 }));
 
+/** R4 on an isolated cluster: this database, a built-in one closed to the role, and template0. */
+const HOME_ROW = Object.freeze({
+  database_id: "16400",
+  designated: true,
+  connectable: true,
+  template: false,
+  migrator_owned: true,
+  public_connect: false,
+  reachable: true,
+});
+const FOREIGN_ROW = Object.freeze({
+  ...HOME_ROW,
+  database_id: "5",
+  designated: false,
+  migrator_owned: false,
+  reachable: false,
+});
+const TEMPLATE0_ROW = Object.freeze({
+  ...FOREIGN_ROW,
+  database_id: "4",
+  connectable: false,
+  template: true,
+  public_connect: true,
+  reachable: true,
+});
+const ISOLATION_ROWS = [HOME_ROW, FOREIGN_ROW, TEMPLATE0_ROW];
+const OPEN_ROW = { ...FOREIGN_ROW, public_connect: true, reachable: true };
+
 type Answer = () => unknown; // the whole result (or a throw), so malformed results can be tested
 /** A FAKE pool answering the startup queries (decision logic only; NOT database evidence). */
 function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
@@ -181,6 +213,7 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
     effective: () => ({ rows: EFFECTIVE_ROWS }),
     functions: () => ({ rows: FUNCTION_ROWS }),
     advisory: () => ({ rows: ADVISORY_ROWS }),
+    isolation: () => ({ rows: ISOLATION_ROWS }),
   };
   const calls: Query[] = [];
   return {
@@ -197,8 +230,16 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
 const rows = (r: unknown[]) => () => ({ rows: r });
 const role = (patch: Record<string, unknown>) => ({ role: rows([{ ...ROLE_ROW, ...patch }]) });
 
-/** Every startup query, in the required order: R1, migrations, R2 (three queries), then R3. */
-const ALL: Query[] = ["role", "migrations", "grants", "effective", "functions", "advisory"];
+/** Every startup query, in the required order: R1, migrations, R2 (three queries), R3, then R4. */
+const ALL: Query[] = [
+  "role",
+  "migrations",
+  "grants",
+  "effective",
+  "functions",
+  "advisory",
+  "isolation",
+];
 
 const sqlError = (code: string) => Object.assign(new Error(`driver message ${SECRET}`), { code });
 
@@ -321,7 +362,7 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     return null;
   };
 
-  it("passes for aquadive_identity with current migrations and exactly 0009's privileges on a hardened database, in the order R1 → migrations → R2 → R3", async () => {
+  it("passes for aquadive_identity with current migrations and exactly 0009's privileges on a hardened database of an isolated cluster, in the order R1 → migrations → R2 → R3 → R4", async () => {
     const pool = fakePool();
     expect(await refusal(pool)).toBeNull();
     expect(pool.calls).toEqual(ALL);
@@ -566,7 +607,7 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     expect(pool.calls).not.toContain("advisory");
   });
 
-  // R3: refused last, after everything else has passed.
+  // R3: refused after R2 and before R4.
   const advisory = (patch: Record<string, unknown>) => ({
     advisory: rows(ADVISORY_ROWS.map((r, i) => (i === 0 ? { ...r, ...patch } : r))),
   });
@@ -584,8 +625,24 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     ["an unknown (NULL) privilege", advisory({ execute: null }), "advisory-inventory"],
     ["a role that changed since R1", advisory({ current_role: "aquadive_app" }), "unexpected-role"],
     ["a membership added since R1", advisory({ memberships: "1" }), "membership"],
-  ])("R3 refuses %s → role/%s, as the last check", async (_name, answers, detail) => {
+  ])("R3 refuses %s → role/%s, before R4", async (_name, answers, detail) => {
     const pool = fakePool(answers);
+    expect(await refusal(pool)).toEqual({ stage: "role", detail });
+    expect(pool.calls).toEqual(ALL.slice(0, -1));
+  });
+
+  // R4: refused last, after everything else has passed.
+  it.each<[string, Answer, DatabaseIsolationFailure]>([
+    ["an open database", rows([HOME_ROW, OPEN_ROW, TEMPLATE0_ROW]), "foreign-database"],
+    [
+      "this database open to PUBLIC",
+      rows([{ ...HOME_ROW, public_connect: true }]),
+      "designated-database",
+    ],
+    ["no rows", rows([]), "database-inventory"],
+    ["a null result", () => null, "database-inventory"],
+  ])("R4 refuses %s → role/%s, as the last check", async (_name, isolation, detail) => {
+    const pool = fakePool({ isolation });
     expect(await refusal(pool)).toEqual({ stage: "role", detail });
     expect(pool.calls).toEqual(ALL);
   });
@@ -686,6 +743,8 @@ describe("startup checks (FAKE pool: decision logic only, not database evidence)
     ["functions", SECRET, { stage: "database", detail: "string" }],
     ["advisory", sqlError("57014"), { stage: "database", detail: "57014" }],
     ["advisory", new RangeError(SECRET), { stage: "database", detail: "RangeError" }],
+    ["isolation", sqlError("57014"), { stage: "database", detail: "57014" }],
+    ["isolation", new RangeError(SECRET), { stage: "database", detail: "RangeError" }],
   ])(
     "a failing %s query is a database failure, never a role verdict (%#)",
     async (query, error, expected) => {
@@ -731,6 +790,8 @@ describe("startIdentityRuntime on a FAKE pool (decision logic and pool ownership
         { advisory: rows(ADVISORY_ROWS.map((r) => ({ ...r, public_execute: true }))) },
         "advisory-excess",
       ],
+      [{ isolation: rows([]) }, "database-inventory"],
+      [{ isolation: rows([HOME_ROW, OPEN_ROW]) }, "foreign-database"],
     ] as [Partial<Record<Query, Answer>>, string][]) {
       const pool = fakePool(answers);
       nextPool.fake = pool;
@@ -1172,3 +1233,27 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     }
   }, 60_000);
 });
+
+describePgExclusive(
+  "R4 on PostgreSQL (D-O9-3; private cluster, already isolated, run alone)",
+  () => {
+    it("refuses to start while any unprepared database is open, and starts again once it is gone", async () => {
+      const db = await freshDatabase();
+      const admin = db.pool({ max: 1 });
+      const foreign = `aqd_t_open_${Date.now().toString(36)}`;
+      try {
+        const url = db.roleUrl("identity");
+        await (await startIdentityRuntime({ databaseUrl: url })).close();
+        await admin.query(`CREATE DATABASE ${foreign}`); // PostgreSQL's default: PUBLIC may connect
+        const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);
+        expect(error).toMatchObject({ stage: "role", detail: "foreign-database" });
+        expect((error as Error).message).not.toContain(foreign);
+        await admin.query(`DROP DATABASE ${foreign}`);
+        await (await startIdentityRuntime({ databaseUrl: url })).close();
+      } finally {
+        await admin.query(`DROP DATABASE IF EXISTS ${foreign}`);
+        await db.drop();
+      }
+    }, 60_000);
+  },
+);

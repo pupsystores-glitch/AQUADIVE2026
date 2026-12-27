@@ -5,7 +5,9 @@
 //                    operator supplies (never generated, printed or logged here);
 //   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the five roles only;
 //   prepareSchema    per database, connected to it: the public schema, and the advisory-lock
-//                    function privileges (O-9, Option B).
+//                    function privileges (O-9, Option B);
+//   isolateCluster   per cluster, only on explicit request: the five roles can connect to the
+//                    designated database only (O-9, D-O9-3, at the end of this file).
 // Migrations 0003 (migrator, app, reader) and 0009 (identity, auditor) then grant the table
 // privileges (as the schema owner).
 //
@@ -21,7 +23,8 @@
 // lease, and refuses to run (fail closed) as a superuser, as an owner of the schema's tables, or
 // with any privilege to delete, truncate or change the schema. The identity runtime, the Authority
 // harness and its migration step also check the advisory-lock hardening of their database before
-// they use it (`verifyAdvisoryPrivileges`, D-O9-4, at the end of this file).
+// they use it (`verifyAdvisoryPrivileges`, D-O9-4), and then that no unmanaged database is reachable
+// (`verifyDatabaseIsolation`, D-O9-3, at the end of this file).
 //
 // Passwords travel in DDL (`CREATE ROLE … PASSWORD`; DDL takes no parameters): they are quoted
 // with the driver's literal escaping, and PostgreSQL stores them as SCRAM verifiers. A server that
@@ -635,7 +638,7 @@ export async function verifyIdentityPrivileges(db: CatalogQueryable): Promise<vo
 //   a role of ADVISORY_ALLOWED executes its function                        → advisory-missing
 // A query that fails is rethrown unchanged: the caller reports it as a database failure, never as a
 // verdict about the role. One check at startup, of this database only: no re-check while running
-// (O-6) and nothing about other databases (D-O9-3).
+// (O-6) and nothing about other databases (D-O9-3: `verifyDatabaseIsolation`, below).
 
 /** The fixed, value-free reasons `verifyAdvisoryPrivileges` refuses a connection. */
 export type AdvisoryPrivilegeFailure =
@@ -706,4 +709,398 @@ export async function verifyAdvisoryPrivileges(db: CatalogQueryable, key: RoleKe
       r.public_execute === true || r.grant_option === true || (r.execute === true && !allowed(r)),
   );
   refuseIf("advisory-missing", (r) => allowed(r) && r.execute !== true);
+}
+
+// ── Database isolation (P8-9 O-9, D-O9-3) ─────────────────────────────────────────────────────────
+//
+// PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the five roles exist in the
+// whole cluster. AQUADIVE therefore needs a DEDICATED cluster with ONE designated application
+// database in operation, where the five roles can connect to nothing else.
+//
+// A database is MANAGED if the migrator owns it, it is not a template and PUBLIC cannot connect.
+//   verifyDatabaseIsolation   read-only startup check, by the runtime role itself: the connected
+//                             database is managed and no unmanaged database is reachable. It does
+//                             NOT refuse a second managed database (an operational rule only);
+//   createPreparedDatabase    creates a database that is closed until PUBLIC has lost CONNECT;
+//   isolateCluster            the administrator's explicit action (never run by a startup): removes
+//                             CONNECT on every database but the designated one.
+// Superusers bypass CONNECT, so none of this can lock the administrator out. A startup check sees
+// one moment: a database opened later is found at the next start (O-6). pg_hba.conf is a separate,
+// later deployment layer.
+
+const DATABASE_ACL =
+  "pg_catalog.aclexplode(coalesce(d.datacl, pg_catalog.acldefault('d'::\"char\", d.datdba)))";
+const PUBLIC_CONNECT = `EXISTS (SELECT 1 FROM ${DATABASE_ACL} a
+         WHERE a.privilege_type = 'CONNECT' AND a.grantee = 0::oid)`;
+/**
+ * Role `r` can connect to database `d`, or can give itself the privilege: PUBLIC, itself, any role
+ * it can reach (SET ROLE included), or ownership. Read from the row's own ACL rather than with
+ * has_database_privilege, which answers NULL for a database dropped during the query.
+ */
+const REACHES_DATABASE = `(pg_catalog.pg_has_role(r.oid, d.datdba, 'MEMBER')
+         OR EXISTS (SELECT 1 FROM ${DATABASE_ACL} a WHERE a.privilege_type = 'CONNECT'
+              AND (a.grantee = 0::oid OR pg_catalog.pg_has_role(r.oid, a.grantee, 'MEMBER'))))`;
+const MIGRATOR_OWNS = `EXISTS (SELECT 1 FROM pg_catalog.pg_roles o
+         WHERE o.oid = d.datdba AND o.rolname = '${ROLES.migrator}')`;
+
+/** One row per database of the cluster, for the connected role. No database name is returned. */
+export const ISOLATION_CHECK_SQL = `SELECT d.oid::text AS database_id,
+       d.datname = pg_catalog.current_database() AS designated,
+       d.datallowconn AS connectable,
+       d.datistemplate AS template,
+       ${MIGRATOR_OWNS} AS migrator_owned,
+       ${PUBLIC_CONNECT} AS public_connect,
+       ${REACHES_DATABASE} AS reachable
+  FROM pg_catalog.pg_roles r
+ CROSS JOIN pg_catalog.pg_database d
+ WHERE r.rolname = current_user`;
+
+/** The fixed, value-free reasons `verifyDatabaseIsolation` refuses a start. */
+export type DatabaseIsolationFailure =
+  /** The catalog's answer is missing, malformed or ambiguous. */
+  | "database-inventory"
+  /** The connected database is not managed. */
+  | "designated-database"
+  /** An unmanaged database is reachable. */
+  | "foreign-database";
+
+export class DatabaseIsolationError extends Error {
+  constructor(readonly detail: DatabaseIsolationFailure) {
+    super(`database isolation refused: ${detail}`);
+    this.name = "DatabaseIsolationError";
+  }
+}
+
+const isManaged = (d: Row) =>
+  d.migrator_owned === true && d.template === false && d.public_connect === false;
+
+/**
+ * Refuses (DatabaseIsolationError) unless the connected database is managed and the connected role
+ * can reach no unmanaged one. Run it after `verifyAdvisoryPrivileges`, which establishes that
+ * session_user = current_user = the expected role. A failing query is rethrown unchanged.
+ */
+export async function verifyDatabaseIsolation(db: CatalogQueryable): Promise<void> {
+  const rows = rowsOf(await db.query(ISOLATION_CHECK_SQL));
+  const flags = [
+    "designated",
+    "connectable",
+    "template",
+    "migrator_owned",
+    "public_connect",
+    "reachable",
+  ];
+  if (
+    rows === null ||
+    rows.some((d) => !isText(d.database_id) || flags.some((f) => typeof d[f] !== "boolean")) ||
+    new Set(rows.map((d) => d.database_id)).size !== rows.length ||
+    rows.filter((d) => d.designated === true).length !== 1
+  ) {
+    throw new DatabaseIsolationError("database-inventory");
+  }
+  for (const d of rows) {
+    if (d.designated === true && !(isManaged(d) && d.connectable === true && d.reachable === true))
+      throw new DatabaseIsolationError("designated-database");
+  }
+  // A database that allows no connections (template0, or one being created) is not reachable.
+  if (rows.some((d) => d.connectable === true && d.reachable === true && !isManaged(d))) {
+    throw new DatabaseIsolationError("foreign-database");
+  }
+}
+
+/**
+ * Creates `dbName` closed to every connection, prepares it (`prepareDatabase`) and only then opens
+ * it, so PUBLIC can never connect to it. If a step fails, the new and still unused database is
+ * dropped again. prepareSchema must follow, as for any database.
+ */
+export async function createPreparedDatabase(admin: Admin, dbName: string): Promise<void> {
+  if (!DB_NAME.test(dbName)) throw new PersistenceError("invalid-database-name");
+  await admin.query(`CREATE DATABASE ${dbName} ALLOW_CONNECTIONS false`);
+  try {
+    await prepareDatabase(admin, dbName);
+    await admin.query(`ALTER DATABASE ${dbName} ALLOW_CONNECTIONS true`);
+  } catch (error) {
+    await admin.query(`DROP DATABASE ${dbName}`).catch(() => undefined);
+    throw error;
+  }
+}
+
+/** The fixed reasons `isolateCluster` refuses; nothing was changed. */
+export type ClusterIsolationFailure =
+  | "isolation-not-superuser"
+  /** The designated database is missing, closed or not managed. */
+  | "isolation-designated-database"
+  /** A database exists that is neither designated, built in, nor named by the operator. */
+  | "isolation-unexpected-database"
+  /** A database the operator named does not exist. */
+  | "isolation-missing-database"
+  /** Another non-superuser login exists, or one of the five is missing, elevated or linked. */
+  | "isolation-login-roles"
+  /** One of the five roles has a session outside the designated database. */
+  | "isolation-sessions"
+  | "isolation-inventory"
+  /** The resulting effective privileges are not exactly the policy. */
+  | "isolation-privileges";
+
+export class ClusterIsolationError extends PersistenceError {
+  constructor(
+    override readonly code: ClusterIsolationFailure,
+    /** What was found, as numbers only (sessions: per role). */
+    readonly counts: Readonly<Record<string, number>> = {},
+  ) {
+    super(code, `cluster isolation refused: ${code}`);
+    this.name = "ClusterIsolationError";
+  }
+}
+
+/** What isolateCluster removes. `restore` puts back exactly that (run it as a superuser). */
+export interface IsolationRecord {
+  readonly designated: string;
+  readonly databases: readonly {
+    readonly name: string;
+    /** pg_database.datacl before the change; null is PostgreSQL's default. */
+    readonly aclBefore: string | null;
+    readonly restore: readonly string[];
+  }[];
+}
+
+export interface IsolationResult {
+  readonly record: IsolationRecord;
+  /**
+   * Sessions of the five roles outside the designated database, seen AFTER the commit: they were
+   * opened while the change was in progress and keep their access until they end. null: unknown.
+   */
+  readonly lateSessions: number | null;
+}
+
+const BUILT_IN_DATABASES: readonly string[] = ["postgres", "template0", "template1"];
+const ROLE_LIST = sqlList(FIVE_ROLES);
+
+/** isolateCluster's queries. $1, where used, is the designated database's name. */
+export const CLUSTER_ISOLATION_SQL = Object.freeze({
+  administrator: `SELECT session_user = current_user AND r.rolsuper AND r.rolcanlogin AS administrator
+  FROM pg_catalog.pg_roles r WHERE r.rolname = current_user`,
+  /**
+   * Blocks every CREATE / ALTER / DROP DATABASE, GRANT … ON DATABASE and role change until the end
+   * of the transaction. It does NOT block new sessions: a login only reads these catalogs.
+   */
+  lock: `LOCK TABLE pg_catalog.pg_database, pg_catalog.pg_authid, pg_catalog.pg_auth_members
+  IN SHARE ROW EXCLUSIVE MODE`,
+  databases: `SELECT d.oid::text AS database_id, d.datname::text AS name, d.datallowconn AS connectable,
+       d.datistemplate AS template, ${MIGRATOR_OWNS} AS migrator_owned,
+       ${PUBLIC_CONNECT} AS public_connect, d.datacl::text AS acl
+  FROM pg_catalog.pg_database d ORDER BY d.oid`,
+  logins: `SELECT r.rolname::text AS name, r.rolcanlogin AS login, r.rolinherit AS inherits,
+       r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS elevated,
+       (SELECT count(*) FROM pg_catalog.pg_auth_members m
+         WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships
+  FROM pg_catalog.pg_roles r
+ WHERE r.rolname IN (${ROLE_LIST}) OR (r.rolcanlogin AND NOT r.rolsuper)`,
+  /** Direct CONNECT entries of PUBLIC and the five roles (defaults expanded). */
+  grants: `SELECT d.oid::text AS database_id, a.grantee = 0::oid AS is_public, g.rolname::text AS grantee,
+       a.is_grantable AS grantable
+  FROM pg_catalog.pg_database d
+ CROSS JOIN LATERAL ${DATABASE_ACL} a
+  LEFT JOIN pg_catalog.pg_roles g ON g.oid = a.grantee
+ WHERE a.privilege_type = 'CONNECT' AND (a.grantee = 0::oid OR g.rolname IN (${ROLE_LIST}))`,
+  reach: `SELECT d.oid::text AS database_id, r.rolname::text AS role, ${REACHES_DATABASE} AS reachable
+  FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_database d
+ WHERE r.rolname IN (${ROLE_LIST})`,
+  /** pg_stat_activity is otherwise read once per transaction. */
+  freshSessions: "SELECT pg_catalog.pg_stat_clear_snapshot()",
+  sessions: `SELECT r.rolname::text AS role, count(*)::text AS sessions
+  FROM pg_catalog.pg_stat_activity s JOIN pg_catalog.pg_roles r ON r.oid = s.usesysid
+ WHERE r.rolname IN (${ROLE_LIST}) AND s.datname::text IS DISTINCT FROM $1::text
+ GROUP BY r.rolname`,
+});
+
+type IsolationAdmin = Pick<Client, "query">;
+
+const isInventory = (rows: readonly Row[] | null, valid: (row: Row) => boolean): rows is Row[] =>
+  rows !== null && rows.length > 0 && rows.every(valid);
+
+/** Sessions of the five roles outside the designated database, per role. */
+async function conflictingSessions(
+  admin: IsolationAdmin,
+  designated: string,
+): Promise<Readonly<Record<string, number>>> {
+  await admin.query(CLUSTER_ISOLATION_SQL.freshSessions);
+  const rows = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.sessions, [designated]));
+  if (
+    rows === null ||
+    rows.some((s) => !isText(s.role) || !/^[1-9][0-9]*$/.test(String(s.sessions)))
+  ) {
+    throw new ClusterIsolationError("isolation-inventory");
+  }
+  return Object.fromEntries(rows.map((s) => [s.role as string, Number(s.sessions)]));
+}
+
+/**
+ * Removes CONNECT from PUBLIC and the five roles on every database but `designated` and template0
+ * (which allows no connections and is left alone). An explicit administrator action on a dedicated
+ * cluster, in one transaction: any refusal or failure rolls everything back. `alsoIsolate` names
+ * the databases, beyond the built-in ones, that the operator expects to exist. `onRecord` gets the
+ * restore record after verification and BEFORE the commit; if it throws, nothing is changed.
+ *
+ * Never ends a session: conflicting ones refuse the change. A REVOKE does not affect a session that
+ * is already open, and a login may complete between the last check and the commit. Such sessions are
+ * reported (`lateSessions`), but one still in the middle of logging in may be missed. Stop every
+ * runtime first (a maintenance window): that alone closes this gap.
+ */
+export async function isolateCluster(
+  admin: IsolationAdmin,
+  options: {
+    readonly designated: string;
+    readonly alsoIsolate?: readonly string[];
+    readonly onRecord: (record: IsolationRecord) => void | Promise<void>;
+  },
+): Promise<IsolationResult> {
+  const { designated, alsoIsolate = [], onRecord } = options;
+  const named = [designated, ...alsoIsolate];
+  if (
+    named.some((n) => !DB_NAME.test(n) || BUILT_IN_DATABASES.includes(n)) ||
+    new Set(named).size !== named.length
+  ) {
+    throw new PersistenceError("invalid-database-name");
+  }
+  let record: IsolationRecord;
+  await admin.query("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE");
+  try {
+    await admin.query("SET LOCAL lock_timeout = '5s'");
+    await admin.query("SET LOCAL statement_timeout = '30s'");
+    const who = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.administrator));
+    if (who?.length !== 1 || who[0]!.administrator !== true) {
+      throw new ClusterIsolationError("isolation-not-superuser");
+    }
+    await admin.query(CLUSTER_ISOLATION_SQL.lock);
+
+    const databases = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.databases));
+    if (
+      !isInventory(
+        databases,
+        (d) =>
+          isText(d.database_id) &&
+          isText(d.name) &&
+          (d.acl === null || typeof d.acl === "string") &&
+          [d.connectable, d.template, d.migrator_owned, d.public_connect].every(
+            (v) => typeof v === "boolean",
+          ),
+      ) ||
+      new Set(databases.map((d) => d.database_id)).size !== databases.length ||
+      new Set(databases.map((d) => d.name)).size !== databases.length
+    ) {
+      throw new ClusterIsolationError("isolation-inventory");
+    }
+    const home = databases.find((d) => d.name === designated);
+    if (home === undefined || !isManaged(home) || home.connectable !== true) {
+      throw new ClusterIsolationError("isolation-designated-database");
+    }
+    const expected = [...BUILT_IN_DATABASES, ...named];
+    const unexpected = databases.filter((d) => !expected.includes(d.name as string)).length;
+    if (unexpected > 0) {
+      throw new ClusterIsolationError("isolation-unexpected-database", { databases: unexpected });
+    }
+    const missing = alsoIsolate.filter((n) => !databases.some((d) => d.name === n)).length;
+    if (missing > 0) {
+      throw new ClusterIsolationError("isolation-missing-database", { databases: missing });
+    }
+
+    const logins = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.logins));
+    if (logins === null) throw new ClusterIsolationError("isolation-inventory");
+    const plain = logins.filter(
+      (r) =>
+        r.login === true && r.inherits === false && r.elevated === false && r.memberships === "0",
+    );
+    if (
+      plain.length !== logins.length ||
+      !sameEntries(
+        logins.map((r) => String(r.name)),
+        FIVE_ROLES,
+      )
+    ) {
+      throw new ClusterIsolationError("isolation-login-roles", {
+        unexpected: logins.filter((r) => !(FIVE_ROLES as unknown[]).includes(r.name)).length,
+      });
+    }
+
+    const refuseSessions = async () => {
+      const found = await conflictingSessions(admin, designated);
+      if (Object.keys(found).length > 0) {
+        throw new ClusterIsolationError("isolation-sessions", found);
+      }
+    };
+    await refuseSessions();
+
+    const targets = databases.filter((d) => d !== home && d.name !== "template0");
+    const grantsOn = async () => {
+      const grants = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.grants));
+      if (
+        grants === null ||
+        grants.some(
+          (g) =>
+            !isText(g.database_id) ||
+            typeof g.is_public !== "boolean" ||
+            typeof g.grantable !== "boolean" ||
+            (g.is_public === false && !(FIVE_ROLES as unknown[]).includes(g.grantee)),
+        )
+      ) {
+        throw new ClusterIsolationError("isolation-inventory");
+      }
+      return (d: Row) => grants.filter((g) => g.database_id === d.database_id);
+    };
+    const before = await grantsOn();
+    record = Object.freeze({
+      designated,
+      databases: targets.map((d) => ({
+        name: d.name as string,
+        aclBefore: d.acl as string | null,
+        restore: before(d).map(
+          (g) =>
+            `GRANT CONNECT ON DATABASE ${d.name as string} TO ${
+              g.is_public === true ? "PUBLIC" : (g.grantee as string)
+            }${g.grantable === true ? " WITH GRANT OPTION" : ""};`,
+        ),
+      })),
+    });
+    for (const d of targets) {
+      await admin.query(
+        `REVOKE CONNECT ON DATABASE ${d.name as string} FROM PUBLIC, ${FIVE_ROLES.join(", ")}`,
+      );
+    }
+
+    // A REVOKE leaves another grantor's grant in place, so the EFFECTIVE result decides.
+    const after = await grantsOn();
+    const reach = rowsOf(await admin.query(CLUSTER_ISOLATION_SQL.reach));
+    const pair = (role: unknown, d: unknown) => `${String(role)} ${String(d)}`;
+    if (
+      reach === null ||
+      reach.some((r) => typeof r.reachable !== "boolean") ||
+      !sameEntries(
+        reach.map((r) => pair(r.role, r.database_id)),
+        FIVE_ROLES.flatMap((role) => databases.map((d) => pair(role, d.database_id))),
+      )
+    ) {
+      throw new ClusterIsolationError("isolation-inventory");
+    }
+    const reachable = (d: Row) =>
+      reach.filter((r) => r.database_id === d.database_id && r.reachable === true).length;
+    if (
+      reachable(home) !== FIVE_ROLES.length ||
+      targets.some((d) => reachable(d) > 0 || after(d).length > 0) ||
+      databases.some((d) => d.name === "template0" && d.connectable !== false)
+    ) {
+      throw new ClusterIsolationError("isolation-privileges");
+    }
+
+    await refuseSessions();
+    await onRecord(record);
+    await admin.query("COMMIT");
+  } catch (error) {
+    await admin.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  }
+  const late = await conflictingSessions(admin, designated).catch(() => null);
+  return Object.freeze({
+    record,
+    lateSessions: late && Object.values(late).reduce((sum, n) => sum + n, 0),
+  });
 }

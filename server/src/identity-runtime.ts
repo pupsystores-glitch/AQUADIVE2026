@@ -20,10 +20,13 @@
 //                 columns, EXECUTE on the three identity guards; no other relation, function,
 //                 grant option or PUBLIC grant (`verifyIdentityPrivileges`);
 //   role (R3)     the database's advisory-lock functions are hardened: neither PUBLIC nor the role
-//                 can execute any of them (`verifyAdvisoryPrivileges`; P8-9 O-9, D-O9-4).
+//                 can execute any of them (`verifyAdvisoryPrivileges`; P8-9 O-9, D-O9-4);
+//   role (R4)     this database is AQUADIVE's own and the role can connect to no unmanaged database
+//                 of the cluster (`verifyDatabaseIsolation`; P8-9 O-9, D-O9-3).
 // A role failure carries a fixed detail: unexpected-role, elevated, inherits, membership, owner,
-// create, grants, functions, advisory-inventory or advisory-excess. The roles are checked once, at
-// startup (O-6: no re-check per connection). `assertLeastPrivilege` stays the Authority's check and
+// create, grants, functions, advisory-inventory, advisory-excess, database-inventory,
+// designated-database or foreign-database. The roles are checked once, at startup (O-6: no re-check
+// per connection). `assertLeastPrivilege` stays the Authority's check and
 // is not used here.
 // The identity rules themselves (sessions, tickets, limits, logout, sweep) are IdentityService
 // and PgIdentityStore unchanged.
@@ -44,8 +47,10 @@ import { PgIdentityStore } from "./persistence/identity-store";
 import { readMigrations, type MigrationFile } from "./persistence/migrate";
 import {
   AdvisoryPrivilegeError,
+  DatabaseIsolationError,
   IdentityRoleError,
   verifyAdvisoryPrivileges,
+  verifyDatabaseIsolation,
   verifyIdentityPrivileges,
   verifyIdentityRole,
   type CatalogQueryable,
@@ -127,14 +132,18 @@ async function roleCheck(check: Promise<void>): Promise<void> {
   try {
     await check;
   } catch (error) {
-    if (error instanceof IdentityRoleError || error instanceof AdvisoryPrivilegeError) {
+    if (
+      error instanceof IdentityRoleError ||
+      error instanceof AdvisoryPrivilegeError ||
+      error instanceof DatabaseIsolationError
+    ) {
       throw new IdentityStartupError("role", error.detail);
     }
     throw new IdentityStartupError("database", failureDetail(error));
   }
 }
 
-/** The startup checks R1 → migrations → R2 → R3 (see the file comment); throws IdentityStartupError. */
+/** The startup checks R1 → migrations → R2 → R3 → R4 (see the file comment); throws IdentityStartupError. */
 export async function verifyIdentityDatabase(
   pool: Pick<Pool, "query">,
   expected: readonly Pick<MigrationFile, "version" | "sha256">[],
@@ -154,6 +163,7 @@ export async function verifyIdentityDatabase(
   if (state !== "current") throw new IdentityStartupError("migrations", state);
   await roleCheck(verifyIdentityPrivileges(db));
   await roleCheck(verifyAdvisoryPrivileges(db, "identity"));
+  await roleCheck(verifyDatabaseIsolation(db));
 }
 
 /** The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool`. */

@@ -14,7 +14,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Pool, PoolClient } from "pg";
+import { Client, type Pool, type PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { sqlState } from "../../src/persistence/db";
 import { PgIdentityStore } from "../../src/persistence/identity-store";
@@ -28,18 +28,35 @@ import {
   assertLeastPrivilege,
   bootstrapRoles,
   type CatalogQueryable,
+  CLUSTER_ISOLATION_SQL,
   CONNECTION_LIMIT,
+  createPreparedDatabase,
+  type DatabaseIsolationFailure,
   IDENTITY_CONTRACT,
   IDENTITY_ROLE_SQL,
+  isolateCluster,
+  ISOLATION_CHECK_SQL,
+  type IsolationRecord,
   prepareDatabase,
   prepareSchema,
   ROLES,
   type RoleKey,
   verifyAdvisoryPrivileges,
+  verifyDatabaseIsolation,
   verifyIdentityPrivileges,
   verifyIdentityRole,
 } from "../../src/persistence/roles";
-import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../helpers/pg";
+import {
+  ALSO_ISOLATE,
+  describePg,
+  describePgExclusive,
+  freshDatabase,
+  MIGRATIONS,
+  PG_URL,
+  roleUrl,
+  type TestDatabase,
+  withDatabase,
+} from "../helpers/pg";
 
 const VERSION = "0009_p8_9_security_roles";
 const REVOKE_VERSION = "0010_p8_9_identity_revoke";
@@ -360,6 +377,524 @@ describe("P8-9 identity runtime role contract (static: the committed migration 0
     }
     // has_*_privilege without a role argument: always the connected role.
     expect(IDENTITY_ROLE_SQL.effective).not.toMatch(/has_\w+_privilege\(\s*r\./);
+  });
+});
+
+describe("verifyDatabaseIsolation (D-O9-3; scripted catalog rows, NOT database evidence)", () => {
+  type CheckRow = Record<string, unknown>;
+  const HOME: CheckRow = {
+    database_id: "16400",
+    designated: true,
+    connectable: true,
+    template: false,
+    migrator_owned: true,
+    public_connect: false,
+    reachable: true,
+  };
+  const other = (patch: CheckRow): CheckRow => ({
+    ...HOME,
+    database_id: "5",
+    designated: false,
+    migrator_owned: false,
+    reachable: false,
+    ...patch,
+  });
+  const template0 = other({
+    database_id: "4",
+    connectable: false,
+    template: true,
+    public_connect: true,
+    reachable: true,
+  });
+  const verdict = async (result: unknown) => {
+    const sent: unknown[][] = [];
+    const db = {
+      query: async (...args: unknown[]) => {
+        sent.push(args);
+        return result as { rows: unknown[] };
+      },
+    };
+    const outcome = await verifyDatabaseIsolation(db).then(
+      () => "ok",
+      (e: unknown) => {
+        const { name, detail, message } = e as { name: string; detail: string; message: string };
+        expect(name).toBe("DatabaseIsolationError");
+        expect(message).toBe(`database isolation refused: ${detail}`);
+        return detail;
+      },
+    );
+    expect(sent).toEqual([[ISOLATION_CHECK_SQL]]); // one fixed query, no parameters
+    return outcome;
+  };
+
+  it.each<[string, CheckRow[]]>([
+    ["only the designated database", [HOME]],
+    ["closed built-in databases and template0 as it is", [other({}), template0, HOME]],
+    ["a second managed database (an operational rule, not a startup one)", [HOME, managed()]],
+    [
+      "a database being created (no connections yet)",
+      [HOME, other({ ...open(), connectable: false })],
+    ],
+  ])("passes with %s", async (_name, rows) => {
+    expect(await verdict({ rows })).toBe("ok");
+  });
+  function open(): CheckRow {
+    return { public_connect: true, reachable: true };
+  }
+  function managed(): CheckRow {
+    return other({ migrator_owned: true, reachable: true });
+  }
+
+  it.each<[string, unknown, DatabaseIsolationFailure]>([
+    ["an open database", { rows: [HOME, other(open())] }, "foreign-database"],
+    [
+      "an open template",
+      { rows: [HOME, other({ ...open(), template: true })] },
+      "foreign-database",
+    ],
+    [
+      "a direct or indirect grant",
+      { rows: [HOME, other({ reachable: true })] },
+      "foreign-database",
+    ],
+    [
+      "a migrator-owned database that PUBLIC can enter",
+      { rows: [HOME, { ...managed(), public_connect: true }] },
+      "foreign-database",
+    ],
+    [
+      "a migrator-owned template",
+      { rows: [HOME, { ...managed(), template: true }] },
+      "foreign-database",
+    ],
+    [
+      "PUBLIC on this database",
+      { rows: [{ ...HOME, public_connect: true }] },
+      "designated-database",
+    ],
+    ["another owner", { rows: [{ ...HOME, migrator_owned: false }] }, "designated-database"],
+    ["this database a template", { rows: [{ ...HOME, template: true }] }, "designated-database"],
+    [
+      "this database closed since",
+      { rows: [{ ...HOME, connectable: false }] },
+      "designated-database",
+    ],
+    ["CONNECT revoked since", { rows: [{ ...HOME, reachable: false }] }, "designated-database"],
+    ["no rows", { rows: [] }, "database-inventory"],
+    ["a null result", null, "database-inventory"],
+    ["no rows array", {}, "database-inventory"],
+    ["a null row", { rows: [HOME, null] }, "database-inventory"],
+    ["no designated database", { rows: [other({})] }, "database-inventory"],
+    [
+      "two designated databases",
+      { rows: [HOME, { ...HOME, database_id: "16401" }] },
+      "database-inventory",
+    ],
+    ["a duplicated database", { rows: [HOME, other({}), other({})] }, "database-inventory"],
+    ["a missing id", { rows: [HOME, other({ database_id: null })] }, "database-inventory"],
+    ...[
+      "designated",
+      "connectable",
+      "template",
+      "migrator_owned",
+      "public_connect",
+      "reachable",
+    ].map(
+      (field) =>
+        [
+          `${field} unknown (NULL)`,
+          { rows: [HOME, other({ [field]: null })] },
+          "database-inventory",
+        ] as [string, unknown, DatabaseIsolationFailure],
+    ),
+    ["reachable as text", { rows: [HOME, other({ reachable: "f" })] }, "database-inventory"],
+  ])("refuses %s", async (_name, result, detail) => {
+    expect(await verdict(result)).toBe(detail);
+  });
+
+  it("a failing query is rethrown unchanged (the caller classifies it)", async () => {
+    const failure = new Error("driver failure");
+    await expect(verifyDatabaseIsolation({ query: () => Promise.reject(failure) })).rejects.toBe(
+      failure,
+    );
+  });
+
+  it("the check SQL is one fixed, read-only catalog query that returns no database name", () => {
+    expect(ISOLATION_CHECK_SQL.startsWith("SELECT ")).toBe(true);
+    expect(ISOLATION_CHECK_SQL).not.toMatch(/;|\$\d/);
+    expect(ISOLATION_CHECK_SQL).not.toMatch(/\b(LOCK|GRANT|REVOKE|ALTER|CREATE|DROP|SET)\s+[A-Z]/);
+    expect(ISOLATION_CHECK_SQL).not.toMatch(/datname(::text)? AS/);
+  });
+});
+
+describe("createPreparedDatabase (D-O9-3; scripted administrator, NOT database evidence)", () => {
+  const NAME = "aqd_t_000000000000";
+  it("creates the database closed and opens it only after PUBLIC has lost CONNECT", async () => {
+    const admin = fakeAdmin(true);
+    await createPreparedDatabase(admin as never, NAME);
+    expect(admin.log).toEqual([
+      `CREATE DATABASE ${NAME} ALLOW_CONNECTIONS false`,
+      `ALTER DATABASE ${NAME} OWNER TO aquadive_migrator`,
+      `REVOKE ALL ON DATABASE ${NAME} FROM PUBLIC`,
+      `GRANT CONNECT ON DATABASE ${NAME} TO ${Object.values(ROLES).join(", ")}`,
+      `ALTER DATABASE ${NAME} ALLOW_CONNECTIONS true`,
+    ]);
+  });
+
+  it("a failed step drops only the database it created; a failed CREATE drops nothing", async () => {
+    for (const [fails, dropped] of [
+      ["REVOKE", true],
+      ["CREATE", false],
+    ] as const) {
+      const admin = fakeAdmin(true);
+      const failure = new Error("driver failure");
+      const query = admin.query.bind(admin);
+      admin.query = async (text: string) => {
+        const r = await query(text);
+        if (text.startsWith(fails)) throw failure;
+        return r;
+      };
+      await expect(createPreparedDatabase(admin as never, NAME)).rejects.toBe(failure);
+      expect(admin.log.at(-1) === `DROP DATABASE ${NAME}`).toBe(dropped);
+      expect(admin.log.some((q) => q.includes("ALLOW_CONNECTIONS true"))).toBe(false);
+    }
+    const admin = fakeAdmin(true);
+    await expect(createPreparedDatabase(admin as never, "x; DROP")).rejects.toMatchObject({
+      code: "invalid-database-name",
+    });
+    expect(admin.log).toEqual([]);
+  });
+});
+
+describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)", () => {
+  type AnyRow = Record<string, unknown>;
+  type Name = keyof typeof CLUSTER_ISOLATION_SQL;
+  const FIVE = Object.values(ROLES);
+  const NAME_OF = new Map(
+    (Object.entries(CLUSTER_ISOLATION_SQL) as [Name, string][]).map(([name, sql]) => [sql, name]),
+  );
+  const database = (database_id: string, name: string, patch: AnyRow = {}): AnyRow => ({
+    database_id,
+    name,
+    connectable: true,
+    template: false,
+    migrator_owned: false,
+    public_connect: true,
+    acl: null,
+    ...patch,
+  });
+  const HOME = database("16400", "aquadive", { migrator_owned: true, public_connect: false });
+  const DATABASES = [
+    database("1", "template1", { template: true }),
+    database("4", "template0", { template: true, connectable: false }),
+    database("5", "postgres"),
+    HOME,
+  ];
+  const LOGINS = FIVE.map((name) => ({
+    name,
+    login: true,
+    inherits: false,
+    elevated: false,
+    memberships: "0",
+  }));
+  const publicGrant = (database_id: string) => ({
+    database_id,
+    is_public: true,
+    grantee: null,
+    grantable: false,
+  });
+  const roleGrant = (database_id: string, grantee: string, grantable = false) => ({
+    database_id,
+    is_public: false,
+    grantee,
+    grantable,
+  });
+  const HOME_GRANTS = FIVE.map((r) => roleGrant("16400", r));
+  /** Every role reaches the designated database and template0's (unusable) PUBLIC entry only. */
+  const REACH = FIVE.flatMap((role) =>
+    DATABASES.map((d) => ({
+      database_id: d.database_id,
+      role,
+      reachable: d === HOME || d.name === "template0",
+    })),
+  );
+
+  /** Answers may be a list: the first, second, … time the query is sent (the last one repeats). */
+  function scripted(answers: Partial<Record<Name, unknown[]>> = {}, failOn?: RegExp) {
+    const defaults: Record<Name, unknown[]> = {
+      administrator: [[{ administrator: true }]],
+      lock: [[]],
+      databases: [DATABASES],
+      logins: [LOGINS],
+      grants: [
+        [publicGrant("1"), publicGrant("4"), publicGrant("5"), ...HOME_GRANTS],
+        [publicGrant("4"), ...HOME_GRANTS],
+      ],
+      reach: [REACH],
+      freshSessions: [[]],
+      sessions: [[]],
+    };
+    const log: string[] = [];
+    const asked: Partial<Record<Name, number>> = {};
+    return {
+      log,
+      async query(text: string, values?: unknown[]) {
+        const name = NAME_OF.get(text);
+        log.push(name ?? text);
+        if (failOn?.test(name ?? text)) throw Object.assign(new Error("driver"), { code: "55P03" });
+        if (name === undefined) return { rows: [] };
+        expect(values).toEqual(name === "sessions" ? ["aquadive"] : undefined);
+        const list = answers[name] ?? defaults[name];
+        const n = (asked[name] = (asked[name] ?? 0) + 1);
+        return { rows: list[Math.min(n, list.length) - 1] };
+      },
+    };
+  }
+  const REVOKE = (name: string) =>
+    `REVOKE CONNECT ON DATABASE ${name} FROM PUBLIC, ${FIVE.join(", ")}`;
+
+  async function attempt(
+    admin: ReturnType<typeof scripted>,
+    options: { alsoIsolate?: string[]; onRecord?: (r: IsolationRecord) => void } = {},
+  ) {
+    const records: IsolationRecord[] = [];
+    const onRecord = (r: IsolationRecord) => {
+      admin.log.push("record");
+      records.push(r);
+      options.onRecord?.(r);
+    };
+    try {
+      const result = await isolateCluster(admin as never, {
+        designated: "aquadive",
+        ...options,
+        onRecord,
+      });
+      return { result, records };
+    } catch (error) {
+      return { error: error as { code?: string; counts?: unknown }, records };
+    }
+  }
+
+  it("locks, checks, revokes on postgres and template1 only, verifies, records, then commits; looks for late sessions last", async () => {
+    const admin = scripted();
+    const { result, records } = await attempt(admin);
+    expect(admin.log).toEqual([
+      "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
+      "SET LOCAL lock_timeout = '5s'",
+      "SET LOCAL statement_timeout = '30s'",
+      "administrator",
+      "lock",
+      "databases",
+      "logins",
+      "freshSessions",
+      "sessions",
+      "grants",
+      REVOKE("template1"),
+      REVOKE("postgres"),
+      "grants",
+      "reach",
+      "freshSessions",
+      "sessions",
+      "record",
+      "COMMIT",
+      "freshSessions",
+      "sessions",
+    ]);
+    expect(result).toEqual({ record: records[0], lateSessions: 0 });
+    expect(records).toEqual([
+      {
+        designated: "aquadive",
+        databases: ["template1", "postgres"].map((name) => ({
+          name,
+          aclBefore: null,
+          restore: [`GRANT CONNECT ON DATABASE ${name} TO PUBLIC;`],
+        })),
+      },
+    ]);
+  });
+
+  it("the record restores exactly the entries that were removed, never a broader grant", async () => {
+    const named = database("17000", "sentinel_db", { public_connect: false, acl: "{x}" });
+    const grants = [
+      roleGrant("17000", ROLES.reader),
+      roleGrant("17000", ROLES.app, true),
+      ...HOME_GRANTS,
+    ];
+    const admin = scripted({
+      databases: [[...DATABASES, named]],
+      grants: [grants, HOME_GRANTS],
+      reach: [
+        [...REACH, ...FIVE.map((role) => ({ database_id: "17000", role, reachable: false }))],
+      ],
+    });
+    const { result } = await attempt(admin, { alsoIsolate: ["sentinel_db"] });
+    expect(admin.log).toContain(REVOKE("sentinel_db"));
+    expect(result!.record.databases).toEqual([
+      { name: "template1", aclBefore: null, restore: [] },
+      { name: "postgres", aclBefore: null, restore: [] },
+      {
+        name: "sentinel_db",
+        aclBefore: "{x}",
+        restore: [
+          "GRANT CONNECT ON DATABASE sentinel_db TO aquadive_reader;",
+          "GRANT CONNECT ON DATABASE sentinel_db TO aquadive_app WITH GRANT OPTION;",
+        ],
+      },
+    ]);
+  });
+
+  const extra = (patch: AnyRow = {}) => database("18000", "somebody_elses", patch);
+  const withHome = (patch: AnyRow) => [[...DATABASES.slice(0, 3), { ...HOME, ...patch }]];
+  const login = (i: number, patch: AnyRow) => [
+    LOGINS.map((l, at) => (at === i ? { ...l, ...patch } : l)),
+  ];
+  it.each<[string, Partial<Record<Name, unknown[]>>, string, unknown?]>([
+    ["an ordinary administrator", { administrator: [[{ administrator: false }]] }, "not-superuser"],
+    ["an unknown administrator", { administrator: [[]] }, "not-superuser"],
+    ["no designated database", { databases: [DATABASES.slice(0, 3)] }, "designated-database"],
+    [
+      "one open to PUBLIC",
+      { databases: withHome({ public_connect: true }) },
+      "designated-database",
+    ],
+    ["one not prepared", { databases: withHome({ migrator_owned: false }) }, "designated-database"],
+    ["a closed one", { databases: withHome({ connectable: false }) }, "designated-database"],
+    [
+      "an unexpected database",
+      { databases: [[...DATABASES, extra()]] },
+      "unexpected-database",
+      { databases: 1 },
+    ],
+    [
+      "a second prepared database",
+      { databases: [[...DATABASES, extra({ migrator_owned: true, public_connect: false })]] },
+      "unexpected-database",
+      { databases: 1 },
+    ],
+    ["an empty inventory", { databases: [[]] }, "inventory"],
+    ["a malformed inventory", { databases: withHome({ template: null }) }, "inventory"],
+    [
+      "another login role",
+      { logins: [[...LOGINS, { ...LOGINS[0], name: "somebody" }]] },
+      "login-roles",
+      { unexpected: 1 },
+    ],
+    ["a missing role", { logins: [LOGINS.slice(1)] }, "login-roles", { unexpected: 0 }],
+    ["an elevated role", { logins: login(1, { elevated: true }) }, "login-roles"],
+    ["a role membership", { logins: login(2, { memberships: "1" }) }, "login-roles"],
+    ["an INHERIT role", { logins: login(3, { inherits: null }) }, "login-roles"],
+    [
+      "a conflicting session",
+      { sessions: [[{ role: ROLES.app, sessions: "2" }]] },
+      "sessions",
+      { aquadive_app: 2 },
+    ],
+    [
+      "a malformed session list",
+      { sessions: [[{ role: ROLES.app, sessions: null }]] },
+      "inventory",
+    ],
+  ])("refuses %s before it changes anything", async (_name, answers, failure, counts) => {
+    const admin = scripted(answers);
+    const { error, records } = await attempt(admin);
+    expect(error).toMatchObject({ name: "ClusterIsolationError", code: `isolation-${failure}` });
+    if (counts !== undefined) expect(error!.counts).toEqual(counts);
+    expect(admin.log.some((q) => q.startsWith("REVOKE"))).toBe(false);
+    expect(admin.log.at(-1)).toBe("ROLLBACK");
+    expect(admin.log).not.toContain("COMMIT");
+    expect(records).toEqual([]);
+    // Fixed text: no database or foreign role name.
+    expect(String(error)).not.toMatch(/somebody/);
+  });
+
+  it("refuses a database the operator named that does not exist", async () => {
+    const admin = scripted();
+    const { error } = await attempt(admin, { alsoIsolate: ["absent"] });
+    expect(error).toMatchObject({ code: "isolation-missing-database", counts: { databases: 1 } });
+    expect(admin.log.at(-1)).toBe("ROLLBACK");
+  });
+
+  const reachWith = (database_id: string, reachable: unknown) => [
+    REACH.map((r) =>
+      r.database_id === database_id && r.role === ROLES.migrator ? { ...r, reachable } : r,
+    ),
+  ];
+  it.each<[string, Partial<Record<Name, unknown[]>>, string]>([
+    ["a role that still reaches postgres", { reach: reachWith("5", true) }, "privileges"],
+    [
+      "a role that lost the designated database",
+      { reach: reachWith("16400", false) },
+      "privileges",
+    ],
+    [
+      "a grant by another grantor that survived",
+      { grants: [[publicGrant("5"), roleGrant("5", ROLES.app)]] },
+      "privileges",
+    ],
+    [
+      "a template0 that allows connections",
+      { databases: [DATABASES.map((d) => ({ ...d, connectable: true }))] },
+      "privileges",
+    ],
+    ["an unknown privilege", { reach: reachWith("5", null) }, "inventory"],
+    ["an incomplete privilege matrix", { reach: [REACH.slice(1)] }, "inventory"],
+    [
+      "a session opened during the change",
+      { sessions: [[], [{ role: ROLES.reader, sessions: "1" }]] },
+      "sessions",
+    ],
+  ])("rolls the REVOKEs back on %s; no record is written", async (_name, answers, failure) => {
+    const admin = scripted(answers);
+    const { error, records } = await attempt(admin);
+    expect(error).toMatchObject({ code: `isolation-${failure}` });
+    expect(admin.log).toContain(REVOKE("postgres"));
+    expect(admin.log.at(-1)).toBe("ROLLBACK");
+    expect(admin.log).not.toContain("COMMIT");
+    expect(records).toEqual([]);
+  });
+
+  it("rolls back and rethrows when a lock, a REVOKE or saving the record fails", async () => {
+    for (const failOn of [/^lock$/, /^REVOKE CONNECT ON DATABASE postgres/, /^COMMIT$/]) {
+      const admin = scripted({}, failOn);
+      expect((await attempt(admin)).error).toMatchObject({ code: "55P03" });
+      expect(admin.log.at(-1)).toBe("ROLLBACK");
+    }
+    const admin = scripted();
+    const full = new Error("disk full");
+    const { error } = await attempt(admin, {
+      onRecord: () => {
+        throw full;
+      },
+    });
+    expect(error).toBe(full);
+    expect(admin.log.slice(-2)).toEqual(["record", "ROLLBACK"]);
+  });
+
+  it("reports sessions found after the commit, or that they could not be checked; ends none", async () => {
+    const late = scripted({ sessions: [[], [], [{ role: ROLES.app, sessions: "3" }]] });
+    expect((await attempt(late)).result).toMatchObject({ lateSessions: 3 });
+    const unknown = scripted({ sessions: [[], [], [null]] });
+    expect((await attempt(unknown)).result).toMatchObject({ lateSessions: null });
+    for (const sql of [...late.log, ...Object.values(CLUSTER_ISOLATION_SQL)]) {
+      expect(sql).not.toMatch(/pg_terminate_backend|pg_cancel_backend|\bFORCE\b/);
+    }
+  });
+
+  it("invalid, built-in or repeated names are refused before any query", async () => {
+    for (const [designated, alsoIsolate] of [
+      ["postgres", []],
+      ["template1", []],
+      ["a; DROP DATABASE b", []],
+      ["aquadive", ["template0"]],
+      ["aquadive", ["aquadive"]],
+      ["aquadive", ["other", "other"]],
+    ] as const) {
+      const admin = scripted();
+      await expect(
+        isolateCluster(admin as never, { designated, alsoIsolate, onRecord: () => undefined }),
+      ).rejects.toMatchObject({ code: "invalid-database-name" });
+      expect(admin.log).toEqual([]);
+    }
   });
 });
 
@@ -1394,6 +1929,214 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
         expect([key, ddl, await verdictAfter(ddl, key)]).toEqual([key, ddl, want]);
       }
       expect(await verdictAfter("", key)).toBe("ok"); // all rolled back
+    }
+  }, 60_000);
+});
+
+/** Connects once with `url` and disconnects: "ok" or the SQLSTATE. */
+async function loginCode(url: string): Promise<string> {
+  const c = new Client({ connectionString: url });
+  c.on("error", () => undefined);
+  try {
+    return await code(c.connect());
+  } finally {
+    await c.end().catch(() => undefined);
+  }
+}
+
+describePg(
+  "D-O9-3 database isolation check on the real catalog (needs an isolated cluster)",
+  () => {
+    let db: TestDatabase;
+    let admin: Pool;
+    beforeAll(async () => {
+      db = await freshDatabase({ migrate: false });
+      admin = db.pool({ max: 1 });
+    }, 60_000);
+    afterAll(async () => {
+      await db?.drop();
+    }, 60_000);
+
+    /** The check as `key` (SET LOCAL ROLE) after the administrator's `ddl`, rolled back. */
+    async function verdictAfter(ddl: string, key: RoleKey): Promise<string> {
+      const c = await admin.connect();
+      try {
+        await c.query("BEGIN");
+        if (ddl !== "") await c.query(ddl);
+        await c.query(`SET LOCAL ROLE ${ROLES[key]}`);
+        return await verifyDatabaseIsolation(c).then(
+          () => "ok",
+          (e: unknown) => (e as { detail?: string }).detail ?? `error:${sqlState(e) ?? "none"}`,
+        );
+      } finally {
+        await c.query("ROLLBACK").catch(() => undefined);
+        c.release();
+      }
+    }
+
+    it("the five real logins pass; none can connect to postgres or template1; the administrator can", async () => {
+      for (const key of Object.keys(ROLES) as RoleKey[]) {
+        await verifyDatabaseIsolation(db.rolePool(key, { max: 1 }));
+        for (const other of ["postgres", "template1"]) {
+          const url = roleUrl(withDatabase(PG_URL, other), key);
+          expect([key, other, await loginCode(url)]).toEqual([key, other, "42501"]);
+        }
+      }
+      expect(await loginCode(withDatabase(PG_URL, "postgres"))).toBe("ok");
+    }, 60_000);
+
+    it("every direct, indirect or PUBLIC access is refused for the roles it reaches (rolled back)", async () => {
+      for (const key of Object.keys(ROLES) as RoleKey[]) {
+        const role = ROLES[key];
+        for (const [ddl, want] of [
+          ["GRANT CONNECT ON DATABASE postgres TO PUBLIC", "foreign-database"],
+          [`GRANT CONNECT ON DATABASE template1 TO ${role}`, "foreign-database"],
+          [
+            `GRANT CONNECT ON DATABASE postgres TO pg_monitor; GRANT pg_monitor TO ${role}`,
+            "foreign-database",
+          ],
+          [
+            `ALTER DATABASE postgres OWNER TO ${role}`,
+            key === "migrator" ? "ok" : "foreign-database",
+          ],
+          [`GRANT CONNECT ON DATABASE ${db.name} TO PUBLIC`, "designated-database"],
+          [`ALTER DATABASE ${db.name} OWNER TO CURRENT_USER`, "designated-database"],
+          [`ALTER DATABASE ${db.name} IS_TEMPLATE true`, "designated-database"],
+          ["", "ok"],
+        ] as const) {
+          expect([key, ddl, await verdictAfter(ddl, key)]).toEqual([key, ddl, want]);
+        }
+      }
+    }, 60_000);
+  },
+);
+
+describePgExclusive("D-O9-3 isolateCluster on PostgreSQL (private cluster, run alone)", () => {
+  const BUILT_IN = ["postgres", "template1"];
+  const TARGETS = [...BUILT_IN, ...ALSO_ISOLATE];
+  let db: TestDatabase;
+  let admin: Client;
+  beforeAll(async () => {
+    db = await freshDatabase({ migrate: false });
+    admin = new Client({ connectionString: PG_URL });
+    await admin.connect();
+  }, 60_000);
+  afterAll(async () => {
+    try {
+      if (db) await isolate(); // the cluster is left isolated, as the other suites need it
+    } finally {
+      await admin?.end();
+      await db?.drop();
+    }
+  }, 60_000);
+
+  const isolate = (onRecord: (r: IsolationRecord) => void = () => undefined) =>
+    isolateCluster(admin, { designated: db.name, alsoIsolate: ALSO_ISOLATE, onRecord });
+  const refusal = () =>
+    isolate().then(
+      () => "ok",
+      (e: unknown) => (e as { code?: string }).code ?? "none",
+    );
+  /** Every database's ACL as a sorted list of entries, PostgreSQL's default expanded. */
+  const acls = async () =>
+    (
+      await admin.query(
+        `SELECT d.datname::text AS name, (SELECT array_agg(a::text ORDER BY a::text)
+             FROM aclexplode(coalesce(d.datacl, acldefault('d'::"char", d.datdba))) a) AS acl
+           FROM pg_database d ORDER BY 1`,
+      )
+    ).rows;
+  const openAll = async () => {
+    for (const name of TARGETS) await admin.query(`GRANT CONNECT ON DATABASE ${name} TO PUBLIC`);
+  };
+  const logins = async () => {
+    const seen = new Set<string>();
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      for (const name of TARGETS)
+        seen.add(await loginCode(roleUrl(withDatabase(PG_URL, name), key)));
+    }
+    return [...seen];
+  };
+
+  it("open → every role connects everywhere; isolated → 42501; restored from the record → exactly the old ACLs", async () => {
+    await openAll();
+    const before = await acls();
+    expect(await logins()).toEqual(["ok"]);
+    await expect(verifyDatabaseIsolation(db.rolePool("app", { max: 1 }))).rejects.toMatchObject({
+      detail: "foreign-database",
+    });
+
+    const { record, lateSessions } = await isolate();
+    expect(lateSessions).toBe(0);
+    expect(await logins()).toEqual(["42501"]);
+    for (const name of [...TARGETS, db.name]) {
+      expect(await loginCode(withDatabase(PG_URL, name))).toBe("ok"); // administrative recovery
+    }
+    for (const key of Object.keys(ROLES) as RoleKey[]) {
+      await verifyDatabaseIsolation(db.rolePool(key, { max: 1 }));
+    }
+
+    for (const sql of record.databases.flatMap((d) => d.restore)) await admin.query(sql);
+    expect(await acls()).toEqual(before);
+    expect(await logins()).toEqual(["ok"]);
+    await isolate();
+    expect((await isolate()).record.databases.flatMap((d) => d.restore)).toEqual([]); // repeatable
+  }, 120_000);
+
+  it("an unexpected database, another login, a conflicting session or a failed record changes nothing", async () => {
+    await openAll();
+    const suffix = randomBytes(4).toString("hex");
+    const [foreign, login] = [`aqd_t_foreign_${suffix}`, `aqd_t_login_${suffix}`];
+    const unchanged = async (want: string) => {
+      const before = await acls();
+      expect(await refusal()).toBe(want);
+      expect(await acls()).toEqual(before);
+    };
+    try {
+      await admin.query(`CREATE DATABASE ${foreign} ALLOW_CONNECTIONS false`);
+      await unchanged("isolation-unexpected-database");
+      await admin.query(`DROP DATABASE ${foreign}`);
+
+      await admin.query(`CREATE ROLE ${login} LOGIN`);
+      await unchanged("isolation-login-roles");
+      await admin.query(`DROP ROLE ${login}`);
+
+      const session = new Client({
+        connectionString: roleUrl(withDatabase(PG_URL, "postgres"), "reader"),
+      });
+      await session.connect();
+      try {
+        await unchanged("isolation-sessions");
+        expect((await session.query("SELECT 1 AS alive")).rows).toEqual([{ alive: 1 }]);
+      } finally {
+        await session.end();
+      }
+
+      const before = await acls();
+      await expect(
+        isolate(() => {
+          throw new Error("disk full");
+        }),
+      ).rejects.toThrow("disk full");
+      expect(await acls()).toEqual(before);
+    } finally {
+      await admin.query(`DROP DATABASE IF EXISTS ${foreign}`);
+      await admin.query(`DROP ROLE IF EXISTS ${login}`);
+    }
+  }, 120_000);
+
+  it("CREATE DATABASE waits for a running isolation; new logins do not (the documented race)", async () => {
+    const other = new Client({ connectionString: PG_URL });
+    await other.connect();
+    try {
+      await admin.query("BEGIN");
+      await admin.query(CLUSTER_ISOLATION_SQL.lock);
+      await other.query("SET lock_timeout = '300ms'");
+      expect(await code(other.query("CREATE DATABASE aqd_t_never"))).toBe("55P03");
+      expect(await loginCode(db.roleUrl("app"))).toBe("ok");
+    } finally {
+      await admin.query("ROLLBACK");
+      await other.end();
     }
   }, 60_000);
 });
