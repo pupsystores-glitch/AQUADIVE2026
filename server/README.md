@@ -1043,6 +1043,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 > **Update (2026-12-27): D-O9-4 startup enforcement is implemented and passed its Windows PostgreSQL qualification (§34.15).** Statements in §34.2 – §34.14 that no runtime path checks these privileges, or that D-O9-4 is not designed or not authorized, are superseded.
 >
 > **Update (2026-12-27): D-O9-3 database isolation is implemented and conditionally accepted for local development (§34.16).** Its regression run had one failure, recorded there as an open issue. Statements in §34.2 – §34.15 that CONNECT is not restricted, or that D-O9-3 is not started or not authorized, are superseded; `pg_hba.conf` stays deferred.
+>
+> **Update (2026-12-27): the regression has since passed with no failure, the 53 ledger PostgreSQL tests passed (the five fence races from an external copy), and the five commits up to `5b0aafb` are published (§34.17).** O-9 stays OPEN.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1187,7 +1189,7 @@ Verification is by catalog queries, single bounded lock attempts and refusal tes
 
 ### 34.13 Option B Stage A implementation (local only, 2026-12-27)
 
-> **Update (2026-12-27).** This section is kept as recorded at the end of Stage A. Its statements about commit status and missing Windows PostgreSQL verification are superseded by §34.14.
+> **Update (2026-12-27).** This section is kept as recorded at the end of Stage A. Its statements about commit status and missing Windows PostgreSQL verification are superseded by §34.14; the work was committed as `232a5c5` and published on 2026-12-27 (§34.17).
 
 **Status: IMPLEMENTED LOCALLY, uncommitted, on `582068f`. No PostgreSQL was started and no SQL was executed.** The owner chose to extend `prepareSchema`; D-O9-1 – D-O9-5 are unchanged. This is **partial mitigation only. O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
@@ -1237,7 +1239,7 @@ Verification is by catalog queries, single bounded lock attempts and refusal tes
 
 ### 34.14 Option B Stage B: Windows PostgreSQL qualification (2026-12-27)
 
-**Status: PASSED on Windows (PostgreSQL 16.16, Node 24.21.0), after one test-only correction.** Windows development evidence only: not Linux qualification and not production readiness. Nothing is operationally activated. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `582068f`; not pushed at the time of writing.
+**Status: PASSED on Windows (PostgreSQL 16.16, Node 24.21.0), after one test-only correction.** Windows development evidence only: not Linux qualification and not production readiness. Nothing is operationally activated. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `582068f`; not pushed at the time of writing. _(Commit `232a5c5`, published 2026-12-27, §34.17.)_
 
 | Run                                                             | Result                                              |
 | --------------------------------------------------------------- | --------------------------------------------------- |
@@ -1282,7 +1284,7 @@ Verification is by catalog queries, single bounded lock attempts and refusal tes
 
 ### 34.15 D-O9-4 startup enforcement: Stage A and Windows Stage B (2026-12-27)
 
-**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED.** Windows development evidence only: not Linux qualification and not production readiness. Nothing is operationally activated. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `4474cb4`; not pushed at the time of writing.
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED.** Windows development evidence only: not Linux qualification and not production readiness. Nothing is operationally activated. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `4474cb4`; not pushed at the time of writing. _(Commit `9c9f16f`, published 2026-12-27, §34.17.)_
 
 **Approved architecture.** `verifyAdvisoryPrivileges(db, role)` in `src/persistence/roles.ts` sends one fixed, read-only catalog query and compares the answer with the exact §34.13 policy. A missing grant is refused as well as an extra one. It never takes a lock and never repairs anything. The owner's scope decisions (2026-12-27):
 
@@ -1369,7 +1371,9 @@ The 215 focused tests are included in the 502: those three files ran twice, so t
 
 ### 34.16 D-O9-3 database isolation: Stage A and Windows Stage B (2026-12-27)
 
-**Status: IMPLEMENTED; conditionally accepted by the owner for a local development checkpoint.** The isolation behaviour passed on Windows PostgreSQL 16.16. **The regression run was not fully green: 593 passed, 1 failed, 5 skipped** (see "Open test reliability issue"). Windows development evidence only: not Linux qualification and not production readiness. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `9c9f16f`; not pushed at the time of writing.
+> Kept as recorded. The failing test has since been corrected in `5b0aafb`, and the complete regression passed with no failure (§34.17).
+
+**Status: IMPLEMENTED; conditionally accepted by the owner for a local development checkpoint.** The isolation behaviour passed on Windows PostgreSQL 16.16. **The regression run was not fully green: 593 passed, 1 failed, 5 skipped** (see "Open test reliability issue"). Windows development evidence only: not Linux qualification and not production readiness. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `9c9f16f`; not pushed at the time of writing. _(Commit `abc6486`, published 2026-12-27, §34.17.)_
 
 **The problem.** PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the five AQUADIVE roles exist in the whole cluster. A role could therefore connect to an unprepared database such as `postgres` and take advisory locks there (§34.14).
 
@@ -1453,7 +1457,7 @@ The focused files ran again inside the regression, so the totals must not be add
 - The record's statements restored the earlier effective privileges exactly. A second run could not overwrite the record, and its change was rolled back.
 - After isolating again with a new record, `--migrate 1`, the Authority harness and the identity entry point all started.
 
-**Open test reliability issue (OPEN; not fixed).**
+**Open test reliability issue (OPEN when recorded; since corrected, §34.17).**
 
 - **What failed:** `test/persistence/hardening.test.ts:717`, "drains without interrupting: the open round ends, its reveal is stored, nothing opens; no stop". It expected `["drain"]` and found `[]`.
 - **What is known:** the test waits a fixed 300 ms for the drain call. Before that call, the drain controller first reads the open round and writes an audit record in the database. The test file and `src/persistence/drain.ts` are identical to `9c9f16f`. The file passed 19/19 alone.
@@ -1474,7 +1478,7 @@ The focused files ran again inside the regression, so the totals must not be add
 
 **Still open before O-9 can close.**
 
-- A regression run with no failure, after the test correction above.
+- A regression run with no failure, after the test correction above. _(Done 2026-12-27, §34.17.)_
 - **`pg_hba.conf`:** deferred, as a separate deployment layer. It was neither changed nor evaluated on a server.
 - **Dump and restore** (§34.6): required by the owner before closure; not run.
 - **O-6:** drift detection after startup.
@@ -1486,4 +1490,77 @@ The focused files ran again inside the regression, so the totals must not be add
 
 **Evidence**, outside the repository: `p89-d-o9-3-stage-b`, 72 manifest entries, SHA-256 of `SHA256SUMS` `1d3cbfd1904c69c299cf8a609711481db26489cb46801638398f1fceeace090c`.
 
-**Next proposed task:** the test correction and a clean regression run. It needs its own authorization.
+**Next proposed task** (at the time of writing): the test correction and a clean regression run. Both are done (§34.17).
+
+### 34.17 Final Windows regression, ledger qualification and publication (2026-12-27)
+
+**Status: Windows qualification of `5b0aafb` PASSED, with the limitation on the fence races described below; accepted by the owner.** Windows PostgreSQL 16.16 and Node 24.21.0 on a private, isolated development cluster. This is not Linux qualification and not production readiness. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+**Regression history.** The first result stays on record and is not replaced by the later one.
+
+| Run                                                        | Commit content                     | Passed | Failed | Skipped                 |
+| ---------------------------------------------------------- | ---------------------------------- | ------ | ------ | ----------------------- |
+| Original D-O9-3 regression (§34.16)                        | `abc6486`, before it was committed | 593    | **1**  | 5 (the isolation tests) |
+| Pre-push regression, the same 22 files                     | `5b0aafb`                          | 594    | 0      | 5 (the isolation tests) |
+| Those five isolation-sensitive tests, each file run alone  | `5b0aafb`                          | 5      | 0      | not counted             |
+| The remaining 60 server test files, without a database     | `5b0aafb`                          | 1461   | 0      | 59 (explained below)    |
+| **Distinct tests passed before the push** (594 + 5 + 1461) | `5b0aafb`                          | 2060   | 0      |                         |
+
+Each run was made once, without a retry. The 59 skipped tests were the 53 ledger PostgreSQL tests qualified below, 5 unimplemented placeholders in `memory-chain-store.test.ts` and 1 check that needs a Linux host. The last six have not run.
+
+**Drain FIX1** (`5b0aafb`, one test file, `test/persistence/hardening.test.ts`).
+
+- **Correction:** the "planned drain" test now waits for the drain call itself, for at most 10 seconds, instead of assuming that it happens within 300 ms. The assertions are the same and `src/persistence/drain.ts` is unchanged.
+- **Weakness reproduced:** delaying the drain call by one second made the original test fail exactly as recorded in §34.16 (`[]` instead of `["drain"]`). The corrected test passed with the same delay, and still failed when the drain was never called or when the Authority was stopped too early.
+- **Not confirmed:** what delayed the call in the original regression. Load from parallel lanes remains a hypothesis.
+- **Result:** the corrected file passed 19/19, and passed again inside the 594.
+
+**Ledger PostgreSQL qualification, after the push.** These 53 tests had last passed before `9c9f16f` and `abc6486` changed `roles.ts` and `test/helpers/pg.ts`.
+
+| File                                | Passed    | Test source                                           |
+| ----------------------------------- | --------- | ----------------------------------------------------- |
+| `test/ledger/pg-store.test.ts`      | 14/14     | Repository, unmodified                                |
+| `test/ledger/pg-reconciler.test.ts` | 34/34     | Repository, unmodified                                |
+| `test/ledger/pg-fence-race.test.ts` | 5/5       | **External copy; only the pinned cluster ID changed** |
+| **Total**                           | **53/53** |                                                       |
+
+The takeover race test made 200 takeover attempts with 794 ledger units: 204 were accepted and 590 were refused as `stale-epoch`. No unit of a stale authority was reported as accepted after a takeover, and the reconciler found nothing wrong afterwards.
+
+**Limitation: the fence races used an external copy.** `pg-fence-race.test.ts:43` pins the system ID of an older development cluster, so on the current cluster the repository file skips all five tests. With the owner's approval they ran from a copy of the committed files in which that one constant was changed; all other safety guards stayed active. Therefore:
+
+- 2060 + 53 = 2113 distinct tests passed, but **they did not all run from identical, unmodified repository test sources**: 2108 did, and the 5 fence races did not.
+- **OPEN, test infrastructure maintenance:** the outdated cluster-ID pin in the repository. Until it is corrected, a normal run on the current cluster reports the fence races as skipped.
+
+**Publication.** Five commits were pushed to `origin/develop` on 2026-12-27 in one fast-forward, `582068f..5b0aafb`:
+
+| Commit    | Content                                               |
+| --------- | ----------------------------------------------------- |
+| `232a5c5` | Option B, advisory-lock privileges (§34.13, §34.14)   |
+| `4474cb4` | Migration 0010 completion status, documentation (§33) |
+| `9c9f16f` | D-O9-4, startup enforcement (§34.15)                  |
+| `abc6486` | D-O9-3, database isolation (§34.16)                   |
+| `5b0aafb` | Drain FIX1, test only                                 |
+
+"Not pushed at the time of writing" in §34.14 – §34.16 was true when written. This record is a later, documentation-only change and is not one of the five commits.
+
+**Still open.** The clean regression required by §34.16 is done. These items are not:
+
+- **Dump and restore** qualification (§34.6).
+- **Option C** review; its implementation is not authorized.
+- **D-O9-5:** the closure evidence, large-object locks, and the decision on the privileges that `aquadive_app` and the migrator keep.
+- **O-6:** detection of privilege drift after startup.
+- **`pg_hba.conf`** protection: deferred, as a separate deployment layer.
+- **A10:** concurrent schema changes.
+- **Holder-Binding.**
+- **Linux qualification.**
+- **Final P8-9 closure.**
+
+**Evidence**, outside the repository. All entries of the three manifests were verified again before this record was written.
+
+| Folder                | Manifest entries | SHA-256 of `SHA256SUMS`                                            |
+| --------------------- | ---------------- | ------------------------------------------------------------------ |
+| `p89-drain-test-fix1` | 18               | `b6742d42dc6443dd0af45c5d2e8c2d1e5aefb797b164587b1bedc68f9b2fc3e3` |
+| `p89-final-prepush`   | 67               | `b2f6fc2b871aae83649614237efc28fd3c1bc7428990e7a7cf22b9d3c5f90100` |
+| `p89-ledger-pg`       | 36               | `83f79da626d0476b3927a55552cd1b6f50007ddae0204c0d64515c14e961dfff` |
+
+**Next proposed task:** the read-only Option C feasibility and correctness review, which prepares the D-O9-5 decision on the remaining privileges. It needs its own authorization.
