@@ -115,7 +115,12 @@ async function workload(currencies = ["AQC"]): Promise<MemoryLedgerStore> {
     const p = (n: number) => (ci === 0 ? PLAYERS[n]! : id(`c${ci}`, n));
     const b = (n: number) => (ci === 0 ? bet(n) : id(`d${ci}`, n));
     for (let n = 0; n < 4; n += 1) {
-      const g = await w.grant({ playerId: p(n), currency, amountMinor: 10_000n });
+      const g = await w.grant({
+        playerId: p(n),
+        currency,
+        amountMinor: 10_000n,
+        authorityEpoch: 1n,
+      });
       expect(g.status).toBe("ok");
     }
     const stake = async (n: number, player: number, stakeMinor: bigint, round = 1n) =>
@@ -503,6 +508,22 @@ describe("reconcileDataset: authority epochs (necessary conditions only)", () =>
       },
       ["epoch-above-lease"],
     );
+  });
+
+  it("a grant's epoch: checked against the lease; a historical grant without one is consistent", async () => {
+    const d = datasetOf(await workload());
+    const [first, second] = d.transactions.filter((t) => t.kind === "grant");
+    first!.authority_epoch = null; // mixed with epoch-bearing grants
+    expect(run(d).discrepancies).toEqual([]);
+    second!.authority_epoch = "2";
+    const above = run(d);
+    expect(above.discrepancies.map((x) => x.code)).toEqual(["epoch-above-lease"]);
+    expect(find(above, "epoch-above-lease")).toMatchObject({
+      count: 1n,
+      samples: [BigInt(second!.seq as string)],
+    });
+    second!.authority_epoch = "0";
+    expect(run(d).discrepancies.map((x) => x.code)).toContain("invalid-field");
   });
 
   it("an epoch below its round's admitting epoch", async () => {

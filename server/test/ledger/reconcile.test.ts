@@ -25,8 +25,12 @@ beforeAll(async () => {
   const store = new MemoryLedgerStore();
   const wallet = new InternalLedgerWallet(store);
   const ok = (r: { status: string }) => expect(r.status).toBe("ok");
-  ok(await wallet.grant({ playerId: P1, currency: "AQC", amountMinor: 10_000n }));
-  ok(await wallet.grant({ playerId: P2, currency: "AQC", amountMinor: 5_000n }));
+  ok(
+    await wallet.grant({ playerId: P1, currency: "AQC", amountMinor: 10_000n, authorityEpoch: 1n }),
+  );
+  ok(
+    await wallet.grant({ playerId: P2, currency: "AQC", amountMinor: 5_000n, authorityEpoch: 1n }),
+  );
   const place = (betId: string, playerId: string, stakeMinor: bigint) =>
     wallet.reserveStake({
       betId,
@@ -295,6 +299,18 @@ describe("intentional corruption is detected", () => {
   it("a malformed field (round-scoped transaction without an epoch)", () => {
     const snap = patchTx(healthy, `stake:${B4}`, () => ({ authorityEpoch: null }));
     expectFindings(snap, ["invalid-field"]);
+  });
+
+  it("a grant with an epoch, or (historical) without one, is well formed; an invalid epoch is not", () => {
+    const withEpoch = (authorityEpoch: unknown) =>
+      patchTx(healthy, `grant:${P1}:initial`, () => ({ authorityEpoch }));
+    // P2's grant keeps its epoch: the two kinds of grant are mixed in one history.
+    for (const epoch of [null, 1n, MAX_INT64]) {
+      expect(reconcile(withEpoch(epoch)).findings).toEqual([]);
+    }
+    for (const epoch of [0n, -1n, MAX_INT64 + 1n, 1, "1", undefined]) {
+      expectFindings(withEpoch(epoch), ["invalid-field"]);
+    }
   });
 
   it("malformed entries", () => {

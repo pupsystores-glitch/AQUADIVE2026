@@ -81,10 +81,11 @@ const PASSWORDS = Object.fromEntries(
 ) as Record<RoleKey, string>;
 
 describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database evidence)", () => {
-  it("five login roles; the two new ones are 0009's; the auditor is small and read-only by default", () => {
+  it("six login roles: the Authority's two slots with the same limits, 0009's two; the auditor is small and read-only by default", () => {
     expect(ROLES).toEqual({
       migrator: "aquadive_migrator",
       app: "aquadive_app",
+      appB: "aquadive_app_b",
       reader: "aquadive_reader",
       identity: "aquadive_identity",
       auditor: "aquadive_auditor",
@@ -92,6 +93,7 @@ describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database 
     expect(CONNECTION_LIMIT).toEqual({
       migrator: 4,
       app: 32,
+      appB: 32,
       reader: 16,
       identity: 16,
       auditor: 2,
@@ -108,7 +110,15 @@ describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database 
     expect(admin.log.at(-1)).toBe("ROLLBACK");
   });
 
-  it("a superuser creates all five NOINHERIT, unelevated, with their session limits; then COMMIT", async () => {
+  it("the two Authority slots need different passwords: refused before any query (HB-2)", async () => {
+    const admin = fakeAdmin(true);
+    await expect(
+      bootstrapRoles(admin as never, { ...PASSWORDS, appB: PASSWORDS.app }),
+    ).rejects.toMatchObject({ code: "invalid-password" });
+    expect(admin.log).toEqual([]);
+  });
+
+  it("a superuser creates all six NOINHERIT, unelevated, with their session limits; then COMMIT", async () => {
     const admin = fakeAdmin(true);
     await bootstrapRoles(admin as never, PASSWORDS);
     expect(admin.log.at(-1)).toBe("COMMIT");
@@ -127,16 +137,22 @@ describe("P8-9 roles: bootstrap decisions (scripted administrator, NOT database 
       "ALTER ROLE aquadive_auditor SET default_transaction_read_only = on",
     );
     expect(admin.log).toContain("ALTER ROLE aquadive_auditor SET lock_timeout = '1s'");
+    const settings = (role: string) =>
+      admin.log
+        .filter((q) => q.startsWith(`ALTER ROLE ${role} SET `))
+        .map((q) => q.replace(role, "slot"));
+    expect(settings(ROLES.app)).toHaveLength(3);
+    expect(settings(ROLES.appB)).toEqual(settings(ROLES.app));
     expect(admin.log).toContain("ALTER ROLE aquadive_identity SET statement_timeout = '5s'");
   });
 
-  it("prepareDatabase gives CONNECT, and nothing else, to the five roles", async () => {
+  it("prepareDatabase gives CONNECT, and nothing else, to the six roles", async () => {
     const admin = fakeAdmin(true);
     await prepareDatabase(admin as never, "aqd_t_000000000000");
     expect(admin.log).toEqual([
       "ALTER DATABASE aqd_t_000000000000 OWNER TO aquadive_migrator",
       "REVOKE ALL ON DATABASE aqd_t_000000000000 FROM PUBLIC",
-      "GRANT CONNECT ON DATABASE aqd_t_000000000000 TO aquadive_migrator, aquadive_app, aquadive_reader, aquadive_identity, aquadive_auditor",
+      "GRANT CONNECT ON DATABASE aqd_t_000000000000 TO aquadive_migrator, aquadive_app, aquadive_app_b, aquadive_reader, aquadive_identity, aquadive_auditor",
     ]);
   });
 });
@@ -245,7 +261,7 @@ describe("verifyAdvisoryPrivileges (D-O9-4; scripted catalog rows, NOT database 
   const ALLOWED = ADVISORY_ALLOWED.signature;
   const OTHER = "pg_advisory_lock(bigint)";
 
-  it("each of the five roles passes with exactly its own policy, in any row order", async () => {
+  it("each of the six roles passes with exactly its own policy, in any row order", async () => {
     for (const key of Object.keys(ROLES) as RoleKey[]) {
       expect([key, await verdict({ rows: hardened(key) }, key)]).toEqual([key, "ok"]);
       expect(await verdict({ rows: hardened(key).reverse() }, key)).toBe("ok");
@@ -317,11 +333,11 @@ describe("verifyAdvisoryPrivileges (D-O9-4; scripted catalog rows, NOT database 
     expect(await verdict(result)).toBe(detail);
   });
 
-  it("migrator must keep xact_lock(bigint); app, identity, reader and auditor must not have it", async () => {
+  it("migrator must keep xact_lock(bigint); both app slots, identity, reader and auditor must not have it", async () => {
     expect(await verdict(at(ALLOWED, { execute: false }, "migrator"), "migrator")).toBe(
       "advisory-missing",
     );
-    for (const key of ["app", "identity", "reader", "auditor"] as const) {
+    for (const key of ["app", "appB", "identity", "reader", "auditor"] as const) {
       expect(await verdict(at(ALLOWED, { execute: true }, key), key)).toBe("advisory-excess");
     }
   });
@@ -569,7 +585,7 @@ describe("createPreparedDatabase (D-O9-3; scripted administrator, NOT database e
 describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)", () => {
   type AnyRow = Record<string, unknown>;
   type Name = keyof typeof CLUSTER_ISOLATION_SQL;
-  const FIVE = Object.values(ROLES);
+  const LOGIN_NAMES = Object.values(ROLES);
   const NAME_OF = new Map(
     (Object.entries(CLUSTER_ISOLATION_SQL) as [Name, string][]).map(([name, sql]) => [sql, name]),
   );
@@ -590,7 +606,7 @@ describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)
     database("5", "postgres"),
     HOME,
   ];
-  const LOGINS = FIVE.map((name) => ({
+  const LOGINS = LOGIN_NAMES.map((name) => ({
     name,
     login: true,
     inherits: false,
@@ -609,9 +625,9 @@ describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)
     grantee,
     grantable,
   });
-  const HOME_GRANTS = FIVE.map((r) => roleGrant("16400", r));
+  const HOME_GRANTS = LOGIN_NAMES.map((r) => roleGrant("16400", r));
   /** Every role reaches the designated database and template0's (unusable) PUBLIC entry only. */
-  const REACH = FIVE.flatMap((role) =>
+  const REACH = LOGIN_NAMES.flatMap((role) =>
     DATABASES.map((d) => ({
       database_id: d.database_id,
       role,
@@ -651,7 +667,7 @@ describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)
     };
   }
   const REVOKE = (name: string) =>
-    `REVOKE CONNECT ON DATABASE ${name} FROM PUBLIC, ${FIVE.join(", ")}`;
+    `REVOKE CONNECT ON DATABASE ${name} FROM PUBLIC, ${LOGIN_NAMES.join(", ")}`;
 
   async function attempt(
     admin: ReturnType<typeof scripted>,
@@ -724,7 +740,10 @@ describe("isolateCluster (D-O9-3; scripted administrator, NOT database evidence)
       databases: [[...DATABASES, named]],
       grants: [grants, HOME_GRANTS],
       reach: [
-        [...REACH, ...FIVE.map((role) => ({ database_id: "17000", role, reachable: false }))],
+        [
+          ...REACH,
+          ...LOGIN_NAMES.map((role) => ({ database_id: "17000", role, reachable: false })),
+        ],
       ],
     });
     const { result } = await attempt(admin, { alsoIsolate: ["sentinel_db"] });
@@ -1010,24 +1029,30 @@ async function txCode(pool: Pool, sql: string, values: unknown[] = []): Promise<
   }
 }
 
-/** A fresh database migrated, as aquadive_migrator, through `last` only. */
-async function databaseThrough(last: string): Promise<TestDatabase> {
-  const db = await freshDatabase({ migrate: false });
+/** Applies, as aquadive_migrator, the migrations through `last` that `db` lacks. */
+async function migrateThrough(db: TestDatabase, last: string): Promise<readonly string[]> {
   const dir = mkdtempSync(join(tmpdir(), "aqd-roles-"));
   try {
     const versions = readMigrations(MIGRATIONS)
       .map((m) => m.version)
       .filter((v) => v <= last);
     for (const v of versions) copyFileSync(join(MIGRATIONS, `${v}.sql`), join(dir, `${v}.sql`));
-    const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), dir);
-    expect(applied).toEqual(versions);
-    expect(applied.at(-1)).toBe(last);
+    expect(versions.at(-1)).toBe(last);
+    return (await migrate(db.rolePool("migrator", { max: 1 }), dir)).applied;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A fresh database migrated, as aquadive_migrator, through `last` only. */
+async function databaseThrough(last: string): Promise<TestDatabase> {
+  const db = await freshDatabase({ migrate: false });
+  try {
+    expect((await migrateThrough(db, last)).at(-1)).toBe(last);
     return db;
   } catch (error) {
     await db.drop();
     throw error;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -1339,7 +1364,7 @@ describePg("P8-9 migration 0009 on PostgreSQL: catalog, self-check, live refusal
     const identity = db.rolePool("identity", { max: 1 });
     await verifyIdentityRole(identity);
     await verifyIdentityPrivileges(identity);
-    for (const key of ["app", "reader", "auditor", "migrator"] as const) {
+    for (const key of ["app", "appB", "reader", "auditor", "migrator"] as const) {
       await expect(verifyIdentityRole(db.rolePool(key, { max: 1 })), key).rejects.toMatchObject({
         name: "IdentityRoleError",
         detail: "unexpected-role",
@@ -1514,8 +1539,7 @@ describePg(
             )
           ).rows[0];
         const [aclBefore, rowsBefore] = [await aclOf(owner), await rows()];
-        const { applied } = await migrate(staged.rolePool("migrator", { max: 1 }), MIGRATIONS);
-        expect(applied).toEqual([REVOKE_VERSION]);
+        expect(await migrateThrough(staged, REVOKE_VERSION)).toEqual([REVOKE_VERSION]);
         const aclAfter = await aclOf(owner);
         expect(await rows()).toEqual(rowsBefore);
 
@@ -1692,7 +1716,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     expect(await publicCanRun(admin)).toBe(0);
   });
 
-  it("effective matrix over every reachable role: migrator xact_lock(bigint) only; app, identity, reader, auditor nothing", async () => {
+  it("effective matrix over every reachable role: migrator xact_lock(bigint) only; app, app_b, identity, reader, auditor nothing", async () => {
     const r = await admin.query(
       `SELECT login.rolname AS role,
               p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS s
@@ -1710,7 +1734,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     );
   });
 
-  it("live: only the migrator runs xact_lock(bigint); every other call by any of the five roles is 42501", async () => {
+  it("live: only the migrator runs xact_lock(bigint); every other call by any of the six roles is 42501", async () => {
     for (const key of Object.keys(ROLES) as RoleKey[]) {
       const pool = db.rolePool(key, { max: 1 });
       const keeps = key === "migrator";
@@ -1761,7 +1785,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     }
   }, 60_000);
 
-  it("direct grants to the five roles are removed; inherited or SET ROLE access, a non-superuser and an unknown function are refused (rolled back)", async () => {
+  it("direct grants to the six roles are removed; inherited or SET ROLE access, a non-superuser and an unknown function are refused (rolled back)", async () => {
     const direct = ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(", ");
     expect(
       await prepareAfter(
@@ -1818,7 +1842,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
   }, 60_000);
 
   // ── verifyAdvisoryPrivileges (D-O9-4) on the real catalog ─────────────────────────────────────
-  const CHECKED = ["identity", "app", "migrator"] as const;
+  const CHECKED = ["identity", "app", "appB", "migrator"] as const;
   const detailOf = (p: Promise<unknown>) =>
     p.then(
       () => "ok",
@@ -1852,7 +1876,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     }
   }
 
-  it("startup check: the five real logins pass as themselves; every other login and SET ROLE are refused", async () => {
+  it("startup check: the six real logins pass as themselves; every other login and SET ROLE are refused", async () => {
     for (const key of Object.keys(ROLES) as RoleKey[]) {
       const pool = db.rolePool(key, { max: 1 });
       for (const as of Object.keys(ROLES) as RoleKey[]) {
@@ -1881,14 +1905,14 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
           CHECKED.map((k) => detailOf(verifyAdvisoryPrivileges(own.rolePool(k, { max: 1 }), k))),
         );
       await owner.query(`GRANT EXECUTE ON FUNCTION ${every} TO PUBLIC`); // PostgreSQL's default
-      expect(await verdicts()).toEqual(["advisory-excess", "advisory-excess", "advisory-excess"]);
+      expect(await verdicts()).toEqual(CHECKED.map(() => "advisory-excess"));
       const c = await owner.connect();
       try {
         await prepareSchema(c);
       } finally {
         c.release();
       }
-      expect(await verdicts()).toEqual(["ok", "ok", "ok"]);
+      expect(await verdicts()).toEqual(CHECKED.map(() => "ok"));
     } finally {
       await own.drop();
     }
@@ -2000,7 +2024,7 @@ describePg(
       }
     }
 
-    it("the five real logins pass; none can connect to postgres or template1; the administrator can", async () => {
+    it("the six real logins pass; none can connect to postgres or template1; the administrator can", async () => {
       for (const key of Object.keys(ROLES) as RoleKey[]) {
         await verifyDatabaseIsolation(db.rolePool(key, { max: 1 }));
         for (const other of ["postgres", "template1"]) {

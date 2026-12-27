@@ -5,8 +5,8 @@
 //
 // Lock pattern (G1, avoids queueing every write behind a hot row):
 //   acquire  = SELECT … FOR UPDATE, then UPDATE holder/epoch+1/renewals+1/expires_at (+ audit row);
-//   renew    = plain non-key UPDATE renewals+1/expires_at … WHERE holder AND epoch AND not expired;
-//   writes   = `fenced()`: BEGIN + SELECT 1 … WHERE holder AND epoch AND not expired FOR KEY SHARE
+//   renew    = plain non-key UPDATE renewals+1/expires_at … WHERE holder, epoch, login, not expired;
+//   writes   = `fenced()`: BEGIN + SELECT 1 … WHERE holder, epoch, login, not expired FOR KEY SHARE
 //              (one round trip), then the caller's statements, then COMMIT — one transaction.
 // FOR KEY SHARE does not conflict with the renewal, but it DOES conflict with the acquirer's
 // FOR UPDATE: a takeover waits until every fenced transaction that passed its check has ended, so
@@ -44,6 +44,18 @@
 // both clocks alike and is caught by the deadlines instead. `revoke()` ends the lease locally (a
 // caller that can no longer prove its ownership, e.g. the publication gate).
 //
+// Holder binding (migration 0011; HB-1 … HB-6). The lease also records the database LOGIN that
+// acquired it (`holder_login` = session_user, which the database checks and no statement can choose).
+// The Authority has two login slots, aquadive_app and aquadive_app_b (roles.ts AUTHORITY_SLOTS); the
+// database refuses renewals, releases, fenced writes and ledger grants from any other login than the
+// holder's. This identifies a LOGIN, not a process:
+//   - processes of the same slot (a restart, or two started by mistake) are told apart by holder and
+//     epoch, which every statement here presents. Every ledger unit, grants included, presents the
+//     epoch its command was authorized under, so an older process of the same slot is refused. The
+//     epoch stops a stale process; it is not a secret;
+//   - a compromised standby credential can still acquire the lease by force (HB-6, open).
+// Both pools must connect as the same slot, or the keeper refuses to acquire (`slot-mismatch`).
+//
 // LOST is terminal: the keeper never renews or re-acquires; a new authority needs a new keeper
 // (new holder id) and gets a new epoch.
 
@@ -51,6 +63,7 @@ import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import type { Pool, PoolClient, QueryResult } from "pg";
 import { PersistenceError, sqlState } from "./db";
+import { AUTHORITY_SLOTS, ROLES } from "./roles";
 import { LatencyWindow, type LatencySummary } from "./stats";
 
 export type LeaseState = "idle" | "held" | "lost" | "released";
@@ -195,6 +208,9 @@ export interface LeaseStats {
   };
 }
 
+/** The logins that may hold the lease (migration 0011's CHECK on holder_login). */
+const SLOT_LOGINS: readonly unknown[] = Object.values(AUTHORITY_SLOTS).map((key) => ROLES[key]);
+
 const posInt = (v: number, what: string): number => {
   if (!Number.isSafeInteger(v) || v < 1) throw new RangeError(what);
   return v;
@@ -231,6 +247,7 @@ export class LeaseKeeper {
   /** The previous successful renewal (local send time, database time) for jump diagnostics. */
   #clockRef: { sent: number; db: number } | null = null;
   #acquireAttempts = 0;
+  #slotChecked = false;
   #renewOk = 0;
   #renewRefused = 0;
   #renewFailed = 0;
@@ -284,13 +301,35 @@ export class LeaseKeeper {
   }
 
   /**
+   * Both pools must be the same Authority slot: otherwise the lease would be bound to a login whose
+   * fenced writes the database then refuses. Checked once (a pool's credentials never change).
+   */
+  async #assertOneSlot(): Promise<void> {
+    if (this.#slotChecked) return;
+    const logins: unknown[] = [];
+    for (const pool of [this.#leasePool, this.#dataPool]) {
+      const r = await pool.query("SELECT session_user::text AS login");
+      logins.push((r.rows[0] as { login?: unknown } | undefined)?.login);
+    }
+    if (logins[0] !== logins[1] || !SLOT_LOGINS.includes(logins[0])) {
+      throw new PersistenceError(
+        "slot-mismatch",
+        "the lease and data pools must connect as the same Authority login slot",
+      );
+    }
+    this.#slotChecked = true;
+  }
+
+  /**
    * One acquisition attempt. True if this keeper now holds the lease with a new epoch. A lease
    * that is not released is taken only after this keeper has seen it unchanged for ttlMs on its
    * own monotonic clock (see the file comment): a fresh standby's first attempt only observes.
+   * Rejects with `slot-mismatch` if the pools are not one Authority login slot.
    */
   async tryAcquire(): Promise<boolean> {
     if (this.#state !== "idle") throw new LeaseLostError("not-held");
     this.#acquireAttempts += 1;
+    await this.#assertOneSlot();
     const sentAt = this.#now();
     const sentWall = this.#wallNow();
     const client = await this.#leasePool.connect();
@@ -325,7 +364,7 @@ export class LeaseKeeper {
         `UPDATE authority_lease
             SET holder = $2, epoch = epoch + 1, renewals = renewals + 1,
                 expires_at = now() + make_interval(secs => $3::double precision / 1000),
-                acquired_at = now()
+                acquired_at = now(), holder_login = session_user
           WHERE game = $1
         RETURNING epoch::text AS epoch, extract(epoch FROM now()) * 1000 AS db_ms`,
         [GAME, this.holder, this.ttlMs],
@@ -371,7 +410,8 @@ export class LeaseKeeper {
 
   /**
    * Standby: polls every `pollMs` (default 1,000) until this keeper holds the lease. Rejects with
-   * `aborted` when `signal` aborts. Database errors while polling are retried (standby only).
+   * `aborted` when `signal` aborts, and with `slot-mismatch` at once. Database errors while polling
+   * are retried (standby only).
    */
   async acquire(options: { pollMs?: number; signal?: AbortSignal } = {}): Promise<bigint> {
     const pollMs = posInt(options.pollMs ?? 1_000, "pollMs");
@@ -381,6 +421,8 @@ export class LeaseKeeper {
         if (await this.tryAcquire()) return this.#epoch!;
       } catch (error) {
         if (error instanceof LeaseLostError) throw error;
+        // A wrong configuration does not heal: do not poll with it.
+        if (error instanceof PersistenceError && error.code === "slot-mismatch") throw error;
         // Not authority yet: nothing to fence; try again at the next poll.
       }
       if (this.#state !== "idle") throw new LeaseLostError(this.#lostReason ?? "not-held");
@@ -407,6 +449,7 @@ export class LeaseKeeper {
             SET expires_at = now() + make_interval(secs => $4::double precision / 1000),
                 renewals = renewals + 1
           WHERE game = $1 AND holder = $2 AND epoch = $3 AND expires_at > now()
+            AND holder_login = session_user
         RETURNING extract(epoch FROM now()) * 1000 AS db_ms`,
         [GAME, this.holder, this.#epoch!.toString(), this.ttlMs],
       );
@@ -453,6 +496,7 @@ export class LeaseKeeper {
             SET expires_at = now() + make_interval(secs => $4::double precision / 1000),
                 renewals = renewals + 1
           WHERE game = $1 AND holder = $2 AND epoch = $3 AND expires_at > now()
+            AND holder_login = session_user
         RETURNING extract(epoch FROM now()) * 1000 AS db_ms`,
         [GAME, this.holder, this.#epoch!.toString(), this.ttlMs],
       );
@@ -517,7 +561,8 @@ export class LeaseKeeper {
       // constructor-validated holder ([A-Za-z0-9._:-] only) and a bigint: nothing else.
       const results = (await client.query(
         `BEGIN; SELECT 1 FROM authority_lease WHERE game = '${GAME}' AND holder = '${this.holder}'
-           AND epoch = ${epoch.toString()} AND expires_at > now() FOR KEY SHARE${
+           AND epoch = ${epoch.toString()} AND expires_at > now()
+           AND holder_login = session_user FOR KEY SHARE${
              prelude === undefined ? "" : `; ${prelude}`
            }`,
       )) as unknown as QueryResult[];
@@ -587,7 +632,8 @@ export class LeaseKeeper {
       // The holder is constructor-validated ([A-Za-z0-9._:-] only), the epoch a bigint.
       const fence = `SELECT aquadive_assert(count(*) = 1, 'AQ001', 'stale authority epoch') FROM (
           SELECT 1 FROM authority_lease WHERE game = '${GAME}' AND holder = '${this.holder}'
-             AND epoch = ${epoch.toString()} AND expires_at > now() FOR KEY SHARE) AS lease`;
+             AND epoch = ${epoch.toString()} AND expires_at > now()
+             AND holder_login = session_user FOR KEY SHARE) AS lease`;
       this.assertPublish();
       const results = (await client.query(
         ["BEGIN", fence, ...statements, "COMMIT"].join(";\n"),
@@ -632,7 +678,8 @@ export class LeaseKeeper {
           [this.holder, tx.epoch.toString(), GAME, JSON.stringify(detail)],
         );
         await tx.query(
-          `UPDATE authority_lease SET expires_at = '-infinity' WHERE game = $1 AND holder = $2 AND epoch = $3`,
+          `UPDATE authority_lease SET expires_at = '-infinity'
+            WHERE game = $1 AND holder = $2 AND epoch = $3 AND holder_login = session_user`,
           [GAME, this.holder, tx.epoch.toString()],
         );
       });

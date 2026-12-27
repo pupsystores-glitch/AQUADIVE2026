@@ -55,7 +55,10 @@ export interface PostingPlan {
   readonly betId: string | null;
   /** null for `grant`; the bet's round (P8-7 `rounds.round_number`) otherwise. */
   readonly roundNumber: bigint | null;
-  /** null for `grant` (not round state, L-7); the writer's authority epoch otherwise. */
+  /**
+   * The authority epoch the command was authorized under; every new transaction has one. null only
+   * on a committed `grant` from before migration 0011: unattributed, its epoch is unknown.
+   */
   readonly authorityEpoch: bigint | null;
   /**
    * The business amount: the grant, the stake (`stake`), the payout (`cashout`, `jackpot`) or the

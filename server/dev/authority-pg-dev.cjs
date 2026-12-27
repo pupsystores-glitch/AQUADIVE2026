@@ -6,18 +6,22 @@
 // server's startup, main.ts / app.ts, still never reaches the Authority or the database).
 //
 // Run two of these against the same database: exactly one is the authority, the other a standby.
+// Give each its own slot (--slot a, --slot b): the database binds the lease to the holder's login
+// (migration 0011), so the standby's login cannot write, grant, renew or release for the holder. Two
+// processes of ONE slot share a login: only holder id and epoch tell them apart (persistence/lease.ts).
 //
-//   1. connect as the least-privilege runtime role (AQUADIVE_DATABASE_URL = aquadive_app, loopback
-//      only; a superuser, owner or role with delete / truncate / DDL rights is REFUSED, exit 2);
+//   1. connect as the least-privilege login of this process's slot (AQUADIVE_DATABASE_URL =
+//      aquadive_app, or aquadive_app_b with --slot b; loopback only; a superuser, owner or role with delete / truncate / DDL rights is REFUSED, exit 2);
 //      optionally apply migrations first as aquadive_migrator (--migrate 1 with
 //      AQUADIVE_MIGRATION_DATABASE_URL); roles: dev/pg-roles-dev.cjs. Also REFUSED, exit 2, before
-//      anything listens or the lease is touched (P8-9 O-9, D-O9-4): any role but aquadive_app, a
+//      anything listens or the lease is touched (P8-9 O-9, D-O9-4): any role but the slot's own, a
 //      database whose advisory-lock functions are not hardened exactly (persistence/roles.ts
 //      `verifyAdvisoryPrivileges`; --migrate 1 checks aquadive_migrator the same way before it
 //      migrates), a cluster where the role can connect to a database that is not AQUADIVE's
 //      (D-O9-3, `verifyDatabaseIsolation`, again for both roles; isolate it with
-//      dev/pg-roles-dev.cjs --isolate 1), and migrations that are not current. A refusal prints a
-//      fixed stage and detail;
+//      dev/pg-roles-dev.cjs --isolate 1), migrations that are not current, and login slots a and b that
+//      are not configured alike (P8-9 HB-2, `verifyAuthoritySlots`). A refusal prints a fixed stage
+//      and detail;
 //   2. STANDBY: listen (GET /health/ready → 200 {"status":"standby"}), poll the lease every
 //      --poll-ms until acquired (prints {"standby":true,…} once). A lease that was not released is
 //      taken only after it was seen unchanged for a full TTL (persistence/lease.ts);
@@ -52,7 +56,7 @@
 //
 // Usage (from server/, after `npm run build`):
 //   AQUADIVE_DATABASE_URL=postgres://aquadive_app:…@127.0.0.1:55432/aquadive node dev/authority-pg-dev.cjs
-//     [--port 8796] [--chain random|vectors-A|vectors-B] [--dist <build>] [--migrate 1]
+//     [--slot a|b] [--port 8796] [--chain random|vectors-A|vectors-B] [--dist <build>] [--migrate 1]
 //     [--ttl-ms 5000 --renew-ms 1000 --fence-ms 3000 --poll-ms 1000] [--stop-on-stdin-end 1]
 //     [--drain-max-ms 45000 --drain-halt-ms 5000]
 //     [--debug-commands 1] [--allow-origin http://127.0.0.1:<vite port>]…
@@ -84,6 +88,7 @@ const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 
 function parseArgs(argv) {
   const a = {
+    slot: "a",
     port: 8796,
     chain: "random",
     dist: join(__dirname, "..", "dist"),
@@ -107,6 +112,7 @@ function parseArgs(argv) {
     const [flag, value] = [argv[i], argv[i + 1]];
     if (value === undefined) fail(`missing value for ${flag}`);
     if (flag === "--port") a.port = int(value, 0, 65535, flag);
+    else if (flag === "--slot") a.slot = ["a", "b"].includes(value) ? value : fail("bad --slot");
     else if (flag === "--chain") {
       if (!["random", "vectors-A", "vectors-B"].includes(value)) fail("bad --chain");
       a.chain = value;
@@ -155,8 +161,11 @@ async function main() {
   const {
     AdvisoryPrivilegeError,
     assertLeastPrivilege,
+    AUTHORITY_SLOTS,
+    AuthoritySlotError,
     DatabaseIsolationError,
     verifyAdvisoryPrivileges,
+    verifyAuthoritySlots,
     verifyDatabaseIsolation,
   } = p("persistence/roles.js");
   const { PersistenceReadiness } = p("persistence/readiness.js");
@@ -171,7 +180,11 @@ async function main() {
       return await check();
     } catch (error) {
       await Promise.allSettled(pools.map((pool) => pool.end()));
-      if (error instanceof AdvisoryPrivilegeError || error instanceof DatabaseIsolationError) {
+      if (
+        error instanceof AdvisoryPrivilegeError ||
+        error instanceof DatabaseIsolationError ||
+        error instanceof AuthoritySlotError
+      ) {
         refuse("role", error.detail);
       }
       if (error?.code === "privileged-role") refuse("role", "privileged-role");
@@ -198,9 +211,10 @@ async function main() {
   const leasePool = createPool(url, { max: 2, applicationName: "aquadive-lease" });
   const dataPool = createPool(url, { max: 4, applicationName: "aquadive-data" });
   const pools = [leasePool, dataPool];
+  const slotRole = AUTHORITY_SLOTS[args.slot];
   await checked(pools, async () => {
     await assertLeastPrivilege(dataPool);
-    for (const pool of pools) await verifyAdvisoryPrivileges(pool, "app");
+    for (const pool of pools) await verifyAdvisoryPrivileges(pool, slotRole);
     for (const pool of pools) await verifyDatabaseIsolation(pool);
   });
   const schema = await checked(pools, async () => {
@@ -216,6 +230,8 @@ async function main() {
     await Promise.allSettled(pools.map((pool) => pool.end()));
     refuse("migrations", schema);
   }
+  // Only a current schema has the second slot's grants (migration 0011).
+  await checked(pools, () => verifyAuthoritySlots(dataPool));
 
   let relay = null;
   let app = null;

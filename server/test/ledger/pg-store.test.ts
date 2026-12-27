@@ -30,6 +30,8 @@ import { describePg, sleep } from "../helpers/pg";
 
 /** A second fixture currency (test databases only, like AQC). */
 const AQB = "AQB";
+/** Refused by the database itself: nothing applied. */
+const REFUSED = { status: "unavailable", applied: "no", reason: "store-rejected" };
 const INDETERMINATE = { status: "unavailable", applied: "unknown", reason: "commit-indeterminate" };
 
 function grantPlan(playerId: string, amountMinor: bigint): PostingPlan {
@@ -42,7 +44,7 @@ function grantPlan(playerId: string, amountMinor: bigint): PostingPlan {
     currency: AQC,
     betId: null,
     roundNumber: null,
-    authorityEpoch: null,
+    authorityEpoch: 1n,
     amountMinor,
     stakeMinor: null,
     entries: grantEntries(playerId, AQC, amountMinor),
@@ -94,9 +96,10 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
   };
   const funded = async (amount: bigint) => {
     const p = player();
-    expect((await wallet.grant({ playerId: p, currency: AQC, amountMinor: amount })).status).toBe(
-      "ok",
-    );
+    expect(
+      (await wallet.grant({ playerId: p, currency: AQC, amountMinor: amount, authorityEpoch: 1n }))
+        .status,
+    ).toBe("ok");
     return p;
   };
   const stake = (playerId: string, stakeMinor: bigint, betId = randomUUID(), authorityEpoch = 1n) =>
@@ -207,14 +210,21 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
 
     it("an unknown player or currency is refused by the database (store-rejected), nothing applied", async () => {
       expect(
-        await wallet.grant({ playerId: randomUUID(), currency: AQC, amountMinor: 5n }),
+        await wallet.grant({
+          playerId: randomUUID(),
+          currency: AQC,
+          amountMinor: 5n,
+          authorityEpoch: 1n,
+        }),
       ).toEqual({
         status: "unavailable",
         applied: "no",
         reason: "store-rejected",
       });
       const p = player();
-      expect(await wallet.grant({ playerId: p, currency: "XQZ", amountMinor: 5n })).toMatchObject({
+      expect(
+        await wallet.grant({ playerId: p, currency: "XQZ", amountMinor: 5n, authorityEpoch: 1n }),
+      ).toMatchObject({
         status: "unavailable",
         applied: "no",
       });
@@ -289,9 +299,9 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
     it("COMMIT lost before the server: applied unknown; it did NOT commit; the retry applies once", async () => {
       const p = player();
       const dropped = proxy!.arm("drop-before");
-      expect(await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 40n })).toEqual(
-        INDETERMINATE,
-      );
+      expect(
+        await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }),
+      ).toEqual(INDETERMINATE);
       await dropped;
       await sleep(200);
       expect(
@@ -299,29 +309,32 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
           p,
         ]),
       ).toBe(0n);
-      expect((await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n })).status).toBe(
-        "ok",
-      );
-      expect((await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n })).status).toBe(
-        "replayed",
-      );
+      expect(
+        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }))
+          .status,
+      ).toBe("ok");
+      expect(
+        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }))
+          .status,
+      ).toBe("replayed");
     });
 
     it("COMMIT answer lost: applied unknown; it DID commit; the retry replays", async () => {
       const p = player();
       const dropped = proxy!.arm("drop-after");
-      expect(await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 41n })).toEqual(
-        INDETERMINATE,
-      );
+      expect(
+        await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 41n, authorityEpoch: 1n }),
+      ).toEqual(INDETERMINATE);
       await dropped;
       expect(
         await count("SELECT count(*)::text AS n FROM ledger_transactions WHERE player_id = $1", [
           p,
         ]),
       ).toBe(1n);
-      expect((await wallet.grant({ playerId: p, currency: AQC, amountMinor: 41n })).status).toBe(
-        "replayed",
-      );
+      expect(
+        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 41n, authorityEpoch: 1n }))
+          .status,
+      ).toBe("replayed");
       expect(await wallet.balance(p, AQC)).toMatchObject({ balance: { balanceMinor: 41n } });
     });
 
@@ -353,7 +366,6 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
     type End = "commit" | "rollback";
     const HOLD = "aqd-ledger-hold";
     const WAIT = "aqd-ledger-wait";
-    const REFUSED = { status: "unavailable", applied: "no", reason: "store-rejected" };
     let holdStore: PgLedgerStore;
     let waiter: InternalLedgerWallet;
     beforeAll(() => {
@@ -489,7 +501,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
 
     it("an absent account created by two units at once: one row, or none if nothing applied", async () => {
       const grant = (p: string) => (w: InternalLedgerWallet) =>
-        w.grant({ playerId: p, currency: AQC, amountMinor: 100n });
+        w.grant({ playerId: p, currency: AQC, amountMinor: 100n, authorityEpoch: 1n });
       for (const [end, status] of [
         ["commit", "replayed"],
         ["rollback", "ok"],
@@ -542,7 +554,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
 
     it("D3: one player's initial grant in two currencies: one grant, no second account, then a conflict", async () => {
       const grant = (p: string, currency: string) => (w: InternalLedgerWallet) =>
-        w.grant({ playerId: p, currency, amountMinor: 50n });
+        w.grant({ playerId: p, currency, amountMinor: 50n, authorityEpoch: 1n });
       const p = player();
       const lost = await race(grant(p, AQC), grant(p, AQB), "commit");
       expect(lost.first.status).toBe("ok");
@@ -623,7 +635,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
   describe("authority fencing", () => {
     // P8-9d-4 (migration 0008): an epoch never moves back, so this case advances the lease on its
     // OWN disposable database; the shared fixture above stays at epoch 1 for every other case.
-    it("a stale or expired epoch applies nothing; grants are not fenced", async () => {
+    it("a stale or expired epoch, or another login, applies nothing, grants included", async () => {
       const mine = await ledgerDatabase();
       try {
         const ownStore = new PgLedgerStore(mine.rolePool("app", { max: 2 }));
@@ -641,7 +653,14 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
             authorityEpoch,
           });
         expect(
-          (await ownWallet.grant({ playerId: p!, currency: AQC, amountMinor: 100n })).status,
+          (
+            await ownWallet.grant({
+              playerId: p!,
+              currency: AQC,
+              amountMinor: 100n,
+              authorityEpoch: 1n,
+            })
+          ).status,
         ).toBe("ok");
         const b = randomUUID();
         expect(await ownStake(b, 2n)).toEqual({ status: "stale-epoch" });
@@ -652,12 +671,26 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         expect(await ownWallet.settleLoss({ ...own(b, p!), authorityEpoch: 2n })).toEqual({
           status: "stale-epoch",
         });
-        expect(
-          (await ownWallet.grant({ playerId: q!, currency: AQC, amountMinor: 1n })).status,
-        ).toBe("ok");
+        // Migration 0011: an expired lease, an older epoch, or the other slot's login (right epoch)
+        // grants nothing.
+        const STALE = { status: "stale-epoch" };
+        const grantTo = (wallet: InternalLedgerWallet, authorityEpoch = 2n) =>
+          wallet.grant({ playerId: q!, currency: AQC, amountMinor: 1n, authorityEpoch });
+        expect(await grantTo(ownWallet)).toEqual(STALE);
         // The former restore to epoch 1 is an epoch regression: the fixture refuses it.
         await expect(setLease(mine.admin, 1n)).rejects.toThrow(/epoch regression/);
         await setLease(mine.admin, 2n);
+        const slotB = new InternalLedgerWallet(
+          new PgLedgerStore(mine.rolePool("appB", { max: 2 })),
+        );
+        expect(await grantTo(slotB)).toEqual(STALE);
+        expect(await grantTo(ownWallet, 1n)).toEqual(STALE);
+        const accountsOfQ = "SELECT count(*)::text AS n FROM ledger_accounts WHERE player_id = $1";
+        expect((await mine.admin.query(accountsOfQ, [q])).rows).toEqual([{ n: "0" }]);
+        expect(await grantTo(ownWallet)).toMatchObject({
+          status: "ok",
+          transaction: { authorityEpoch: 2n },
+        });
         expect(
           (
             await mine.admin.query(
@@ -750,7 +783,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const p = player();
       const grants = await Promise.all(
         Array.from({ length: 10 }, () =>
-          wallet.grant({ playerId: p, currency: AQC, amountMinor: 500n }),
+          wallet.grant({ playerId: p, currency: AQC, amountMinor: 500n, authorityEpoch: 1n }),
         ),
       );
       expect(grants.filter((r) => r.status === "ok")).toHaveLength(1);
@@ -850,7 +883,7 @@ describePg("P8-9b differential: PostgreSQL vs the in-memory oracle (seeded, seri
       let run: (w: InternalLedgerWallet) => Promise<unknown>;
       if (roll === 0) {
         const amountMinor = BigInt(1 + next(5_000));
-        run = (w) => w.grant({ playerId: p, currency: AQC, amountMinor });
+        run = (w) => w.grant({ playerId: p, currency: AQC, amountMinor, authorityEpoch: epoch });
       } else if (roll < 4) {
         bets.push({ betId: bet, playerId: p });
         const stakeMinor = BigInt(1 + next(400));

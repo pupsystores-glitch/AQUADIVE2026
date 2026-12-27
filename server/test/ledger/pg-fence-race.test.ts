@@ -31,7 +31,7 @@
 import { randomUUID } from "node:crypto";
 import { Client, type ClientBase, type Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { betKey, digestOf, keyOf } from "../../src/ledger/keys";
+import { betKey, digestOf, grantKey, keyOf } from "../../src/ledger/keys";
 import { stakeEntries } from "../../src/ledger/posting";
 import { reconcile } from "../../src/ledger/reconcile";
 import type { PostingPlan } from "../../src/ledger/types";
@@ -498,10 +498,21 @@ async function holdUnit(store: PgLedgerStore, plan: PostingPlan, what: string): 
   return { outcome, release };
 }
 
-async function funded(wallet: InternalLedgerWallet, admin: Pool, n: number, amount: bigint) {
+async function funded(
+  wallet: InternalLedgerWallet,
+  admin: Pool,
+  n: number,
+  amount: bigint,
+  epoch: bigint,
+) {
   const ids = await addPlayers(admin, n);
   for (const playerId of ids) {
-    const r = await wallet.grant({ playerId, currency: AQC, amountMinor: amount });
+    const r = await wallet.grant({
+      playerId,
+      currency: AQC,
+      amountMinor: amount,
+      authorityEpoch: epoch,
+    });
     if (r.status !== "ok") throw new Error(`fixture grant: ${r.status}`);
   }
   return ids;
@@ -511,8 +522,8 @@ const ACQUIRE_SQL = {
   lock: `SELECT holder, epoch::text AS epoch, renewals::text AS renewals
            FROM authority_lease WHERE game = 'aquadive' FOR UPDATE`,
   update: `UPDATE authority_lease
-              SET holder = $1, epoch = epoch + 1, renewals = renewals + 1,
-                  expires_at = now() + interval '1 hour', acquired_at = now()
+              SET holder = $1, holder_login = session_user, epoch = epoch + 1,
+                  renewals = renewals + 1, expires_at = now() + interval '1 hour', acquired_at = now()
             WHERE game = 'aquadive' RETURNING epoch::text AS epoch`,
   audit: `INSERT INTO audit_log (actor, write_epoch, action, subject, detail)
           VALUES ($1, $2::bigint, 'authority.acquired', 'aquadive', '{"takeover":"p8-9d-1"}')`,
@@ -578,7 +589,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       expect(await a.tryAcquire()).toBe(true);
       const E = a.epoch!;
       const round = await addRound(admin, E);
-      const [p] = await funded(wallet, admin, 1, 1_000n);
+      const [p] = await funded(wallet, admin, 1, 1_000n, E);
       const bet = randomUUID();
       const key = betKey("stake", bet);
 
@@ -663,13 +674,13 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       const first = await b.fenced(async (tx) => ({
         oldEpochKeys: (
           await tx.query(
-            "SELECT idempotency_key AS k FROM ledger_transactions WHERE authority_epoch = $1::bigint",
+            "SELECT idempotency_key AS k FROM ledger_transactions WHERE authority_epoch = $1::bigint ORDER BY kind",
             [E.toString()],
           )
         ).rows.map((x) => x.k as string),
         consistency: (await tx.query(CONSISTENCY_SQL)).rows[0],
       }));
-      expect(first.oldEpochKeys).toEqual([key]);
+      expect(first.oldEpochKeys).toEqual([grantKey(p!), key]); // the funding grant, then the stake
       expect(first.consistency).toEqual(CONSISTENT);
       const report = reconcile(await new PgLedgerStore(data).snapshot());
       expect(report.findings).toEqual([]);
@@ -729,7 +740,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       expect(await a.tryAcquire()).toBe(true);
       const E = a.epoch!;
       const round = await addRound(admin, E);
-      const [p, p2] = await funded(setup, admin, 2, 1_000n);
+      const [p, p2] = await funded(setup, admin, 2, 1_000n, E);
       // T2: q has NO account (a stale unit must not leave one). T3: q is funded (p2).
       const [fresh] = await addPlayers(admin, 1);
       const q = finish === "COMMIT" ? fresh! : p2!;
@@ -941,12 +952,12 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         }),
       );
       const wallet = new InternalLedgerWallet(store);
-      const players = await funded(wallet, admin, 24, 1_000_000n);
-      const pick = () => players[Math.floor(rng() * players.length)]!;
-
       let current = keeper(leasePool, dataPool, "p89d1-T5-0", { t: 0 });
       keepers.push(current);
       expect(await current.tryAcquire()).toBe(true);
+      // Funded under the lease: since migration 0011 a grant needs its epoch, held by this login.
+      const players = await funded(wallet, admin, 24, 1_000_000n, current.epoch!);
+      const pick = () => players[Math.floor(rng() * players.length)]!;
       const open: { betId: string; playerId: string }[] = [];
       const totals = {
         attempts: 0,
@@ -1185,7 +1196,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       expect(await a.tryAcquire()).toBe(true);
       const E = a.epoch!;
       const round = await addRound(admin, E);
-      const [p] = await funded(wallet, admin, 1, 1_000n);
+      const [p] = await funded(wallet, admin, 1, 1_000n, E);
       const privilege = await scalar(
         admin,
         "SELECT has_column_privilege('aquadive_app', 'authority_lease', 'epoch', 'UPDATE')::text",
@@ -1358,7 +1369,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
           )
         ).rows,
       ).toEqual([{ actor: "p89d1-T4-B", subject: "aquadive", e: (E + 1n).toString() }]);
-      expect(await keysAtEpoch(admin, E)).toEqual([key]);
+      expect(await keysAtEpoch(admin, E)).toEqual([grantKey(p!), key]);
       expect(await keysAtEpoch(admin, E + 1n)).toEqual([]);
 
       // 5. What the fence does after the transition: a NEW epoch-E unit is stale, and the old

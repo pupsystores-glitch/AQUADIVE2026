@@ -85,7 +85,8 @@ function ledger(n: number) {
       currency: "AQC",
       bet_id: null,
       round_number: null,
-      authority_epoch: null,
+      // Mixed: every other grant is a historical one, from before migration 0011.
+      authority_epoch: i % 2 === 0 ? "1" : null,
       amount_minor: "500",
       stake_minor: null,
       entry_count: "2",
@@ -662,6 +663,7 @@ describe("auditor role verification (P8-9 D-5; fake rows, NOT PostgreSQL evidenc
 
   const cases: [string, Row | null][] = [
     ["the runtime role aquadive_app", { session_role: ROLES.app, current_role: ROLES.app }],
+    ["the other Authority slot", { session_role: ROLES.appB, current_role: ROLES.appB }],
     ["aquadive_reader", { session_role: ROLES.reader, current_role: ROLES.reader }],
     [
       "the migrator (schema owner)",
@@ -750,7 +752,7 @@ describe("auditor role verification (P8-9 D-5; fake rows, NOT PostgreSQL evidenc
     // A complete, balanced ledger that the default fake would report consistent.
     const ok = await reconcile(new FakeClient(ledger(4)));
     expect(ok.status).toBe("consistent");
-    for (const role of [ROLES.app, ROLES.reader, ROLES.migrator, "postgres"]) {
+    for (const role of [ROLES.app, ROLES.appB, ROLES.reader, ROLES.migrator, "postgres"]) {
       const c = new FakeClient(ledger(4));
       c.override.role = () => [{ ...AUDITOR_ROW, session_role: role, current_role: role }];
       const r = await reconcile(c);
@@ -767,14 +769,16 @@ describe("schema gate", () => {
   const replaced = (i: number, row: { version: string; sha256: string }) =>
     all.map((r, j) => (j === i ? row : r));
   for (const [what, rows] of [
-    ["0010 missing (a database migrated only through 0009)", all.slice(0, 9)],
-    ["0009 and 0010 missing (a database migrated only through 0008)", all.slice(0, 8)],
-    ["0008, 0009 and 0010 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0011 missing (a database migrated only through 0010)", all.slice(0, 10)],
+    ["0010 and 0011 missing (a database migrated only through 0009)", all.slice(0, 9)],
+    ["0009 to 0011 missing (a database migrated only through 0008)", all.slice(0, 8)],
+    ["0008 to 0011 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0010 missing", without(9)],
     ["0009 missing", without(8)],
     ["0008 missing", without(7)],
     ["0007 missing", without(6)],
     ["0006 missing", without(5)],
-    ["an unexpected 0011", [...all, { version: "0011_x", sha256: "0".repeat(64) }]],
+    ["an unexpected 0012", [...all, { version: "0012_x", sha256: "0".repeat(64) }]],
     [
       "a foreign 0007 in place of 0007_p8_9d_fencing",
       replaced(6, { version: "0007_x", sha256: all[6]!.sha256 }),
@@ -790,6 +794,10 @@ describe("schema gate", () => {
     [
       "a foreign 0010 in place of 0010_p8_9_identity_revoke",
       replaced(9, { version: "0010_x", sha256: all[9]!.sha256 }),
+    ],
+    [
+      "a foreign 0011 in place of 0011_p8_9_holder_binding",
+      replaced(10, { version: "0011_x", sha256: all[10]!.sha256 }),
     ],
     [
       "a changed 0006 checksum",
@@ -811,11 +819,16 @@ describe("schema gate", () => {
       "a changed 0010 checksum",
       all.map((r, i) => (i === 9 ? { ...r, sha256: "f".repeat(64) } : r)),
     ],
+    [
+      "a changed 0011 checksum",
+      all.map((r, i) => (i === 10 ? { ...r, sha256: "f".repeat(64) } : r)),
+    ],
     ["0006 and 0007 swapped (order)", [...all.slice(0, 5), all[6]!, all[5]!, ...all.slice(7)]],
     ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!, ...all.slice(8)]],
     ["0008 and 0009 swapped (order)", [...all.slice(0, 7), all[8]!, all[7]!, ...all.slice(9)]],
-    ["0009 and 0010 swapped (order)", [...all.slice(0, 8), all[9]!, all[8]!]],
-    ["a duplicated row", [...all, all[9]!]],
+    ["0009 and 0010 swapped (order)", [...all.slice(0, 8), all[9]!, all[8]!, ...all.slice(10)]],
+    ["0010 and 0011 swapped (order)", [...all.slice(0, 9), all[10]!, all[9]!]],
+    ["a duplicated row", [...all, all[10]!]],
     ["nothing", []],
   ] as const) {
     it(`${what} → incomplete (schema-mismatch), before any count or row`, async () => {
@@ -841,8 +854,8 @@ describe("schema gate", () => {
     }
   });
 
-  it("the expected checksums are migrate()'s pins, 0001–0010 only, in version order", () => {
-    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(10);
+  it("the expected checksums are migrate()'s pins, 0001–0011 only, in version order", () => {
+    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(11);
     expect(Object.keys(EXPECTED_MIGRATIONS)).toEqual(Object.keys(EXPECTED_MIGRATIONS).sort());
     expect(EXPECTED_MIGRATIONS["0005_p8_8_identity"]).toBe(
       "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
@@ -862,10 +875,13 @@ describe("schema gate", () => {
     expect(EXPECTED_MIGRATIONS["0010_p8_9_identity_revoke"]).toBe(
       "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
     );
-    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0010_p8_9_identity_revoke");
+    expect(EXPECTED_MIGRATIONS["0011_p8_9_holder_binding"]).toBe(
+      "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
+    );
+    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0011_p8_9_holder_binding");
   });
 
-  it("the exact inventory (0001–0010, in order) passes the schema gate", async () => {
+  it("the exact inventory (0001–0011, in order) passes the schema gate", async () => {
     const c = new FakeClient();
     c.override.schema = () => all as unknown as Row[];
     const r = await reconcile(c);

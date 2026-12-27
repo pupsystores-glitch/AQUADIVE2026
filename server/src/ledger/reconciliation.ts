@@ -12,8 +12,9 @@
 // entries that are orphaned, duplicated, on an unknown account or in another currency; player legs
 // of another player; one house, escrow and issuance account per currency; account ownership shape
 // and currency; currencies that are not play money; references to unknown players (counted by the
-// reader); empty committed player accounts; and the authority epoch of every round-scoped
-// transaction against its round and the CURRENT lease, as far as present state allows.
+// reader); empty committed player accounts; and the authority epoch of every
+// transaction against the CURRENT lease and, if round-scoped, its round, as far as present state
+// allows.
 //
 // Ordering. `seq` is allocation order, NOT global commit order (types.ts). The checks rely only on
 // the orders the store guarantees: per player account seq follows commit order (row lock), and per
@@ -23,7 +24,9 @@
 // Epochs. The present lease epoch is an upper bound for every recorded epoch, and a round's
 // admitting epoch a lower bound for every transaction in that round, while a settlement never
 // carries an epoch below its stake's. These are necessary conditions only: present state cannot
-// prove that an older epoch was the valid lease at the instant it was written.
+// prove that an older epoch was the valid lease at the instant it was written. A grant belongs to no
+// round: only the upper bound applies to it. A grant without an epoch predates migration 0011; it is
+// unattributed, not a discrepancy, and nothing here can tell when it was really written.
 //
 // Output. Only safe codes, counts, the currency and at most SAMPLE_LIMIT transaction sequence
 // numbers per code and currency. No player id, bet id, key, digest, amount or balance leaves here.

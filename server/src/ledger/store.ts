@@ -21,8 +21,10 @@
 //     fails validatePosting(), reuses an idempotency key, is a second terminal settlement of a bet,
 //     is a terminal settlement without a committed stake, or would leave a player balance outside
 //     [0, MAX_MINOR];
-//   - a round-scoped transaction whose epoch is not the current, unexpired lease epoch is refused
-//     with `stale-epoch` (P8-7 fence_epoch(), SQLSTATE AQ001) and nothing is applied;
+//   - a transaction, a grant included, whose epoch is not the current, unexpired lease epoch is
+//     refused with `stale-epoch` (SQLSTATE AQ001: P8-7 fence_epoch(), 0011 grant_holder_fence())
+//     and nothing is applied; one without an epoch is `rejected`. The store compares the plan's
+//     epoch only: it never substitutes the current one;
 //   - committed transactions and entries are append-only (P8-7 append_only(), AQ002);
 //   - `seq` strictly increases in commit order for every player account it touches.
 //

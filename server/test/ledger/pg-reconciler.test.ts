@@ -2,7 +2,7 @@
 // cluster; skipped, never passed, without it). The reader runs as the least-privilege auditor role
 // aquadive_auditor (migration 0009; P8-9 owner decision D-5, option R-A; it replaced P8-9c-1's R-B
 // runtime-role reader) on ledgers written by the real PgLedgerStore (as aquadive_app). Every other
-// role (aquadive_app, aquadive_reader, aquadive_migrator, aquadive_identity, a superuser, a SET ROLE
+// role (aquadive_app, aquadive_app_b, aquadive_reader, aquadive_migrator, aquadive_identity, a superuser, a SET ROLE
 // session, the auditor with any non-SELECT grant) is refused as incomplete (role-unverified)
 // before anything is read; those cases are explicit negative tests below.
 //
@@ -65,7 +65,7 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
     if (r.status !== "ok") throw new Error(`seed: ${r.status}`);
   };
   const one = async (playerId: string, i: number) => {
-    ok(await wallet.grant({ playerId, currency: AQC, amountMinor: 10_000n }));
+    ok(await wallet.grant({ playerId, currency: AQC, amountMinor: 10_000n, authorityEpoch: 1n }));
     const a = randomUUID();
     const b = randomUUID();
     const stakeA = BigInt(100 + i);
@@ -367,7 +367,14 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
         // A new account, grant, stake and loss commit while the run is between account pages.
         const bet = randomUUID();
         expect(
-          (await seeded.wallet.grant({ playerId: p!, currency: AQC, amountMinor: 900n })).status,
+          (
+            await seeded.wallet.grant({
+              playerId: p!,
+              currency: AQC,
+              amountMinor: 900n,
+              authorityEpoch: 1n,
+            })
+          ).status,
         ).toBe("ok");
         expect(
           (
@@ -424,7 +431,12 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
       const players = await addPlayers(admin, 40);
       for (const p of players) {
         if (stop) break;
-        const r = await seeded.wallet.grant({ playerId: p, currency: AQC, amountMinor: 5n });
+        const r = await seeded.wallet.grant({
+          playerId: p,
+          currency: AQC,
+          amountMinor: 5n,
+          authorityEpoch: 1n,
+        });
         if (r.status === "ok") writes += 1;
       }
     })();
@@ -588,10 +600,11 @@ describePg("P8-9 D-5: only the auditor role may reconcile (own disposable databa
     expectComplete(r);
   });
 
-  it("aquadive_app, aquadive_reader, aquadive_migrator, aquadive_identity and a superuser are refused (role-unverified); nothing is read", async () => {
+  it("aquadive_app, aquadive_app_b, aquadive_reader, aquadive_migrator, aquadive_identity and a superuser are refused (role-unverified); nothing is read", async () => {
     // aquadive_reader formerly stopped later, at the first ledger read (insufficient-privilege);
     // aquadive_app and the superuser formerly reported consistent (R-B).
     await expectRoleRefused(db.rolePool("app", { max: 1 }), "aquadive_app");
+    await expectRoleRefused(db.rolePool("appB", { max: 1 }), "aquadive_app_b");
     await expectRoleRefused(db.rolePool("reader", { max: 1 }), "aquadive_reader");
     await expectRoleRefused(db.rolePool("migrator", { max: 1 }), "aquadive_migrator");
     await expectRoleRefused(db.rolePool("identity", { max: 1 }), "aquadive_identity");
@@ -617,6 +630,7 @@ describePg("P8-9 D-5: only the auditor role may reconcile (own disposable databa
     // No membership, so no SET ROLE path out of the auditor (42501).
     for (const target of [
       "aquadive_app",
+      "aquadive_app_b",
       "aquadive_reader",
       "aquadive_migrator",
       "aquadive_identity",

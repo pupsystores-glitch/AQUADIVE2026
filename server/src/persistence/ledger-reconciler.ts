@@ -131,6 +131,8 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
   // P8-9 (revoke): the runtime role's 0005 identity privileges, now the identity role's.
   "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
+  // P8-9 Holder-Binding: the lease bound to the holder's login, aquadive_app_b, audit db_login.
+  "0011_p8_9_holder_binding": "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
 });
 
 /** The only role a run accepts (migration 0009; roles.ts ROLES.auditor). */

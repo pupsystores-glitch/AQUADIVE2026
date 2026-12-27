@@ -36,7 +36,9 @@ const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
  * P8-9d-3 Stage A's (authority epoch fencing hardening); 0008 is P8-9d-4 Stage A1's (OD-H2 lease
  * transition guard, acquisition-audit constraint trigger, partial audit index); 0009 is P8-9
  * Security & Roles Stage A's (aquadive_identity and aquadive_auditor, grants only); 0010 is
- * P8-9's revocation of the runtime role's 0005 identity privileges.
+ * P8-9's revocation of the runtime role's 0005 identity privileges; 0011 is P8-9 Holder-Binding
+ * Stage A's and A.1's (the lease bound to the holder's login, grants fenced by epoch; its content:
+ * persistence/holder-binding.test.ts).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -49,6 +51,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0008_p8_9d_lease_integrity": "9d93dc877ebc4bcc10b9b72154375e605b0cca5a04474f6ef99e11c98d036efc",
   "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
   "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
+  "0011_p8_9_holder_binding": "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
 };
 
 const walk = (dir: string): string[] =>
@@ -182,6 +185,20 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     expect(codeOf(LEDGER_ADAPTER)).not.toMatch(/InternalLedgerWallet|WalletPort|settlement/);
   });
 
+  it("Holder-Binding A.1: the wallet and the store compare a command's epoch; they never look one up", () => {
+    const store = codeOf(LEDGER_ADAPTER);
+    expect(store.match(/authority_lease/g)).toHaveLength(1);
+    expect(store).toMatch(
+      /SELECT 1 FROM authority_lease\s+WHERE game = 'aquadive' AND epoch = \$1::bigint AND expires_at > now\(\) FOR KEY SHARE/,
+    );
+    for (const file of [...ledgerFiles, ...settlementFiles, LEDGER_ADAPTER]) {
+      expect(codeOf(file), rel(file)).not.toMatch(/LeaseKeeper|persistence\/lease|holder_login/);
+    }
+    for (const file of settlementFiles) {
+      expect(codeOf(file), rel(file)).not.toMatch(/authority_lease|currentEpoch|\bquery\(/);
+    }
+  });
+
   it("O-9 Option C: only the migration runner and the administrator's hardening name an advisory-lock function", () => {
     const users = walk(SERVER_SRC).filter((f) => /pg_(try_)?advisory_/.test(codeOf(f)));
     expect(users.map((f) => relative(SERVER_SRC, f)).sort()).toEqual([
@@ -238,7 +255,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0010 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0009 unchanged", () => {
+  it("migration inventory: 0011 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0010 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -253,6 +270,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0008_p8_9d_lease_integrity.sql",
       "0009_p8_9_security_roles.sql",
       "0010_p8_9_identity_revoke.sql",
+      "0011_p8_9_holder_binding.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -587,7 +605,12 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     const B = "0190a0b0-0000-7000-8000-0000000000b1";
     const odd = 2n ** 53n + 1n; // 9007199254740993: not representable as a double
     expect(Number(odd)).toBe(2 ** 53); // what a float would silently do
-    const g = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: odd * 3n });
+    const g = await wallet.grant({
+      playerId: P,
+      currency: "AQC",
+      amountMinor: odd * 3n,
+      authorityEpoch: 1n,
+    });
     expect(g.status === "ok" && g.balance.balanceMinor).toBe(27_021_597_764_222_979n);
     const s = await wallet.reserveStake({
       betId: B,
@@ -628,7 +651,14 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
       });
 
     expect(
-      (await wallet.grant({ playerId: P, currency: "AQC", amountMinor: MAX_MINOR })).status,
+      (
+        await wallet.grant({
+          playerId: P,
+          currency: "AQC",
+          amountMinor: MAX_MINOR,
+          authorityEpoch: 1n,
+        })
+      ).status,
     ).toBe("ok");
     expect((await place(1, MAX_MINOR)).status).toBe("ok");
     const win = await wallet.settleWin({
@@ -682,7 +712,12 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     const wallet = new InternalLedgerWallet(store);
     const players = [1, 2, 3].map((n) => `0190a0b0-0000-7000-8000-00000000000${n}`);
     for (const [i, P] of players.entries()) {
-      await wallet.grant({ playerId: P, currency: "AQC", amountMinor: MAX_MINOR });
+      await wallet.grant({
+        playerId: P,
+        currency: "AQC",
+        amountMinor: MAX_MINOR,
+        authorityEpoch: 1n,
+      });
       const r = await wallet.reserveStake({
         betId: `0190a0b0-0000-7000-8000-0000000000b${i}`,
         playerId: P,

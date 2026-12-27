@@ -15,7 +15,8 @@
 //   already-settled    the bet already has a terminal settlement of another kind: no effect.
 //   not-representable  a credit would take the balance above MAX_MINOR (the representability
 //                      bound, not an economic limit; L-1): no effect.
-//   stale-epoch        the writer's authority epoch is not the current lease epoch: no effect.
+//   stale-epoch        the command's authority epoch is not the current lease epoch, the lease
+//                      expired or was released, or another login holds it: no effect.
 //   invalid            a malformed command (or a win below its stake, M1-D14): no effect.
 //   unavailable        the store failed. INDETERMINATE for the caller (A9, docs/09 §36.3): it is
 //                      neither a success nor a business refusal. `applied` says what the store
@@ -25,6 +26,19 @@
 //                      back as `replayed`). One bet id used at the same moment by two players or
 //                      currencies (or two initial grants of one player in two currencies) may answer
 //                      the loser `store-rejected`, applied "no"; its retry is then a `conflict`.
+//
+// Every money command carries the authority epoch it was AUTHORIZED under: the caller captures it
+// from its own held lease (LeaseKeeper) when it accepts the command, and never from a client or from
+// a fresh read of the lease table. The wallet and the store pass it on unchanged: they never look up
+// the current epoch, never replace the command's and never retry. A retry of an uncertain COMMIT is
+// the caller's, with the SAME command; a new holder that takes the operation over authorizes it
+// again, under its own epoch. The epoch is not part of the business fact (keys.ts): a grant or a bet
+// already committed under an older epoch answers `replayed` (or `conflict`), whoever asks, and
+// nothing is written.
+//
+// The epoch is checked against the lease as of the START of the unit's database transaction: a unit
+// that began before the expiry may commit just after it, but never after a later epoch. This is not
+// a commit-time expiry.
 //
 // A settlement names its bet's player and currency. Both come from the server's own record of the
 // bet, never from a client: they select the account that serializes the bet, and the store's
@@ -46,6 +60,8 @@ export interface GrantCommand {
   readonly currency: string;
   /** Required: there is no default grant amount (OD-15b undecided). */
   readonly amountMinor: bigint;
+  /** The epoch the command was authorized under (see the file comment). Required, never defaulted. */
+  readonly authorityEpoch: bigint;
 }
 
 export interface ReserveStakeCommand {
@@ -123,7 +139,7 @@ export interface Unavailable {
 
 type Common = Committed | Replayed | Conflict | Invalid | Unavailable;
 
-export type GrantOutcome = Common | NotRepresentable;
+export type GrantOutcome = Common | NotRepresentable | StaleEpoch;
 export type ReserveStakeOutcome = Common | InsufficientFunds | StaleEpoch;
 export type SettleOutcome = Common | UnknownBet | AlreadySettled | NotRepresentable | StaleEpoch;
 export type BalanceOutcome =

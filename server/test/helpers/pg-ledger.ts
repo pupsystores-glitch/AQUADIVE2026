@@ -16,7 +16,8 @@
 // Both look the same to the client (a lost connection with no SQLSTATE): an indeterminate COMMIT.
 import { randomBytes, randomUUID } from "node:crypto";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import type { ClientBase, Pool } from "pg";
+import type { ClientBase, Pool, PoolClient } from "pg";
+import { ROLES } from "../../src/persistence/roles";
 import { freshDatabase, type TestDatabase } from "./pg";
 
 export const AQC = "AQC";
@@ -47,19 +48,59 @@ export async function addPlayers(admin: Pool, n: number): Promise<string[]> {
   return ids;
 }
 
+/** The logins that may hold the lease (migration 0011). */
+export type SlotLogin = typeof ROLES.app | typeof ROLES.appB;
+
+/**
+ * Makes `login` the session_user of the caller's OPEN transaction on `tx` (until its COMMIT or
+ * ROLLBACK; the deferred checks at COMMIT still see it). Only a superuser connection may become
+ * another login, so production roles cannot do this; the login's own connection may "become"
+ * itself. Until then the connection has only that login's privileges.
+ */
+export async function becomeLogin(tx: ClientBase, login: SlotLogin): Promise<void> {
+  await tx.query(`SET LOCAL SESSION AUTHORIZATION '${login}'`);
+}
+
+/** Runs `work` as `login` in one committed transaction on `pool` (see becomeLogin). */
+export async function asLogin<T>(
+  pool: Pool,
+  login: SlotLogin,
+  work: (tx: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await becomeLogin(client, login);
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 /** The holder every ledger fixture acquires the lease as. */
 export const LEDGER_HOLDER = "ledger-test";
 
 /**
  * One audited authority acquisition, the only epoch change migration 0008 accepts (P8-9d-4 OD-H2),
  * in the caller's OPEN transaction on `tx`. It runs lease.ts tryAcquire's statements: lock the
- * row FOR UPDATE, set epoch + 1, renewals + 1, the holder, acquired_at = now() and an expiry one
+ * row FOR UPDATE, set epoch + 1, renewals + 1, the holder and its login, acquired_at = now() and an expiry one
  * hour out (finite; the audit row's fence needs an unexpired lease), then append the matching
  * 'authority.acquired' audit row (actor = holder, subject = the game, write_epoch = the new
- * epoch). 0008's deferred check (AQ041) verifies that row at COMMIT. The helper checks its own
+ * epoch). The transaction runs as `login` from here to its end (becomeLogin): migration 0011 binds
+ * the lease to session_user. 0008's deferred check (AQ041) verifies that row at COMMIT. The helper checks its own
  * post-conditions and throws on any difference; it never commits.
  */
-export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bigint> {
+export async function auditedAcquire(
+  tx: ClientBase,
+  holder: string,
+  login: SlotLogin = ROLES.app,
+): Promise<bigint> {
+  await becomeLogin(tx, login);
   const before = await tx.query(
     `SELECT epoch::text AS epoch, renewals::text AS renewals FROM authority_lease
       WHERE game = $1 FOR UPDATE`,
@@ -69,10 +110,10 @@ export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bi
   const prev = before.rows[0] as { epoch: string; renewals: string };
   const moved = await tx.query(
     `UPDATE authority_lease
-        SET holder = $2, epoch = epoch + 1, renewals = renewals + 1,
+        SET holder = $2, holder_login = session_user, epoch = epoch + 1, renewals = renewals + 1,
             expires_at = now() + interval '1 hour', acquired_at = now()
       WHERE game = $1
-      RETURNING epoch::text AS epoch, renewals::text AS renewals, holder,
+      RETURNING epoch::text AS epoch, renewals::text AS renewals, holder, holder_login,
                 acquired_at = now() AS acquired_now, isfinite(expires_at) AS finite,
                 expires_at > now() AS live`,
     [GAME, holder],
@@ -81,6 +122,7 @@ export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bi
     epoch: string;
     renewals: string;
     holder: string;
+    holder_login: string;
     acquired_now: boolean;
     finite: boolean;
     live: boolean;
@@ -91,6 +133,7 @@ export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bi
     epoch !== BigInt(prev.epoch) + 1n ||
     BigInt(row.renewals) !== BigInt(prev.renewals) + 1n ||
     row.holder !== holder ||
+    row.holder_login !== login ||
     !row.acquired_now ||
     !row.finite ||
     !row.live
@@ -100,30 +143,50 @@ export async function auditedAcquire(tx: ClientBase, holder: string): Promise<bi
   const audit = await tx.query(
     `INSERT INTO audit_log (actor, write_epoch, action, subject, detail)
      VALUES ($1, $2::bigint, 'authority.acquired', $3, $4)
-     RETURNING actor, write_epoch::text AS e, subject, xmin = pg_current_xact_id()::xid AS same_tx`,
+     RETURNING actor, write_epoch::text AS e, subject, db_login, xmin = pg_current_xact_id()::xid AS same_tx`,
     [holder, epoch.toString(), GAME, JSON.stringify({ previousEpoch: prev.epoch, fixture: true })],
   );
-  const a = audit.rows[0] as { actor: string; e: string; subject: string; same_tx: boolean };
-  if (a.actor !== holder || a.e !== epoch.toString() || a.subject !== GAME || !a.same_tx) {
+  const a = audit.rows[0] as {
+    actor: string;
+    e: string;
+    subject: string;
+    db_login: string;
+    same_tx: boolean;
+  };
+  if (
+    a.actor !== holder ||
+    a.e !== epoch.toString() ||
+    a.subject !== GAME ||
+    a.db_login !== login ||
+    !a.same_tx
+  ) {
     throw new Error("auditedAcquire: the acquisition audit row is not the expected one");
   }
   return epoch;
 }
 
 /** One audited acquisition (auditedAcquire) in its own committed transaction; the new epoch. */
-export async function takeLease(pool: Pool, holder: string): Promise<bigint> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const epoch = await auditedAcquire(client, holder);
-    await client.query("COMMIT");
-    return epoch;
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+export async function takeLease(
+  pool: Pool,
+  holder: string,
+  login: SlotLogin = ROLES.app,
+): Promise<bigint> {
+  return asLogin(pool, login, (tx) => auditedAcquire(tx, holder, login));
+}
+
+/** The login that holds the lease now, or null (never acquired since migration 0011). */
+export async function leaseLogin(pool: Pool): Promise<SlotLogin | null> {
+  const r = await pool.query("SELECT holder_login FROM authority_lease WHERE game = $1", [GAME]);
+  return (r.rows[0] as { holder_login: SlotLogin | null }).holder_login;
+}
+
+/** Releases the lease as the login that holds it, whoever that is (no-op without one). */
+export async function releaseLease(admin: Pool): Promise<void> {
+  const login = await leaseLogin(admin);
+  if (login === null) return;
+  await asLogin(admin, login, (tx) =>
+    tx.query("UPDATE authority_lease SET expires_at = '-infinity' WHERE game = $1", [GAME]),
+  );
 }
 
 /**
@@ -134,7 +197,8 @@ export async function takeLease(pool: Pool, holder: string): Promise<bigint> {
  *     it requires the lease to be held by LEDGER_HOLDER and not released, else it throws;
  *   epoch below the current one: throws (an epoch regression is refused; fail closed).
  * `expired` ends with a renewal whose finite expiry is one second in the past (still held, not
- * released): the fence then refuses the epoch, exactly as for a lapsed holder.
+ * released): the fence then refuses the epoch, exactly as for a lapsed holder. Every transition
+ * runs as aquadive_app (becomeLogin), the login the lease is bound to.
  */
 export async function setLease(admin: Pool, epoch: bigint, expired = false): Promise<void> {
   const r = await admin.query(
@@ -152,36 +216,41 @@ export async function setLease(admin: Pool, epoch: bigint, expired = false): Pro
   }
   for (let e = current; e < epoch; e += 1n) await takeLease(admin, LEDGER_HOLDER);
   if (epoch === current || expired) {
-    const renewed = await admin.query(
-      `UPDATE authority_lease
+    const renewed = await asLogin(admin, ROLES.app, (tx) =>
+      tx.query(
+        `UPDATE authority_lease
           SET renewals = renewals + 1,
               expires_at = CASE WHEN $4 THEN now() - interval '1 second'
                                 ELSE now() + interval '1 hour' END
         WHERE game = $1 AND holder = $2 AND epoch = $3::bigint AND expires_at <> '-infinity'`,
-      [GAME, LEDGER_HOLDER, epoch.toString(), expired],
+        [GAME, LEDGER_HOLDER, epoch.toString(), expired],
+      ),
     );
     if (renewed.rowCount !== 1) throw new Error(`setLease: renewal of epoch ${epoch} refused`);
   }
 }
 
 let chainRound = 0;
-/** Admits one round under the current lease epoch; returns its round_number. */
+/** Admits one round under the current lease epoch, as its login; returns its round_number. */
 export async function addRound(admin: Pool, epoch: bigint): Promise<bigint> {
   const chain = randomBytes(32).toString("hex");
-  await admin.query(
-    `INSERT INTO seed_chains (chain_id, fv, length, authority_epoch, write_epoch)
-     VALUES ($1, 1, 1000000, $2::bigint, $2::bigint)`,
-    [chain, epoch.toString()],
-  );
   chainRound += 1;
-  const r = await admin.query(
-    `INSERT INTO rounds (round_id, chain_id, chain_round, chain_index, authority_epoch, write_epoch,
+  const login = (await leaseLogin(admin)) ?? ROLES.app;
+  return asLogin(admin, login, async (tx) => {
+    await tx.query(
+      `INSERT INTO seed_chains (chain_id, fv, length, authority_epoch, write_epoch)
+     VALUES ($1, 1, 1000000, $2::bigint, $2::bigint)`,
+      [chain, epoch.toString()],
+    );
+    const r = await tx.query(
+      `INSERT INTO rounds (round_id, chain_id, chain_round, chain_index, authority_epoch, write_epoch,
                          state, admitted_tick)
      VALUES ($1, $2, $3::integer, $3::bigint, $4::bigint, $4::bigint, 'betting', 0)
      RETURNING round_number::text AS n`,
-    [randomBytes(32).toString("hex"), chain, chainRound, epoch.toString()],
-  );
-  return BigInt((r.rows[0] as { n: string }).n);
+      [randomBytes(32).toString("hex"), chain, chainRound, epoch.toString()],
+    );
+    return BigInt((r.rows[0] as { n: string }).n);
+  });
 }
 
 /** The SQLSTATE a statement fails with, or "ok". */
@@ -195,11 +264,17 @@ export async function sqlCode(pool: Pool, sql: string, values: unknown[] = []): 
 }
 
 /** Runs `statements` in one transaction on one connection; the SQLSTATE of the first failure
- * (including one raised at COMMIT by a deferred check), or "ok" once committed. */
-export async function txCode(pool: Pool, statements: readonly string[]): Promise<string> {
+ * (including one raised at COMMIT by a deferred check), or "ok" once committed.
+ * With `login`, the transaction runs as that Authority slot (becomeLogin). */
+export async function txCode(
+  pool: Pool,
+  statements: readonly string[],
+  login: SlotLogin | null = null,
+): Promise<string> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    if (login !== null) await becomeLogin(client, login);
     for (const s of statements) await client.query(s);
     await client.query("COMMIT");
     return "ok";

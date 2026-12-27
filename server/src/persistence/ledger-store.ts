@@ -13,8 +13,10 @@
 //   1  player account: SELECT … FOR UPDATE, or (none) INSERT 0/0 ON CONFLICT DO NOTHING + FOR UPDATE
 //   2  idempotency / stake / terminal lookups     each a new statement: a new snapshot that sees
 //                                                 every unit that held the account before
-//   3  round-scoped kinds: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows: fenced)
-//   4  INSERT the transaction (fence_epoch trigger, AQ001 → fenced), its legs, the projection
+//   3  every kind, grants included: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows:
+//                                                 fenced). The epoch is the plan's, never a read one
+//   4  INSERT the transaction (fence triggers: epoch, expiry and the holder's login, migration
+//      0011; AQ001 → fenced), its legs, the projection
 //   COMMIT — sent alone, and only if ≥ 1 append succeeded, nothing was fenced and no statement
 //   failed; otherwise ROLLBACK (a refused, replayed or fenced unit leaves nothing, not even an
 //   empty account: G-4; migration 0006 refuses one at COMMIT too).
@@ -56,7 +58,7 @@
 // 64-bit values cross the driver as text both ways and become `bigint` through a strict pattern;
 // no amount is ever a JavaScript number.
 
-import { isLedgerId } from "../ledger/keys";
+import { isAuthorityEpoch, isLedgerId } from "../ledger/keys";
 import { isCurrencyCode } from "../ledger/money";
 import { playerDelta, validatePosting } from "../ledger/posting";
 import type { LedgerSnapshot } from "../ledger/reconcile";
@@ -370,8 +372,10 @@ class PgUnit {
     if (plan.entries.some((e) => e.currency !== plan.currency)) {
       throw defect(`${plan.key}: an entry is not in the transaction's currency`);
     }
-    if ((plan.kind !== "grant") !== (plan.authorityEpoch !== null)) {
-      throw defect(`${plan.key}: epoch must be set exactly on round-scoped kinds`);
+    // Only a grant committed before migration 0011 has no epoch: nothing new is stored without one.
+    const epoch = plan.authorityEpoch;
+    if (!isAuthorityEpoch(epoch)) {
+      throw defect(`${plan.key}: a new transaction needs its authority epoch`);
     }
     const playerLegs = plan.entries.filter((e) => e.account.owner === "player");
     if (
@@ -386,19 +390,17 @@ class PgUnit {
       throw defect(`${plan.key}: the locked account is not the transaction's`);
     }
 
-    if (plan.authorityEpoch !== null) {
-      // G-2: the P8-7 lease check. KEY SHARE conflicts with a takeover's FOR UPDATE, so a
-      // takeover waits for this unit to end: its writes are ordered before the new epoch.
-      const fence = await this.query(
-        `SELECT 1 FROM authority_lease
-          WHERE game = 'aquadive' AND epoch = $1::bigint AND expires_at > now() FOR KEY SHARE`,
-        [plan.authorityEpoch.toString()],
-        "authority fence",
-      );
-      if (fence.rows.length !== 1) {
-        this.poisoned = true;
-        return STALE;
-      }
+    // G-2: the P8-7 lease check. KEY SHARE conflicts with a takeover's FOR UPDATE, so a
+    // takeover waits for this unit to end: its writes are ordered before the new epoch.
+    const fence = await this.query(
+      `SELECT 1 FROM authority_lease
+        WHERE game = 'aquadive' AND epoch = $1::bigint AND expires_at > now() FOR KEY SHARE`,
+      [epoch.toString()],
+      "authority fence",
+    );
+    if (fence.rows.length !== 1) {
+      this.poisoned = true;
+      return STALE;
     }
     const system = await this.system(plan.currency);
 
@@ -420,7 +422,7 @@ class PgUnit {
           plan.currency,
           plan.betId,
           plan.roundNumber?.toString() ?? null,
-          plan.authorityEpoch?.toString() ?? null,
+          epoch.toString(),
           plan.amountMinor.toString(),
           plan.stakeMinor?.toString() ?? null,
           `${plan.entries.length}`,
@@ -430,7 +432,7 @@ class PgUnit {
     } catch (error) {
       if (error instanceof LedgerStoreError) throw error;
       if (sqlState(error) === "AQ001") {
-        // The fence trigger (F-1): the server aborted the transaction; nothing of it commits.
+        // A fence trigger (F-1; also another login's lease, 0011): the server aborted the transaction; nothing of it commits.
         this.poisoned = true;
         return STALE;
       }

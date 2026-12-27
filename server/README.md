@@ -775,6 +775,8 @@ Owner authorization "P8-9a — Play-Money Double-Entry Ledger Core" (2026-12-08)
 - **WalletPort (L-9).** `grant`, `reserveStake`, `settleWin` (cashout or jackpot, integer payout), `settleLoss`, `voidBet`, `balance → {balanceMinor, currency, ledgerSeq}`. Typed outcomes, never thrown: `ok`, `replayed`, `conflict`, `insufficient-funds`, `unknown-bet`, `already-settled`, `not-representable`, `stale-epoch`, `invalid`, `unavailable`. **`unavailable` is indeterminate for the caller** (A9): `applied: "no"` (did not run, rolled back, or refused by a store constraint) or `"unknown"` (COMMIT unanswered, or an unexpected error); the caller resolves it by retrying the same command. `grant` has no default amount and nothing calls it.
 
 > **Superseded in part (2026-12-27, §34.18).** The unit now locks the player's account first, before the idempotency lookup, and settlements also name their player and currency.
+>
+> **Superseded in part (2026-12-28, §35).** A new grant now carries an authority epoch and is fenced like the other kinds.
 
 - **Store contract (L-4, L-7).** `LedgerStore.transact(work)` is one atomic unit: idempotency lookup → lock the player row → balance check → append → project. The memory oracle serializes units with one FIFO lock, stages writes and applies them in one synchronous step, fences round-scoped writes by epoch (a fenced unit commits nothing), and re-checks the database constraints as a backstop. **It proves the rules in a test model only; it is no evidence for PostgreSQL isolation, row locks or constraints.**
 - **Reconciliation.** `reconcile(snapshot)` is a pure check: per-transaction seq order, key derivation, digest, structure and posting rule; terminal/stake consistency; historic player balance range; per-bet escrow; escrow = open stakes; zero total per currency; projected balance and `ledgerSeq` = derived. No job, metric or alert (P8-9c).
@@ -792,6 +794,8 @@ Owner authorization "P8-9b Stage A — PostgreSQL LedgerStore and Migration 0006
 - **Privileges.** `aquadive_app`: SELECT on the four tables; INSERT only `ledger_accounts(player_id, currency)`, the eleven supplied `ledger_transactions` columns and `ledger_entries(tx_seq, leg, account_id, currency, amount_minor)`; UPDATE only `ledger_accounts(balance_minor, ledger_seq)` (which also makes `SELECT … FOR UPDATE` legal). Currencies are read-only to it. No DELETE, TRUNCATE, REFERENCES, TRIGGER or DDL. `aquadive_reader` and PUBLIC get nothing; PUBLIC has no EXECUTE on the new functions.
 
 > **Superseded in part (2026-12-27, §34.18).** The subject advisory lock (G-1) in the next point is replaced by the player account row lock, taken before any lookup. A unique violation can now also come from a race between two accounts.
+>
+> **Superseded in part (2026-12-28, §35).** The lease check now covers every kind, grants included, and the holder's login. A second Authority login, `aquadive_app_b`, has the same privileges as `aquadive_app`.
 
 - **`PgLedgerStore` (one unit = one READ COMMITTED transaction).** Order: subject advisory lock (G-1: the bet, or the player for a grant; its own statement, before any lookup) → lookups → player row `FOR UPDATE` (created 0/0 first if missing, G-4) → for round-scoped kinds the P8-7 lease check `… epoch … FOR KEY SHARE` (G-2; 0 rows or AQ001 → `stale-epoch`) → insert transaction, legs, projection. One subject and one player account per unit; the same lock order everywhere (G-3: P8-10 must not run a ledger unit inside `LeaseKeeper.fenced()`). **COMMIT is sent alone and only after ≥ 1 successful append, no fence and no failed statement; otherwise ROLLBACK** (a refused, replayed or fenced unit leaves nothing). A unit that ended refuses every further statement, so an operation left running cannot reach autocommit. 64-bit values cross the driver as text; no amount is a JavaScript number.
 - **Failures.** Before COMMIT: class 22 / 23, AQ0xx, 42501 → `rejected`; anything else, including connection loss → `unavailable` (applied no). COMMIT: class 23 / AQ0xx or a `ROLLBACK` answer → `rejected`; 40001 / 40P01 → `unavailable`; connection lost, no answer, 08xxx, 57P0x, 57014 or anything else → **`indeterminate`** (applied unknown). Nothing is retried by the store; the caller retries the same command and its key decides. Connections in doubt are destroyed, never pooled. A unique violation is a defect (`rejected`), never a replay: README §26's "map 23505 to replay" plan is superseded by G-1.
@@ -1053,6 +1057,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 > **Update (2026-12-27): the regression has since passed with no failure, the 53 ledger PostgreSQL tests passed (the five fence races from an external copy), and the five commits up to `5b0aafb` are published (§34.17).** O-9 stays OPEN.
 >
 > **Update (2026-12-27): Option C is reviewed, implemented and qualified on Windows (§34.18).** `aquadive_app` holds no advisory-lock function any more. Statements in §34.1 – §34.17 that the app keeps `pg_advisory_xact_lock(bigint)`, that the ledger uses a subject lock, or that Option C is not reviewed or not authorized, are superseded. O-9 stays OPEN.
+>
+> **Update (2026-12-28): Holder-Binding is implemented and qualified on Windows (§35).** There are now six roles: statements in §34 about "the five roles" and their passwords also apply to `aquadive_app_b`. Holder-Binding is no longer an unstarted item; HB-6 – HB-8 stay open. O-9 stays OPEN.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1577,7 +1583,7 @@ The takeover race test made 200 takeover attempts with 794 ledger units: 204 wer
 
 ### 34.18 Option C: ledger serialization by account row, app advisory locks removed (2026-12-27)
 
-**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Stage B alone had one failed test; it stays on record below. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `55ccc06`; not pushed at the time of writing.
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Stage B alone had one failed test; it stays on record below. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `55ccc06`; not pushed at the time of writing. _(Commit `b26ebfe`, published 2026-12-27.)_
 
 **What changed.** A ledger unit used to take an advisory lock on its bet (or player). It now locks the player's account row instead, so `aquadive_app` no longer needs any advisory-lock function. There is no migration, no schema change and no change to existing data, posting rules or digests. This differs from the forecast in §34.3, which expected a new table and migration.
 
@@ -1684,3 +1690,170 @@ D3 (owner decision) covers one bet id used by two players or currencies, and one
 | `p89-account-row-stage-b-fix1` | 92               | `dd4bca5f35899072c0473b6b65e208395e39fab12aec1a638531560e6ccd67ef` |
 
 **Next proposed task:** a read-only Holder-Binding architecture review. It needs its own authorization.
+
+## 35. Holder-Binding and epoch-fenced grants: migration 0011 (2026-12-28)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Stage B alone had six failed tests; they stay on record in §35.7. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `b26ebfe`; not pushed at the time of writing.
+
+### 35.1 The problem
+
+- Every Authority process connected as `aquadive_app`. The database could not tell the lease holder's writes from a standby's: whoever presented the current epoch passed the fence.
+- A ledger grant carried no epoch at all, so it needed no lease.
+
+Migration `0011_p8_9_holder_binding.sql` binds the lease to the database login that acquired it, and every new grant to an authority epoch. Its SHA-256 (LF bytes) is `1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0`, pinned in `src/persistence/ledger-reconciler.ts` and in two test files. An earlier draft (`d4147f19…`) was never applied to a retained database; a database that records it is refused with `migration-changed`.
+
+### 35.2 Six roles, two Authority slots
+
+| Role                | Used by                            | Connection limit |
+| ------------------- | ---------------------------------- | ---------------- |
+| `aquadive_migrator` | Schema owner; runs migrations      | 4                |
+| `aquadive_app`      | Authority, **slot a** (`--slot a`) | 32               |
+| `aquadive_app_b`    | Authority, **slot b** (`--slot b`) | 32               |
+| `aquadive_reader`   | Read-only access                   | 16               |
+| `aquadive_identity` | Identity runtime                   | 16               |
+| `aquadive_auditor`  | Ledger reconciler                  | 2                |
+
+- The two slots have **separate passwords** and **identical direct privileges**. Neither belongs to another role or has members. `bootstrapRoles` refuses equal passwords.
+- Migration 0011 checks the exact privileges of both slots once, when it is applied. At every start, the Authority harness checks that the slots are still configured alike (`verifyAuthoritySlots`). It refuses with stage `role` and `slot-inventory`, `slot-roles` or `slot-privileges`.
+- That startup check cannot see passwords. It also accepts a privilege added to **both** slots, unless another startup check refuses it.
+- Both pools of one process must use the same slot. Otherwise the keeper refuses to acquire (`slot-mismatch`) and does not retry.
+
+### 35.3 What the database enforces
+
+The login is always `session_user`, the authenticated login. `SET ROLE` does not change it, and no statement of the application roles can supply another value; only a superuser can bypass this.
+
+| Action                                                             | Rule                                                                                 | Refusal |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | ------- |
+| Acquire the lease                                                  | Next epoch, and `holder_login` must be the acquiring session's own login             | `AQ040` |
+| Commit an acquisition                                              | Exactly one matching audit row, with the new holder's login, in the same transaction | `AQ041` |
+| Renew or release                                                   | Same holder, epoch and login; only the holder's login can do it                      | `AQ040` |
+| Fenced write (chains, rounds, reveals, audit, round-scoped ledger) | Epoch current, lease unexpired, and held by this login                               | `AQ001` |
+| New ledger grant                                                   | Must name an epoch                                                                   | `AQ042` |
+| New ledger grant                                                   | Epoch current, lease unexpired, and held by this login                               | `AQ001` |
+
+- **Audit attribution.** The database stamps `audit_log.db_login` on every new row and overwrites a supplied value.
+- **Epoch-fenced grants.** `GrantCommand.authorityEpoch` is required. The caller takes it from its own held lease when it accepts the command, never from a client and never from a fresh read of the lease table. The wallet and the store pass it on unchanged. `AQ001` becomes `stale-epoch`; a command without a valid epoch is `invalid` before it reaches the database.
+- **Lock order: account row, then lease row**, now for grants too (§34.18). The grant check locks the lease row `FOR KEY SHARE`, so a takeover waits for a grant that already passed it, and a grant waits for a takeover in progress. Do not run a ledger unit inside `LeaseKeeper.fenced()`.
+
+### 35.4 Restart, handover and takeover
+
+| Situation                        | Behaviour                                                                                                                                        |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Planned handover (A → B → A)     | The holder releases; the other slot can acquire at once, with the next epoch. Only the new holder's login can then write and grant               |
+| Crash takeover by the other slot | The standby waits until it has seen the lease unchanged for a full TTL. Afterwards the crashed process can do nothing, with the old or new epoch |
+| Restart on the same slot         | Same login, so only the **epoch** separates the processes. The old one is refused, grants included, also after it reconnects                     |
+| Holder reconnects                | New sessions of the same login keep its rights, without a new epoch                                                                              |
+| Expired lease                    | Authorizes nobody, not even its own login with its own epoch                                                                                     |
+
+**A login is not a process.** Holder-Binding identifies a database login. The epoch stops a **stale** process; it is not a secret. Whoever has the holding slot's credential can read the current epoch and write under it.
+
+### 35.5 Ledger outcomes
+
+- **Historical grants.** A grant committed before 0011 has no epoch (NULL). It stays unchanged and unattributed: there is no backfill, and the reconciler does not report it. Every new grant needs an epoch. A schema owner or superuser who disables the trigger could still store one without; it would look like a historical grant.
+- **Replay across epochs.** The epoch is recorded but is not part of the business fact. Repeating a committed grant answers `replayed` with the original epoch, whoever asks, and writes nothing. A changed amount is a `conflict`.
+- **Uncertain COMMIT.** If the connection is lost during `COMMIT`, the answer is `unavailable` with `applied: "unknown"`. Nothing is retried automatically. The caller repeats the **same** command; a new holder authorizes it again under its own epoch.
+
+| After an uncertain COMMIT and a takeover | Old process, old epoch | New holder, new epoch             |
+| ---------------------------------------- | ---------------------- | --------------------------------- |
+| It had committed                         | `replayed`             | `replayed`, original epoch        |
+| It had not committed                     | `stale-epoch`          | Applied once, under the new epoch |
+
+- **Expiry is checked at transaction start, not at commit.** "Unexpired" compares `expires_at` with `now()`, which PostgreSQL fixes when the transaction begins. A transaction that began before the expiry can therefore commit shortly after it. What the lock guarantees is the order against a takeover: nothing that passed the check commits after the next epoch does. A release does not wait for such a transaction.
+
+### 35.6 Upgrade and rollback
+
+**Upgrade (maintenance window; the database must be dedicated and prepared as in §34.16):**
+
+1. **Stop every runtime**, both Authority slots and the identity runtime, and close all other sessions of the AQUADIVE roles. The migration takes exclusive table locks. Sessions left open would also survive the password rotation below.
+2. Take a backup and **verify that it restores**. It is the basis of any rollback. AQUADIVE's own dump and restore procedure is not yet qualified (§35.9).
+3. Build this code (`npm run build`).
+4. **Bootstrap the six roles and rotate the credential of `aquadive_app`.** As a superuser, run `dev/pg-roles-dev.cjs --database <name>`, one database at a time, with these environment variables:
+   - `AQUADIVE_PG_ADMIN_URL`: the superuser connection;
+   - `AQUADIVE_APP_DB_PASSWORD`: a **new** password;
+   - `AQUADIVE_APP_B_DB_PASSWORD`: its own password, different from the one above;
+   - `AQUADIVE_MIGRATOR_DB_PASSWORD`, `AQUADIVE_READER_DB_PASSWORD`, `AQUADIVE_IDENTITY_DB_PASSWORD`, `AQUADIVE_AUDITOR_DB_PASSWORD`: the tool always sets all six, so supply the current value to keep it.
+
+   This creates `aquadive_app_b` and gives it CONNECT. **It must run before the migration**, which otherwise refuses (`AQ010`).
+
+5. Start slot a with `--slot a --migrate 1`. Its `AQUADIVE_DATABASE_URL` uses `aquadive_app` with the new password; `AQUADIVE_MIGRATION_DATABASE_URL` uses the migrator.
+6. Start slot b with `--slot b`; its `AQUADIVE_DATABASE_URL` uses `aquadive_app_b`.
+
+- The migration runs in one transaction and changes no existing value. It refuses, with nothing applied, if a role is missing (`AQ010`), if 0006's constraints are not exactly as expected (`AQ010`), or if the final self-check fails (`AQ011`).
+- A lease that was still held before the upgrade belongs to no known login. Nobody can renew it, release it or write under it; a new process takes it over after the usual waiting period.
+- **Later rotations:** run step 4 again with a new password for one slot, then restart that slot's process. Sessions that are already open keep running until then. The other slot is not affected.
+
+**Rollback: an old build cannot simply be restored once 0011 is applied.**
+
+- **Allowed:** stop every runtime, then restore the verified pre-migration backup together with the old build. Anything written after the upgrade is lost. The alternative is a new, approved forward migration.
+- **Not allowed:** restoring only the old code. Its Authority harness and identity runtime refuse the newer schema (`migrations` / `ahead`), its migration tool refuses the unknown migration, its reconciler reports `schema-mismatch`, and its grants name no epoch (`AQ042`). The first three refusals are read from the code; they were not run with an old build.
+- **Not allowed:** removing 0011 by hand. 0006's rule that a grant has no epoch cannot return once a grant carries one.
+- **Do not rely on the database to stop old Authority code.** An old acquisition is refused while the lease is unbound (tested) or was last held by slot b. If slot a held it last, reading the guard shows that an old process on `aquadive_app` would be accepted, because the stored login still matches. The header comment of 0011 ("cannot acquire the lease afterwards") is too broad on this point. The startup refusal above is what stops an old build.
+
+### 35.7 Qualification history
+
+**Original Stage B (2026-12-28): CONDITIONAL PASS.** 476 distinct test cases ran: **470 passed, 6 failed**. No failed test was retried. By the owner's rule, the full regression and the five planned grant and takeover runs were not started. Both causes were defects in the tests, not in the product code:
+
+| Test defect                                                                                                                                                                                   | Failed cases                                    | FIX1 correction                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------ |
+| `holder-binding.test.ts` read the standby's connection ID **before** a write that must be refused. `pg-pool` drops the connection of a failed query, so the later comparison could never hold | 5: the handover test, and four that followed it | Read the ID after the refusal. No assertion changed    |
+| `pg-fence-race.test.ts`, T4, expected only the stake at the old epoch. The funding grant is now recorded there too                                                                            | 1, in all five planned runs                     | Expect both keys: `[key]` became `[grantKey(p!), key]` |
+
+**FIX1** changed those two test files only, one moved line and one expectation. The other 32 files, migration 0011 included, are the bytes that Stage B tested.
+
+**Results.**
+
+| Set                                                      | Passed           | Failed | Note                                                                                                     |
+| -------------------------------------------------------- | ---------------- | ------ | -------------------------------------------------------------------------------------------------------- |
+| Migration probes (Stage B, external script)              | 35 of 35         | 0      | Upgrade with a held lease and an old grant; fresh and upgraded schemas identical; refusals leave nothing |
+| `holder-binding.test.ts` (FIX1)                          | 51 of 51         | 0      | 50 together, the credential rotation separately                                                          |
+| `pg-fence-race.test.ts` (FIX1), five runs                | 5 of 5 each      | 0      |                                                                                                          |
+| Grant and takeover set (FIX1), five runs                 | 10 of 10 each    | 0      | A selection from `holder-binding.test.ts`                                                                |
+| Full regression (FIX1), 83 files                         | 2203             | 0      | 2011 in 80 files, 192 in the 3 files that must run alone; 12 not run                                     |
+| **Consolidated, Stage B and FIX1, repeats counted once** | **2209 of 2215** | **0**  | 6 never run                                                                                              |
+
+- **The consolidated figure is combined evidence, not one run.** For a case that ran more than once, the latest result counts. The rows above overlap and must not be added.
+- **The 12 cases not run in the regression** are the 6 below and 6 that need the cluster to themselves. Those 6 passed separately: 5 in the original Stage B, the credential rotation in FIX1.
+- **Never run (6):**
+  - 5 `todo` placeholders in `memory-chain-store.test.ts` (process restart). They have no test body. They name future work: indices and reveals surviving a restart, index uniqueness across processes, atomic reservation and audit, encrypted checkpoints, and classifying rounds left open by a crash.
+  - 1 check of the Linux reference host (glibc 2.39), which cannot run on Windows.
+- Type checks, ESLint, Prettier, the build and the engine integrity check passed. The server log had no deadlock, and each of the 33 lock timeouts in FIX1 was matched to a test that provokes one on purpose.
+
+**Takeover races (T5), five FIX1 runs together:**
+
+| Measure                                     | Total |
+| ------------------------------------------- | ----- |
+| Seeded takeover attempts (200 per run)      | 1000  |
+| Ledger operations                           | 3974  |
+| … accepted                                  | 2058  |
+| … refused as `stale-epoch`                  | 1916  |
+| **Reported as successful after a takeover** | **0** |
+| Reconciliation findings                     | 0     |
+
+- **All five runs used the same seed** (`164700198`). They repeat largely the same schedule with different execution timing; they are not five independent samples.
+- **This is correctness evidence, not a benchmark.** The counts, waits and durations establish no throughput, latency or takeover-time figure. The ledger target of docs/09 §29 is still unmeasured.
+
+### 35.8 Evidence
+
+Outside the repository. Every entry of both manifests was verified again before this record was written, and the committed source, test and migration files match the qualified hashes.
+
+| Folder                            | Manifest entries | SHA-256 of `SHA256SUMS`                                            |
+| --------------------------------- | ---------------- | ------------------------------------------------------------------ |
+| `p89-holder-binding-stage-b`      | 104              | `98e046376fa0e3c4a6d3b2573840b8ad7b60a3efdbf7f632f984509807feb22d` |
+| `p89-holder-binding-stage-b-fix1` | 191              | `f2292f2e7b6d0c7a4d0bbae84142b52e1dfe2a2ede0823d668fe069ab0fe2d02` |
+
+### 35.9 Still open
+
+- **HB-6, forced takeover by a compromised standby.** A standby credential can acquire a live lease at any time, because the waiting period is a rule of `lease.ts`, not of the database. It can also hold a lock on the lease row. The takeover is audited under its own login, but not prevented. Accepted for offline local development only; **a separate decision is required before network activation.**
+- **HB-7, further authorization controls (deferred):** per-lease secrets and restricted database functions.
+- **HB-8 (deferred):** a cap on the lease expiry, and a mandatory audit row for a release.
+- **O-6:** detection of privilege drift after startup. `verifyAuthoritySlots` runs at startup only.
+- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the other ways to fill the lock table.
+- **Role membership coverage** (§34.18): needs a final decision before O-9 can close.
+- **A10:** concurrent schema changes.
+- **Dump and restore** qualification. The rollback in §35.6 depends on a working restore.
+- **`pg_hba.conf`** deployment protection.
+- **Linux qualification.**
+- **Final P8-9 closure.**
+- **Deferred maintenance:** the "subject lock" comment in `src/ledger/reconciliation.ts` (§34.18), and the header comment of 0011 noted in §35.6. An applied migration must not be edited, so the second correction lives here.
+
+**Next proposed task:** a read-only O-6 architecture review. It needs its own authorization.

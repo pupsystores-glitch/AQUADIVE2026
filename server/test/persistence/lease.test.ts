@@ -16,7 +16,8 @@ import {
 } from "../../src/persistence/lease";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
 import { describePg, freshDatabase, MIGRATIONS, sleep, type TestDatabase } from "../helpers/pg";
-import { takeLease } from "../helpers/pg-ledger";
+import { ROLES } from "../../src/persistence/roles";
+import { releaseLease, sqlCode, takeLease } from "../helpers/pg-ledger";
 
 // Short timings so expiry tests stay fast; the ratios match the defaults (1 : 3 : 5).
 // Ratios as the defaults; a 1.5 s stall tolerance (fence − renew) survives the full parallel suite
@@ -68,7 +69,7 @@ async function waitExpired(): Promise<void> {
 
 /** Test reset: the lease as after a planned release (immediate acquisition allowed). */
 async function freeLease(): Promise<void> {
-  await probe.query("UPDATE authority_lease SET expires_at = '-infinity' WHERE game = 'aquadive'");
+  await releaseLease(probe); // as the login that holds it (migration 0011)
 }
 
 const lease = async () =>
@@ -110,7 +111,7 @@ async function txTrace(pool: Pool, statements: readonly string[]): Promise<strin
 
 /** lease.ts tryAcquire's UPDATE for `holder` (no audit row: that is the caller's choice). */
 const acquireSql = (holder: string, epoch = "epoch + 1", renewals = "renewals + 1") =>
-  `UPDATE authority_lease SET holder = '${holder}', epoch = ${epoch}, renewals = ${renewals},
+  `UPDATE authority_lease SET holder = '${holder}', holder_login = session_user, epoch = ${epoch}, renewals = ${renewals},
           acquired_at = now(), expires_at = now() + interval '1 hour' WHERE game = 'aquadive'`;
 /** An 'authority.acquired' audit row (lease.ts tryAcquire's INSERT shape). */
 const auditSql = (actor: string, writeEpoch: number, subject = "aquadive") =>
@@ -134,6 +135,7 @@ describePg("P8-7 migrations", () => {
         "0008_p8_9d_lease_integrity",
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
+        "0011_p8_9_holder_binding",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -230,7 +232,7 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
     expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
   });
 
-  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read; 0010 revokes the app's identity privileges", async () => {
+  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read; 0010 revokes the app's identity privileges; 0011 leaves the held lease unbound and adds the login column's grants and slot b's", async () => {
     const other = await freshDatabase({ migrate: false });
     const dir = mkdtempSync(join(tmpdir(), "aqd-0006-"));
     try {
@@ -238,15 +240,16 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const admin = other.pool({ max: 1 });
       const files = readMigrations(MIGRATIONS);
       const versions = files.map((f) => f.version);
-      expect(versions.slice(-4)).toEqual([
+      expect(versions.slice(-5)).toEqual([
         "0007_p8_9d_fencing",
         "0008_p8_9d_lease_integrity",
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
+        "0011_p8_9_holder_binding",
       ]);
       const stage = (version: string) =>
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
-      for (const v of versions.slice(0, -4)) stage(v);
+      for (const v of versions.slice(0, -5)) stage(v);
       expect((await migrate(migrator, dir)).applied).toHaveLength(6);
       // Before 0008 no transition guard exists: the superuser seeds a held lease directly.
       await admin.query(
@@ -283,12 +286,17 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       // on (game, epoch). Nothing for aquadive_identity on the lease; nothing revoked (D-4).
       // P8-9 revoke: 0010 on top of 0009 removes the runtime role's 0005 identity privileges
       // (the lease grants and the two 0009 roles are untouched).
+      // P8-9 Holder-Binding: 0011 on top of 0010 keeps every value of the held lease and leaves its
+      // holder_login NULL (nobody's until the next acquisition).
       expect((await migrate(migrator, MIGRATIONS)).applied).toEqual([
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
+        "0011_p8_9_holder_binding",
       ]);
       const after = await snapshot();
-      expect(after.lease).toEqual(before.lease);
+      expect(after.lease).toEqual(
+        before.lease.map((x) => ({ l: { ...(x.l as object), holder_login: null } })),
+      );
       type Priv = { kind: string; grantee: string; privilege_type: string; col: string };
       const key = (x: Priv) => `${x.kind}|${x.grantee}|${x.privilege_type}|${x.col}`;
       const rows = (xs: Priv[]) => xs.map(key).sort();
@@ -298,8 +306,34 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
         "column|aquadive_auditor|SELECT|game",
       ]);
       expect(
-        rows((after.privileges as Priv[]).filter((x) => x.grantee !== "aquadive_auditor")),
+        rows(
+          (after.privileges as Priv[]).filter(
+            // The owner's implicit privileges on the new column are not a grant.
+            (x) =>
+              x.col !== "holder_login" &&
+              x.grantee !== "aquadive_auditor" &&
+              x.grantee !== ROLES.appB,
+          ),
+        ),
       ).toEqual(rows(before.privileges as Priv[]));
+      // Slot b holds exactly what aquadive_app holds, the new column's UPDATE included.
+      const slot = (role: string) =>
+        rows(
+          (after.privileges as Priv[])
+            .filter((x) => x.grantee === role)
+            .map((x) => ({ ...x, grantee: "slot" })),
+        );
+      expect(slot(ROLES.appB)).toEqual(slot(ROLES.app));
+      expect(slot(ROLES.app)).toContain("column|slot|UPDATE|holder_login");
+      expect(
+        [
+          ...new Set(
+            (after.privileges as Priv[])
+              .filter((x) => x.col === "holder_login")
+              .map((x) => x.grantee),
+          ),
+        ].sort(),
+      ).toEqual([ROLES.app, ROLES.appB, ROLES.migrator]);
       expect((after.privileges as Priv[]).some((x) => x.grantee === "aquadive_identity")).toBe(
         false,
       );
@@ -544,7 +578,8 @@ describePg("P8-9d-4 migration 0008: lease transitions and the acquisition audit"
       expect(held).toMatchObject({ holder: "g-a", epoch: 1, renewals: 1 });
 
       // Statement-time refusals by the transition guard (AQ040), for the runtime role AND the
-      // superuser (the guard is a trigger, not a privilege).
+      // superuser (the guard is a trigger, not a privilege). An acquisition that names the
+      // superuser's own login already fails the holder_login CHECK (migration 0011).
       const set = (s: string) => `UPDATE authority_lease SET ${s} WHERE game = 'aquadive'`;
       const hour = "expires_at = now() + interval '1 hour'";
       for (const [what, sql] of [
@@ -599,7 +634,10 @@ describePg("P8-9d-4 migration 0008: lease transitions and the acquisition audit"
         ],
       ] as const) {
         expect([what, await code(app, sql)]).toEqual([what, "AQ040"]);
-        expect([what, await code(admin, sql)]).toEqual([what, "AQ040"]);
+        expect([what, await code(admin, sql)]).toEqual([
+          what,
+          sql.includes("session_user") ? "23514" : "AQ040",
+        ]);
       }
       // An audit row does not make an unapproved transition legal: refused at the statement.
       expect(await txTrace(app, [acquireSql("g-b", "epoch + 2"), auditSql("g-b", 3)])).toEqual([
@@ -658,7 +696,11 @@ describePg("P8-9d-4 migration 0008: lease transitions and the acquisition audit"
           [...statements.map(() => "ok"), "AQ041"],
         ]);
       }
-      expect(await txTrace(admin, [acquireSql("g-b")])).toEqual(["ok", "AQ041"]);
+      // A superuser is no Authority slot: neither under its own login nor claiming a slot's.
+      expect(await txTrace(admin, [acquireSql("g-b")])).toEqual(["23514"]);
+      expect(
+        await txTrace(admin, [acquireSql("g-b").replace("session_user", `'${ROLES.app}'`)]),
+      ).toEqual(["AQ040"]);
       // An audit row for an epoch that is not the current one never gets written (fence, AQ001).
       expect(await txTrace(app, [acquireSql("g-b"), auditSql("g-b", 3)])).toEqual(["ok", "AQ001"]);
       expect(await row()).toEqual(held);
@@ -893,22 +935,18 @@ describePg("P8-7 authority lease and fencing (real PostgreSQL)", () => {
     const a = keeper("trig-a", { autoRenew: false }); // must lapse
     expect(await a.tryAcquire()).toBe(true);
     const old = a.epoch! - 1n;
-    const err = await probe
-      .query(
+    // As the holder's own login, so that only the epoch (then only the expiry) can refuse.
+    const app = db.rolePool("app", { max: 1 });
+    const rogue = (pool: Pool, epoch: bigint) =>
+      sqlCode(
+        pool,
         "INSERT INTO audit_log (actor, write_epoch, action) VALUES ('rogue', $1, 'test.rogue')",
-        [(old > 0n ? old : 999n).toString()],
-      )
-      .catch((e: unknown) => e);
-    expect(sqlState(err)).toBe("AQ001");
+        [epoch.toString()],
+      );
+    expect(await rogue(app, old > 0n ? old : 999n)).toBe("AQ001");
     // And with the current epoch but an EXPIRED lease.
     await waitExpired();
-    const err2 = await probe
-      .query(
-        "INSERT INTO audit_log (actor, write_epoch, action) VALUES ('rogue', $1, 'test.rogue')",
-        [a.epoch!.toString()],
-      )
-      .catch((e: unknown) => e);
-    expect(sqlState(err2)).toBe("AQ001");
+    expect(await rogue(app, a.epoch!)).toBe("AQ001");
     a.close();
   });
 

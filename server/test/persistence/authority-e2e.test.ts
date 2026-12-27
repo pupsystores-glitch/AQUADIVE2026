@@ -15,9 +15,11 @@
 //      is interrupted (at most one admitted, never-opened round is withdrawn as `not-opened`), the
 //      lease is RELEASED and standby D takes over at once (no TTL wait) with nothing to recover;
 //      every epoch-3 write precedes D's acquisition (no overlap).
-// Every harness connects as the least-privilege runtime role aquadive_app (a superuser is refused).
+// Every harness connects as a least-privilege Authority login (a superuser is refused): A and C as slot
+// a (aquadive_app), B and D as slot b (aquadive_app_b), so each takeover above also changes the login
+// the lease is bound to (P8-9 Holder-Binding, migration 0011).
 //
-// Startup refusals (P8-9 O-9, D-O9-4 and D-O9-3), twice: with a FAKE `pg` driver under the REAL compiled
+// Startup refusals (P8-9 O-9, D-O9-4 and D-O9-3; Holder-Binding HB-2), twice: with a FAKE `pg` driver under the REAL compiled
 // harness (runs without PostgreSQL: order and cleanup only, NOT database evidence), and on
 // PostgreSQL (lease row and migrations unchanged).
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -39,6 +41,7 @@ import {
   ADVISORY_ALLOWED,
   ADVISORY_CHECK_SQL,
   ADVISORY_FUNCTIONS,
+  AUTHORITY_SLOTS_SQL,
   CLUSTER_ISOLATION_SQL,
   ISOLATION_CHECK_SQL,
   prepareSchema,
@@ -170,10 +173,14 @@ describePg(
   () => {
     it("one authority; pause → takeover without stale publication; kill → recovery", async () => {
       // ---- A authority, B standby ------------------------------------------------------------
+      const slotB = {
+        args: ["--slot", "b"],
+        env: { AQUADIVE_DATABASE_URL: db.roleUrl("appB") },
+      };
       const A = start("A", "vectors-A");
       const readyA = await A.next((l) => l.ready, 90_000);
       expect(readyA).toMatchObject({ role: "authority", epoch: "1", recovery: { interrupted: 0 } });
-      const B = start("B");
+      const B = start("B", "random", slotB);
       const standbyB = await B.next((l) => l.standby);
       // docs/09 §23.4: the standby is healthy but not the authority.
       expect(await getJson(standbyB.port, "/health/ready")).toEqual([200, { status: "standby" }]);
@@ -328,7 +335,7 @@ describePg(
       expect(kinds.map((k) => k.t)).toEqual(["released", "observed-stale", "observed-stale"]);
 
       // ---- 4. Planned drain of C; D takes over at once ---------------------------------------
-      const D = start("D");
+      const D = start("D", "random", slotB);
       const standbyD = await D.next((l) => l.standby);
       await until(
         async () => {
@@ -402,6 +409,17 @@ describePg(
         "SELECT detail ->> 'takeover' AS t FROM audit_log WHERE action = 'authority.acquired' AND write_epoch = 4",
       );
       expect(acquiredD[0].t).toBe("released");
+      // Every audit row carries the login of its epoch's holder, stamped by the database.
+      const logins = await rows(
+        `SELECT write_epoch::text AS e, array_agg(DISTINCT db_login) AS logins FROM audit_log
+          GROUP BY write_epoch ORDER BY write_epoch`,
+      );
+      expect(logins).toEqual([
+        { e: "1", logins: [ROLES.app] },
+        { e: "2", logins: [ROLES.appB] },
+        { e: "3", logins: [ROLES.app] },
+        { e: "4", logins: [ROLES.appB] },
+      ]);
       expect(standbyD.port).toBeGreaterThan(0);
 
       D.proc.stdin!.end();
@@ -450,6 +468,7 @@ net.Server.prototype.listen = function (...args) {
 const nameOf = (text) =>
   text === plan.advisorySql ? "advisory"
   : text === plan.isolationSql ? "isolation"
+  : text === plan.slotsSql ? "slots"
   : text.includes("AS schema_create") ? "role"
   : text.includes("has_table_privilege") ? "tables"
   : text.startsWith("SELECT version, sha256 FROM schema_migrations") ? "migrations"
@@ -515,6 +534,17 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
   };
   const CLOSED = { ...OPEN, public_connect: false, reachable: false };
   const plain = { role: ROLES.app, elevated: false, owns: 0, schema_create: false };
+  const slotRow = (role: string, patch: Record<string, unknown> = {}) => ({
+    role,
+    login: true,
+    inherits: false,
+    elevated: false,
+    memberships: "0",
+    owned: "0",
+    grant_options: "0",
+    privileges: "CONNECT database\nUPDATE public.authority_lease.holder_login",
+    ...patch,
+  });
   const GOOD: Record<string, unknown> = {
     role: [{ ...plain, db_create: false }],
     tables: [],
@@ -522,11 +552,12 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     "aquadive-migrate advisory": catalog(ROLES.migrator),
     isolation: [HOME, CLOSED],
     migrations: files,
+    slots: [slotRow(ROLES.app), slotRow(ROLES.appB)],
   };
   const failing = (code?: string) => ({ error: { message: `driver ${SECRET}`, code } });
   let runs = 0;
 
-  function run(answers: Record<string, unknown>, args: string[] = []) {
+  function run(answers: Record<string, unknown>, args: string[] = [], login: string = ROLES.app) {
     const modules = join(tmp, "fake-modules");
     mkdirSync(join(modules, "pg"), { recursive: true });
     writeFileSync(join(modules, "pg", "index.js"), FAKE_PG);
@@ -535,12 +566,13 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       args,
       env: {
         NODE_PATH: [modules, join(SERVER, "node_modules")].join(delimiter),
-        AQUADIVE_DATABASE_URL: url(ROLES.app),
+        AQUADIVE_DATABASE_URL: url(login),
         AQUADIVE_MIGRATION_DATABASE_URL: url(ROLES.migrator),
         AQD_FAKE_PG: JSON.stringify({
           log,
           advisorySql: ADVISORY_CHECK_SQL,
           isolationSql: ISOLATION_CHECK_SQL,
+          slotsSql: AUTHORITY_SLOTS_SQL,
           answers: { ...GOOD, ...answers },
         }),
       },
@@ -552,10 +584,11 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
   const LEAST = ["aquadive-data role", "aquadive-data tables"];
   const ADVISORY = ["aquadive-lease advisory", "aquadive-data advisory"];
   const ISOLATION = ["aquadive-lease isolation", "aquadive-data isolation"];
-  const CHECKS = [...LEAST, ...ADVISORY, ...ISOLATION, "aquadive-data migrations"];
+  const TO_MIGRATIONS = [...LEAST, ...ADVISORY, ...ISOLATION, "aquadive-data migrations"];
+  const CHECKS = [...TO_MIGRATIONS, "aquadive-data slots"];
   const ENDED = ["aquadive-lease end", "aquadive-data end"];
 
-  it("checks the role, both pools' advisory privileges and database isolation, and the migrations; only then listens, probes and asks for the lease", async () => {
+  it("checks the role, both pools' advisory privileges and database isolation, the migrations and both login slots; only then listens, probes and asks for the lease", async () => {
     const { harness, events } = run({});
     await harness.next((l) => l.standby, 15_000);
     await waitFor(
@@ -565,8 +598,8 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     harness.proc.kill();
     await harness.exited;
     const seen = events();
-    expect(seen.slice(0, 9)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
-    expect(seen.slice(9).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
+    expect(seen.slice(0, 10)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
+    expect(seen.slice(10).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
   }, 40_000);
 
   it("--migrate 1: the migrator is verified on the migration pool before migrate() opens a transaction", async () => {
@@ -665,18 +698,42 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       "a database that is behind",
       { migrations: files.slice(0, -1) },
       { stage: "migrations", detail: "behind" },
-      CHECKS,
+      TO_MIGRATIONS,
     ],
     [
       "a changed migration",
       { migrations: files.map((f) => ({ ...f, sha256: "0".repeat(64) })) },
       { stage: "migrations", detail: "changed" },
-      CHECKS,
+      TO_MIGRATIONS,
     ],
     [
       "a database that was never migrated",
       { migrations: failing("42P01") },
       { stage: "migrations", detail: "missing" },
+      TO_MIGRATIONS,
+    ],
+    [
+      "login slots with different privileges",
+      { slots: [slotRow(ROLES.app), slotRow(ROLES.appB, { privileges: "CONNECT database" })] },
+      { stage: "role", detail: "slot-privileges" },
+      CHECKS,
+    ],
+    [
+      "a login slot that is missing",
+      { slots: [slotRow(ROLES.app)] },
+      { stage: "role", detail: "slot-inventory" },
+      CHECKS,
+    ],
+    [
+      "a login slot with a role membership",
+      { slots: [slotRow(ROLES.app), slotRow(ROLES.appB, { memberships: "1" })] },
+      { stage: "role", detail: "slot-roles" },
+      CHECKS,
+    ],
+    [
+      "a failing slot check",
+      { slots: failing("57014") },
+      { stage: "database", detail: "57014" },
       CHECKS,
     ],
   ])(
@@ -689,6 +746,26 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     },
     30_000,
   );
+
+  it("--slot b expects aquadive_app_b, and only it; any other value is refused before connecting", async () => {
+    const asB = {
+      role: [{ ...plain, role: ROLES.appB, db_create: false }],
+      advisory: catalog(ROLES.appB),
+    };
+    const b = run(asB, ["--slot", "b"], ROLES.appB);
+    await b.harness.next((l) => l.standby, 15_000);
+    b.harness.proc.kill();
+    await b.harness.exited;
+    expect(b.events().slice(0, CHECKS.length)).toEqual(CHECKS);
+    // The other slot's login, in both directions.
+    for (const wrong of [run({}, ["--slot", "b"]), run(asB, [], ROLES.appB)]) {
+      expect(await refusalOf(wrong.harness)).toEqual({ stage: "role", detail: "unexpected-role" });
+      expect(wrong.events()).toEqual([...LEAST, ADVISORY[0]!, ...ENDED]);
+    }
+    const bad = run({}, ["--slot", "c"]);
+    expect(await bad.harness.exited).toBe(2);
+    expect(bad.events()).toEqual([]);
+  }, 60_000);
 
   it.each<[string, unknown, Line]>([
     [
@@ -904,12 +981,25 @@ describe("dev/pg-roles-dev.cjs --isolate 1 (FAKE pg driver: NOT database evidenc
 
   it("ordinary preparation never isolates; incomplete or mixed options are refused before connecting", () => {
     const passwords = Object.fromEntries(
-      Object.keys(ROLES).map((k) => [`AQUADIVE_${k.toUpperCase()}_DB_PASSWORD`, `${SECRET}-${k}`]),
+      Object.keys(ROLES).map((k) => [
+        `AQUADIVE_${k.replace(/[A-Z]/g, "_$&").toUpperCase()}_DB_PASSWORD`, // appB: APP_B
+        `${SECRET}-${k}`,
+      ]),
     );
     const r = run(["--database", "aquadive", "--create", "1"], {}, passwords);
     expect(r.status).toBe(0);
     expect(r.events).toContain("CREATE DATABASE aquadive ALLOW_CONNECTIONS false");
     expect(r.events.some((e) => /REVOKE CONNECT|^lock$/.test(e))).toBe(false);
+    // The two Authority slots with one password: refused, nothing sent (HB-2).
+    const same = run(
+      ["--database", "aquadive", "--create", "1"],
+      {},
+      {
+        ...passwords,
+        AQUADIVE_APP_B_DB_PASSWORD: `${SECRET}-app`,
+      },
+    );
+    expect([same.status, same.events]).toEqual([1, ["end"]]);
     for (const args of [
       ["--isolate", "1", "--database", "aquadive"],
       [...isolateArgs("x.json"), "--create", "1"],
@@ -981,7 +1071,7 @@ describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
     }
   }
 
-  it("refuses a wrong role, an unhardened database and one that is behind; the lease row and the audit log are unchanged", async () => {
+  it("refuses a wrong role or slot, an unhardened database, asymmetric slots and one that is behind; the lease row and the audit log are unchanged", async () => {
     const own = await freshDatabase();
     try {
       const owner = own.pool({ max: 1 });
@@ -1004,6 +1094,19 @@ describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
         });
         expect([role, await refusalOf(h)]).toEqual([role, { stage: "role", detail }]);
       }
+      const wrongSlot = start("wrong-slot", "random", {
+        args: ["--slot", "b"],
+        env: app,
+      });
+      expect(await refusalOf(wrongSlot)).toEqual({ stage: "role", detail: "unexpected-role" });
+
+      // The other slot lost one grant: this slot refuses too (HB-2).
+      await owner.query(`REVOKE INSERT ON audit_log FROM ${ROLES.appB}`);
+      expect(await refusalOf(start("asymmetric", "random", { env: app }))).toEqual({
+        stage: "role",
+        detail: "slot-privileges",
+      });
+      await owner.query(`GRANT INSERT ON audit_log TO ${ROLES.appB}`);
 
       // PostgreSQL's default, and a database hardened under the former policy (app keeps the lock).
       const former = `GRANT EXECUTE ON FUNCTION pg_catalog.${ADVISORY_ALLOWED.signature} TO ${ROLES.app}`;

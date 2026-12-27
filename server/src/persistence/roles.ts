@@ -1,15 +1,20 @@
 // Least-privilege PostgreSQL roles (P8-7 hardening, OD-18.9). PLAY MONEY ONLY; LOCAL DEVELOPMENT.
 //
 // Administrator steps (a SUPERUSER, never the Authority):
-//   bootstrapRoles   creates or updates the five login roles, cluster-wide, with passwords the
+//   bootstrapRoles   creates or updates the six login roles, cluster-wide, with passwords the
 //                    operator supplies (never generated, printed or logged here);
-//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the five roles only;
+//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the six roles only;
 //   prepareSchema    per database, connected to it: the public schema, and the advisory-lock
 //                    function privileges (O-9, Option B);
-//   isolateCluster   per cluster, only on explicit request: the five roles can connect to the
+//   isolateCluster   per cluster, only on explicit request: the six roles can connect to the
 //                    designated database only (O-9, D-O9-3, at the end of this file).
-// Migrations 0003 (migrator, app, reader) and 0009 (identity, auditor) then grant the table
-// privileges (as the schema owner).
+// Migrations 0003 (migrator, app, reader), 0009 (identity, auditor) and 0011 (app_b) then grant the
+// table privileges (as the schema owner).
+//
+// P8-9 Holder-Binding (migration 0011, HB-2): the Authority has two login slots, aquadive_app and
+// aquadive_app_b, with separate passwords and identical privileges (`AUTHORITY_SLOTS`,
+// `verifyAuthoritySlots` at the end of this file). The database binds the lease to the slot that
+// acquired it. A slot is a database login, not a process: see persistence/lease.ts.
 //
 // P8-9 Security & Roles (migration 0009, owner decisions D-1 … D-6): aquadive_identity (the
 // identity runtime's role since the identity runtime adoption, O-1 … O-5: see
@@ -37,6 +42,7 @@ import { PersistenceError } from "./db";
 export const ROLES = Object.freeze({
   migrator: "aquadive_migrator",
   app: "aquadive_app",
+  appB: "aquadive_app_b",
   reader: "aquadive_reader",
   identity: "aquadive_identity",
   auditor: "aquadive_auditor",
@@ -44,16 +50,22 @@ export const ROLES = Object.freeze({
 
 export type RoleKey = keyof typeof ROLES;
 
+/** The Authority's two login slots (HB-2): the role each slot connects as. */
+export const AUTHORITY_SLOTS = Object.freeze({ a: "app", b: "appB" } as const);
+
+const LOGIN_ROLES = Object.values(ROLES);
 const DB_NAME = /^[a-z][a-z0-9_]{0,62}$/;
 const MIN_PASSWORD = 16;
+const AUTHORITY_SETTINGS = [
+  "statement_timeout = '5s'",
+  "lock_timeout = '2s'",
+  "idle_in_transaction_session_timeout = '2s'",
+] as const;
 /** Session limits stored on the roles themselves (defence in depth behind db.ts's pool limits). */
 const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freeze({
   migrator: ["statement_timeout = '60s'", "lock_timeout = '10s'"],
-  app: [
-    "statement_timeout = '5s'",
-    "lock_timeout = '2s'",
-    "idle_in_transaction_session_timeout = '2s'",
-  ],
+  app: AUTHORITY_SETTINGS,
+  appB: AUTHORITY_SETTINGS,
   reader: ["statement_timeout = '5s'", "default_transaction_read_only = on"],
   // As the runtime role (identity-store.ts was qualified under these limits).
   identity: [
@@ -73,6 +85,7 @@ const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freez
 export const CONNECTION_LIMIT: Readonly<Record<RoleKey, number>> = Object.freeze({
   migrator: 4,
   app: 32,
+  appB: 32,
   reader: 16,
   identity: 16,
   auditor: 2,
@@ -81,9 +94,11 @@ export const CONNECTION_LIMIT: Readonly<Record<RoleKey, number>> = Object.freeze
 type Admin = Pick<Client, "query" | "escapeLiteral">;
 
 /**
- * Creates or updates the five login roles (idempotent; concurrent runs converge). Each role is
+ * Creates or updates the six login roles (idempotent; concurrent runs converge). Each role is
  * NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT with a connection limit.
  * The administrator must be a superuser (D-6, see the file comment): otherwise nothing is changed.
+ * The two Authority slots must have different passwords (HB-2). Running it again with a new password
+ * rotates that role's credential; sessions that are already open keep running.
  */
 export async function bootstrapRoles(
   admin: Admin,
@@ -99,6 +114,12 @@ export async function bootstrapRoles(
     if (typeof pw !== "string" || pw.length < MIN_PASSWORD || /[\0]/.test(pw)) {
       throw new PersistenceError("invalid-password", `password for ${ROLES[key]} too short`);
     }
+  }
+  if (passwords.app === passwords.appB) {
+    throw new PersistenceError(
+      "invalid-password",
+      `${ROLES.app} and ${ROLES.appB} need separate passwords`,
+    );
   }
   // One transaction under an advisory lock: concurrent bootstraps serialize (PostgreSQL refuses
   // concurrent ALTER ROLE of one role), and a failure changes nothing.
@@ -130,23 +151,21 @@ export async function bootstrapRoles(
 
 /**
  * Per database (run by the administrator, connected to any database of the cluster): the migrator
- * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the five roles get
+ * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the six roles get
  * CONNECT (and nothing else: no CREATE, no TEMPORARY). `dbName` is checked against a strict pattern (it is an identifier in DDL).
  */
 export async function prepareDatabase(admin: Admin, dbName: string): Promise<void> {
   if (!DB_NAME.test(dbName)) throw new PersistenceError("invalid-database-name");
   await admin.query(`ALTER DATABASE ${dbName} OWNER TO ${ROLES.migrator}`);
   await admin.query(`REVOKE ALL ON DATABASE ${dbName} FROM PUBLIC`);
-  await admin.query(
-    `GRANT CONNECT ON DATABASE ${dbName} TO ${ROLES.migrator}, ${ROLES.app}, ${ROLES.reader}, ${ROLES.identity}, ${ROLES.auditor}`,
-  );
+  await admin.query(`GRANT CONNECT ON DATABASE ${dbName} TO ${LOGIN_ROLES.join(", ")}`);
 }
 
 // ── Advisory-lock function privileges (P8-9 O-9, Option B: owner decisions D-O9-1 … D-O9-5) ──────
 //
 // PostgreSQL lets every role execute the built-in advisory-lock functions. prepareSchema removes
-// that in the database it is connected to: PUBLIC and the five roles lose EXECUTE on all of them,
-// and only the migrator (migration lock) gets back pg_advisory_xact_lock(bigint). The app needs none
+// that in the database it is connected to: PUBLIC and the six roles lose EXECUTE on all of them,
+// and only the migrator (migration lock) gets back pg_advisory_xact_lock(bigint). The Authority needs none
 // since the ledger serializes on account rows (Option C). PARTIAL mitigation: the migrator can still
 // block a computable key, filling the cluster-wide lock table by other means is not prevented, and
 // other databases are not covered. O-9 stays open.
@@ -168,14 +187,13 @@ export const ADVISORY_FUNCTIONS: readonly string[] = Object.freeze([
   "pg_advisory_unlock_all()",
 ]);
 
-/** The one advisory function any of the five roles keeps, and the roles that keep it. */
+/** The one advisory function any of the six roles keeps, and the roles that keep it. */
 export const ADVISORY_ALLOWED = Object.freeze({
   signature: "pg_advisory_xact_lock(bigint)",
   roles: Object.freeze([ROLES.migrator]),
 });
 
 const sqlList = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ");
-const FIVE_ROLES = Object.values(ROLES);
 /** pg_proc rows of pg_catalog that carry an advisory-lock name, with their signature. */
 const ADVISORY_PROCS = `SELECT p.oid, p.prolang,
          (p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')') COLLATE "C" AS signature
@@ -219,7 +237,7 @@ BEGIN
 
   REVOKE ALL ON FUNCTION
     ${ADVISORY_FUNCTIONS.map((f) => `pg_catalog.${f}`).join(",\n    ")}
-    FROM PUBLIC, ${FIVE_ROLES.join(", ")};
+    FROM PUBLIC, ${LOGIN_ROLES.join(", ")};
   GRANT EXECUTE ON FUNCTION pg_catalog.${ADVISORY_ALLOWED.signature}
     TO ${ADVISORY_ALLOWED.roles.join(", ")};
 
@@ -231,7 +249,7 @@ BEGIN
       FROM pg_catalog.pg_roles login
       JOIN pg_catalog.pg_roles held ON pg_catalog.pg_has_role(login.oid, held.oid, 'MEMBER')
      CROSS JOIN (${ADVISORY_PROCS}) a
-     WHERE login.rolname IN (${sqlList(FIVE_ROLES)})
+     WHERE login.rolname IN (${sqlList(LOGIN_ROLES)})
        AND (pg_catalog.has_function_privilege(held.oid, a.oid, 'EXECUTE WITH GRANT OPTION')
             OR (pg_catalog.has_function_privilege(held.oid, a.oid, 'EXECUTE')
                 AND NOT (login.rolname IN (${sqlList(ADVISORY_ALLOWED.roles)})
@@ -624,7 +642,7 @@ export async function verifyIdentityPrivileges(db: CatalogQueryable): Promise<vo
 
 // ── Startup check of the advisory-lock hardening (P8-9 O-9, D-O9-4) ───────────────────────────────
 //
-// `verifyAdvisoryPrivileges` checks, read-only, that the connection is the expected one of the five
+// `verifyAdvisoryPrivileges` checks, read-only, that the connection is the expected one of the six
 // roles and that the database it is connected to is hardened exactly as ADVISORY_HARDENING_SQL
 // leaves it. Exact in both directions: a missing grant refuses as well. In this order:
 //   session_user = current_user = the role                                  → unexpected-role
@@ -714,9 +732,9 @@ export async function verifyAdvisoryPrivileges(db: CatalogQueryable, key: RoleKe
 
 // ── Database isolation (P8-9 O-9, D-O9-3) ─────────────────────────────────────────────────────────
 //
-// PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the five roles exist in the
+// PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the six roles exist in the
 // whole cluster. AQUADIVE therefore needs a DEDICATED cluster with ONE designated application
-// database in operation, where the five roles can connect to nothing else.
+// database in operation, where the six roles can connect to nothing else.
 //
 // A database is MANAGED if the migrator owns it, it is not a template and PUBLIC cannot connect.
 //   verifyDatabaseIsolation   read-only startup check, by the runtime role itself: the connected
@@ -834,9 +852,9 @@ export type ClusterIsolationFailure =
   | "isolation-unexpected-database"
   /** A database the operator named does not exist. */
   | "isolation-missing-database"
-  /** Another non-superuser login exists, or one of the five is missing, elevated or linked. */
+  /** Another non-superuser login exists, or one of the six is missing, elevated or linked. */
   | "isolation-login-roles"
-  /** One of the five roles has a session outside the designated database. */
+  /** One of the six roles has a session outside the designated database. */
   | "isolation-sessions"
   | "isolation-inventory"
   /** The resulting effective privileges are not exactly the policy. */
@@ -867,14 +885,14 @@ export interface IsolationRecord {
 export interface IsolationResult {
   readonly record: IsolationRecord;
   /**
-   * Sessions of the five roles outside the designated database, seen AFTER the commit: they were
+   * Sessions of the six roles outside the designated database, seen AFTER the commit: they were
    * opened while the change was in progress and keep their access until they end. null: unknown.
    */
   readonly lateSessions: number | null;
 }
 
 const BUILT_IN_DATABASES: readonly string[] = ["postgres", "template0", "template1"];
-const ROLE_LIST = sqlList(FIVE_ROLES);
+const ROLE_LIST = sqlList(LOGIN_ROLES);
 
 /** isolateCluster's queries. $1, where used, is the designated database's name. */
 export const CLUSTER_ISOLATION_SQL = Object.freeze({
@@ -896,7 +914,7 @@ export const CLUSTER_ISOLATION_SQL = Object.freeze({
          WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships
   FROM pg_catalog.pg_roles r
  WHERE r.rolname IN (${ROLE_LIST}) OR (r.rolcanlogin AND NOT r.rolsuper)`,
-  /** Direct CONNECT entries of PUBLIC and the five roles (defaults expanded). */
+  /** Direct CONNECT entries of PUBLIC and the six roles (defaults expanded). */
   grants: `SELECT d.oid::text AS database_id, a.grantee = 0::oid AS is_public, g.rolname::text AS grantee,
        a.is_grantable AS grantable
   FROM pg_catalog.pg_database d
@@ -919,7 +937,7 @@ type IsolationAdmin = Pick<Client, "query">;
 const isInventory = (rows: readonly Row[] | null, valid: (row: Row) => boolean): rows is Row[] =>
   rows !== null && rows.length > 0 && rows.every(valid);
 
-/** Sessions of the five roles outside the designated database, per role. */
+/** Sessions of the six roles outside the designated database, per role. */
 async function conflictingSessions(
   admin: IsolationAdmin,
   designated: string,
@@ -936,7 +954,7 @@ async function conflictingSessions(
 }
 
 /**
- * Removes CONNECT from PUBLIC and the five roles on every database but `designated` and template0
+ * Removes CONNECT from PUBLIC and the six roles on every database but `designated` and template0
  * (which allows no connections and is left alone). An explicit administrator action on a dedicated
  * cluster, in one transaction: any refusal or failure rolls everything back. `alsoIsolate` names
  * the databases, beyond the built-in ones, that the operator expects to exist. `onRecord` gets the
@@ -1015,11 +1033,11 @@ export async function isolateCluster(
       plain.length !== logins.length ||
       !sameEntries(
         logins.map((r) => String(r.name)),
-        FIVE_ROLES,
+        LOGIN_ROLES,
       )
     ) {
       throw new ClusterIsolationError("isolation-login-roles", {
-        unexpected: logins.filter((r) => !(FIVE_ROLES as unknown[]).includes(r.name)).length,
+        unexpected: logins.filter((r) => !(LOGIN_ROLES as unknown[]).includes(r.name)).length,
       });
     }
 
@@ -1041,7 +1059,7 @@ export async function isolateCluster(
             !isText(g.database_id) ||
             typeof g.is_public !== "boolean" ||
             typeof g.grantable !== "boolean" ||
-            (g.is_public === false && !(FIVE_ROLES as unknown[]).includes(g.grantee)),
+            (g.is_public === false && !(LOGIN_ROLES as unknown[]).includes(g.grantee)),
         )
       ) {
         throw new ClusterIsolationError("isolation-inventory");
@@ -1064,7 +1082,7 @@ export async function isolateCluster(
     });
     for (const d of targets) {
       await admin.query(
-        `REVOKE CONNECT ON DATABASE ${d.name as string} FROM PUBLIC, ${FIVE_ROLES.join(", ")}`,
+        `REVOKE CONNECT ON DATABASE ${d.name as string} FROM PUBLIC, ${LOGIN_ROLES.join(", ")}`,
       );
     }
 
@@ -1077,7 +1095,7 @@ export async function isolateCluster(
       reach.some((r) => typeof r.reachable !== "boolean") ||
       !sameEntries(
         reach.map((r) => pair(r.role, r.database_id)),
-        FIVE_ROLES.flatMap((role) => databases.map((d) => pair(role, d.database_id))),
+        LOGIN_ROLES.flatMap((role) => databases.map((d) => pair(role, d.database_id))),
       )
     ) {
       throw new ClusterIsolationError("isolation-inventory");
@@ -1085,7 +1103,7 @@ export async function isolateCluster(
     const reachable = (d: Row) =>
       reach.filter((r) => r.database_id === d.database_id && r.reachable === true).length;
     if (
-      reachable(home) !== FIVE_ROLES.length ||
+      reachable(home) !== LOGIN_ROLES.length ||
       targets.some((d) => reachable(d) > 0 || after(d).length > 0) ||
       databases.some((d) => d.name === "template0" && d.connectable !== false)
     ) {
@@ -1104,4 +1122,108 @@ export async function isolateCluster(
     record,
     lateSessions: late && Object.values(late).reduce((sum, n) => sum + n, 0),
   });
+}
+
+// ── The Authority's login slots (P8-9 Holder-Binding, HB-2) ───────────────────────────────────────
+//
+// `verifyAuthoritySlots` checks, read-only, as either slot, on a database migrated through 0011, that
+// the two slots are still configured alike (migration 0011 checked the exact privileges once, when
+// it was applied). In this order:
+//   both roles exist, each once, and every value is known                  → slot-inventory
+//   both LOGIN, NOINHERIT, not elevated, without any role membership, owning nothing
+//                                                                          → slot-roles
+//   the same direct grants on this database, its schemas, relations, columns and functions, none
+//   with a grant option, with the holder-binding grant among them          → slot-privileges
+// It cannot see passwords: separate credentials are enforced by `bootstrapRoles` only. A privilege
+// added to BOTH slots passes here (`assertLeastPrivilege` refuses the dangerous ones). A failing
+// query is rethrown unchanged.
+
+/** The fixed, value-free reasons `verifyAuthoritySlots` refuses a start. */
+export type AuthoritySlotFailure = "slot-inventory" | "slot-roles" | "slot-privileges";
+
+export class AuthoritySlotError extends Error {
+  constructor(readonly detail: AuthoritySlotFailure) {
+    super(`authority login slots refused: ${detail}`);
+    this.name = "AuthoritySlotError";
+  }
+}
+
+const SLOT_ROLES = Object.values(AUTHORITY_SLOTS).map((key) => ROLES[key]);
+/** Migration 0011's grant that lets a slot bind the lease to itself. */
+const HOLDER_BINDING_GRANT = "UPDATE public.authority_lease.holder_login";
+
+/** One row per slot; `privileges` lists its direct grants, one per line, in a fixed order. */
+export const AUTHORITY_SLOTS_SQL = `WITH acl AS (
+  SELECT a.grantee, a.is_grantable, a.privilege_type || ' database' AS entry
+    FROM pg_catalog.pg_database d CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) a
+   WHERE d.datname = pg_catalog.current_database()
+  UNION ALL
+  SELECT a.grantee, a.is_grantable, a.privilege_type || ' ' || n.nspname
+    FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+  UNION ALL
+  SELECT a.grantee, a.is_grantable, a.privilege_type || ' ' || n.nspname || '.' || c.relname
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+  UNION ALL
+  SELECT a.grantee, a.is_grantable,
+         a.privilege_type || ' ' || n.nspname || '.' || c.relname || '.' || t.attname
+    FROM pg_catalog.pg_attribute t JOIN pg_catalog.pg_class c ON c.oid = t.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   CROSS JOIN LATERAL pg_catalog.aclexplode(t.attacl) a
+  UNION ALL
+  SELECT a.grantee, a.is_grantable, a.privilege_type || ' ' || n.nspname || '.' || p.proname
+         || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')'
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+   CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a
+)
+SELECT r.rolname::text AS role, r.rolcanlogin AS login, r.rolinherit AS inherits,
+       r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls AS elevated,
+       (SELECT count(*) FROM pg_catalog.pg_auth_members m
+         WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships,
+       (SELECT count(*) FROM pg_catalog.pg_shdepend d
+         WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = r.oid
+           AND d.deptype = 'o')::text AS owned,
+       (SELECT count(*) FROM acl WHERE acl.grantee = r.oid AND acl.is_grantable)::text AS grant_options,
+       (SELECT coalesce(pg_catalog.string_agg(acl.entry, E'\\n' ORDER BY acl.entry COLLATE "C"), '')
+          FROM acl WHERE acl.grantee = r.oid) AS privileges
+  FROM pg_catalog.pg_roles r
+ WHERE r.rolname IN (${sqlList(SLOT_ROLES)})`;
+
+/** Refuses (AuthoritySlotError) unless both Authority slots are configured alike (see above). */
+export async function verifyAuthoritySlots(db: CatalogQueryable): Promise<void> {
+  const rows = rowsOf(await db.query(AUTHORITY_SLOTS_SQL));
+  if (
+    rows === null ||
+    !sameEntries(
+      rows.map((r) => String(r.role)),
+      SLOT_ROLES,
+    ) ||
+    rows.some(
+      (r) =>
+        [r.login, r.inherits, r.elevated].some((v) => typeof v !== "boolean") ||
+        ![r.memberships, r.owned, r.grant_options, r.privileges].every(isText),
+    )
+  ) {
+    throw new AuthoritySlotError("slot-inventory");
+  }
+  if (
+    rows.some(
+      (r) =>
+        r.login !== true ||
+        r.inherits !== false ||
+        r.elevated !== false ||
+        r.memberships !== "0" ||
+        r.owned !== "0",
+    )
+  ) {
+    throw new AuthoritySlotError("slot-roles");
+  }
+  const privileges = rows.map((r) => r.privileges as string);
+  if (
+    rows.some((r) => r.grant_options !== "0") ||
+    new Set(privileges).size !== 1 ||
+    !privileges[0]!.split("\n").includes(HOLDER_BINDING_GRANT)
+  ) {
+    throw new AuthoritySlotError("slot-privileges");
+  }
 }

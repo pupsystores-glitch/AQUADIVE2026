@@ -15,11 +15,12 @@
 //   - append() enforces the database constraints as a backstop (LedgerStoreError "rejected"):
 //     validatePosting(), entries in the plan's currency, a unique key, one terminal settlement per
 //     bet, a terminal only after a committed stake of the same player, currency, amount and round
-//     (migration 0006 R-4), an epoch on exactly the round-scoped kinds, and
-//     player balances in [0, MAX_MINOR]; commit re-checks key and terminal uniqueness and applies
-//     balance DELTAS to the committed rows (as `UPDATE … SET balance = balance + $delta` would);
-//   - the fence: a round-scoped append whose epoch is not `currentEpoch` answers `stale-epoch` and
-//     poisons the unit (PostgreSQL aborts the transaction on AQ001), so nothing in it commits;
+//     (migration 0006 R-4), an epoch on every new transaction, and player balances in
+//     [0, MAX_MINOR]; commit re-checks key and terminal uniqueness and applies balance DELTAS to
+//     the committed rows (as `UPDATE … SET balance = balance + $delta` would);
+//   - the fence: an append (a grant included) whose epoch is not `currentEpoch` answers
+//     `stale-epoch` and poisons the unit (PostgreSQL aborts the transaction on AQ001), so nothing
+//     in it commits;
 //   - `seq` comes from a counter that is never rolled back, like a database sequence: aborted units
 //     leave gaps; committed seqs strictly increase.
 //
@@ -32,6 +33,7 @@
 //     "indeterminate-committed"    COMMIT sent, the unit DID commit, the answer is lost.
 //   failReads           playerAccount() throws LedgerStoreError "unavailable".
 //   snapshot()          a consistent copy of every committed transaction and player account.
+import { isAuthorityEpoch } from "../../src/ledger/keys";
 import { isBalance } from "../../src/ledger/money";
 import { playerDelta, validatePosting } from "../../src/ledger/posting";
 import type { LedgerSnapshot } from "../../src/ledger/reconcile";
@@ -141,11 +143,10 @@ class Unit {
       if (this.requireLock() !== playerKey(plan.playerId, plan.currency)) {
         throw reject(`${plan.key}: the locked account is not the transaction's`);
       }
-      const roundScoped = plan.kind !== "grant";
-      if (roundScoped !== (plan.authorityEpoch !== null)) {
-        throw reject(`${plan.key}: epoch must be set exactly on round-scoped kinds`);
+      if (!isAuthorityEpoch(plan.authorityEpoch)) {
+        throw reject(`${plan.key}: a new transaction needs its authority epoch`);
       }
-      if (plan.authorityEpoch !== null && plan.authorityEpoch !== this.store.currentEpoch) {
+      if (plan.authorityEpoch !== this.store.currentEpoch) {
         this.poisoned = true;
         return { status: "stale-epoch" };
       }

@@ -107,7 +107,8 @@ function fieldsValid(tx: LedgerTransaction): boolean {
     return (
       tx.betId === null &&
       tx.roundNumber === null &&
-      tx.authorityEpoch === null &&
+      // null: a grant from before migration 0011 (unattributed). A new one carries its epoch.
+      (tx.authorityEpoch === null || isAuthorityEpoch(tx.authorityEpoch)) &&
       tx.stakeMinor === null
     );
   }

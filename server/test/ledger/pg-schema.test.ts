@@ -1,8 +1,9 @@
 // P8-9b Stage A, Group B: migration 0006 on a REAL PostgreSQL (AQUADIVE_PG_TEST_URL, a disposable
 // loopback test cluster; skipped, never passed, without it). Every case writes raw SQL around the
-// store, as the table owner (superuser) or as the runtime role, to prove that the DATABASE refuses
-// each violation by itself: constraints, guards (AQ030), commit-time checks (AQ031), append-only
-// (AQ002), the authority fence (AQ001) and least privilege (42501).
+// store, as a superuser or as the runtime role, to prove that the DATABASE refuses each violation by
+// itself: constraints, guards (AQ030), commit-time checks (AQ031), append-only (AQ002), the
+// authority fence (AQ001; a grant without an epoch AQ042) and least privilege (42501). Since migration 0011 only the
+// lease holder's login passes the fences, so the ledger units run as aquadive_app (`asApp`).
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -20,7 +21,8 @@ import {
 } from "../helpers/pg-ledger";
 import { describePg, MIGRATIONS } from "../helpers/pg";
 
-const SEQ = "currval(pg_get_serial_sequence('ledger_transactions', 'seq'))";
+/** The unit's own transaction row: nothing else writes meanwhile (the app may not read sequences). */
+const SEQ = "(SELECT max(seq) FROM ledger_transactions)";
 const ZERO_DIGEST = "0".repeat(64);
 
 const acct = (owner: string, player?: string, currency = AQC) =>
@@ -57,9 +59,16 @@ const project = (p: string, delta: string | bigint, seq = SEQ) =>
   `UPDATE ledger_accounts SET balance_minor = balance_minor + (${String(delta)}), ledger_seq = ${seq}
     WHERE owner_kind = 'player' AND player_id = '${p}' AND currency = '${AQC}'`;
 
-const grant = (p: string, a: bigint) => [
+const grant = (p: string, a: bigint, epoch: bigint | null = 1n) => [
   openAccount(p),
-  txSql({ key: `grant:${p}:initial`, kind: "grant", player: p, amount: a, count: 2 }),
+  txSql({
+    key: `grant:${p}:initial`,
+    kind: "grant",
+    player: p,
+    amount: a,
+    count: 2,
+    ...(epoch === null ? {} : { epoch }),
+  }),
   legSql(1, acct("issuance"), -a),
   legSql(2, acct("player", p), a),
   project(p, a),
@@ -93,10 +102,12 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     if (p === undefined) throw new Error("fixture players exhausted");
     return p;
   };
+  /** One transaction as the lease holder's login. */
+  const asApp = (statements: readonly string[]) => txCode(admin, statements, ROLES.app);
   /** A player with a committed grant of `a`. */
   const funded = async (a = 1_000n) => {
     const p = player();
-    expect(await txCode(admin, grant(p, a))).toBe("ok");
+    expect(await asApp(grant(p, a))).toBe("ok");
     return p;
   };
 
@@ -214,15 +225,10 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
       stake: 10n,
       count: 2,
     };
-    expect(await txCode(admin, [txSql({ ...base, key: `stake:${randomUUID()}` })])).toBe("23514");
-    expect(await txCode(admin, [txSql({ ...base, key: `cashout:${bet}` })])).toBe("23514");
+    expect(await asApp([txSql({ ...base, key: `stake:${randomUUID()}` })])).toBe("23514");
+    expect(await asApp([txSql({ ...base, key: `cashout:${bet}` })])).toBe("23514");
     expect(
-      await txCode(admin, [
-        txSql({ key: `grant:${p}:initial`, kind: "grant", player: p, amount: 5n, count: 2, bet }),
-      ]),
-    ).toBe("23514");
-    expect(
-      await txCode(admin, [
+      await asApp([
         txSql({
           key: `grant:${p}:initial`,
           kind: "grant",
@@ -230,18 +236,21 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
           amount: 5n,
           count: 2,
           epoch: 1n,
+          bet,
         }),
       ]),
     ).toBe("23514");
-    expect(await txCode(admin, [txSql({ ...base, amount: 0n, stake: 0n })])).toBe("23514");
+    // Only a grant's epoch may be NULL (0011's CHECK), and a new grant's may not (its trigger).
+    expect(await asApp([txSql({ ...base, epoch: undefined })])).toBe("23514");
+    expect(await asApp([txSql({ ...base, amount: 0n, stake: 0n })])).toBe("23514");
     // 10^18 fits a bigint but exceeds MAX_MINOR (10^18 − 1): the CHECK, not an overflow, refuses it.
     const over = "1000000000000000000";
-    expect(await txCode(admin, [txSql({ ...base, amount: over, stake: over })])).toBe("23514");
-    expect(await txCode(admin, [txSql({ ...base, amount: 11n })])).toBe("23514");
-    expect(await txCode(admin, [txSql({ ...base, count: 1 })])).toBe("23514");
-    expect(await txCode(admin, [...stake(p, bet, 10n, round)])).toBe("ok");
+    expect(await asApp([txSql({ ...base, amount: over, stake: over })])).toBe("23514");
+    expect(await asApp([txSql({ ...base, amount: 11n })])).toBe("23514");
+    expect(await asApp([txSql({ ...base, count: 1 })])).toBe("23514");
+    expect(await asApp([...stake(p, bet, 10n, round)])).toBe("ok");
     expect(
-      await txCode(admin, [
+      await asApp([
         txSql({
           key: `cashout:${bet}`,
           kind: "cashout",
@@ -255,7 +264,7 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
         }),
       ]),
     ).toBe("23514");
-    expect(await txCode(admin, [txSql(base).replace(ZERO_DIGEST, "XYZ")])).toBe("23514");
+    expect(await asApp([txSql(base).replace(ZERO_DIGEST, "XYZ")])).toBe("23514");
   });
 
   it("entries: no zero leg, one leg per account, currency of the account and the transaction", async () => {
@@ -265,44 +274,38 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     const p = await funded();
     const bet = randomUUID();
     const head = stake(p, bet, 10n, round).slice(0, 1);
-    expect(await txCode(admin, [...head, legSql(1, acct("player", p), 0n)])).toBe("23514");
+    expect(await asApp([...head, legSql(1, acct("player", p), 0n)])).toBe("23514");
     expect(
-      await txCode(admin, [
-        ...head,
-        legSql(1, acct("escrow"), 10n),
-        legSql(2, acct("escrow"), -10n),
-      ]),
+      await asApp([...head, legSql(1, acct("escrow"), 10n), legSql(2, acct("escrow"), -10n)]),
     ).toBe("23505");
-    expect(
-      await txCode(admin, [...head, legSql(1, acct("escrow", undefined, "XQA"), 10n, "XQA")]),
-    ).toBe("23503");
-    expect(await txCode(admin, [...head, legSql(1, acct("escrow"), 10n, "XQA")])).toBe("23503");
+    expect(await asApp([...head, legSql(1, acct("escrow", undefined, "XQA"), 10n, "XQA")])).toBe(
+      "23503",
+    );
+    expect(await asApp([...head, legSql(1, acct("escrow"), 10n, "XQA")])).toBe("23503");
   });
 
   it("commit-time checks (AQ031): unbalanced, too few or no legs, legs added later, unprojected", async () => {
     const p = await funded();
     const s = (bet: string) => stake(p, bet, 10n, round);
     const [tx, l1, l2, proj] = s(randomUUID());
-    expect(await txCode(admin, [tx!, l1!, legSql(2, acct("escrow"), 11n), project(p, -10n)])).toBe(
-      "AQ031",
-    );
-    expect(await txCode(admin, [tx!, l1!, project(p, -10n)])).toBe("AQ031");
-    expect(await txCode(admin, [tx!])).toBe("AQ031");
-    expect(await txCode(admin, [tx!, l1!, l2!])).toBe("AQ031");
-    expect(await txCode(admin, [tx!, l1!, legSql(3, acct("escrow"), 10n), proj!])).toBe("AQ031");
+    expect(await asApp([tx!, l1!, legSql(2, acct("escrow"), 11n), project(p, -10n)])).toBe("AQ031");
+    expect(await asApp([tx!, l1!, project(p, -10n)])).toBe("AQ031");
+    expect(await asApp([tx!])).toBe("AQ031");
+    expect(await asApp([tx!, l1!, l2!])).toBe("AQ031");
+    expect(await asApp([tx!, l1!, legSql(3, acct("escrow"), 10n), proj!])).toBe("AQ031");
     // A balanced pair added to a COMMITTED transaction breaks its entry count.
     const bet = randomUUID();
-    expect(await txCode(admin, s(bet))).toBe("ok");
+    expect(await asApp(s(bet))).toBe("ok");
     const committed = `(SELECT seq FROM ledger_transactions WHERE idempotency_key = 'stake:${bet}')`;
     expect(
-      await txCode(admin, [
+      await asApp([
         legSql(3, acct("house"), 5n, AQC, committed),
         legSql(4, acct("issuance"), -5n, AQC, committed),
       ]),
     ).toBe("AQ031");
   });
 
-  it("guards (AQ030), even for the owner: settlements need their stake; projections follow entries", async () => {
+  it("guards (AQ030), projections even for the owner: settlements need their stake; projections follow entries", async () => {
     const p = await funded(1_000n);
     const bet = randomUUID();
     const loss = (b: string, stakeMinor: bigint, r = round, who = p) =>
@@ -317,13 +320,13 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
         stake: stakeMinor,
         count: 2,
       });
-    expect(await txCode(admin, [loss(bet, 10n)])).toBe("AQ030");
-    expect(await txCode(admin, stake(p, bet, 10n, round))).toBe("ok");
-    expect(await txCode(admin, [loss(bet, 11n)])).toBe("AQ030");
+    expect(await asApp([loss(bet, 10n)])).toBe("AQ030");
+    expect(await asApp(stake(p, bet, 10n, round))).toBe("ok");
+    expect(await asApp([loss(bet, 11n)])).toBe("AQ030");
     const other = await funded();
-    expect(await txCode(admin, [loss(bet, 10n, round, other)])).toBe("AQ030");
+    expect(await asApp([loss(bet, 10n, round, other)])).toBe("AQ030");
     const round2 = await addRound(admin, 1n);
-    expect(await txCode(admin, [loss(bet, 10n, round2)])).toBe("AQ030");
+    expect(await asApp([loss(bet, 10n, round2)])).toBe("AQ030");
     // Projection guards.
     const id = acct("player", p);
     expect(
@@ -345,36 +348,31 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
       ]),
     ).toBe("AQ030");
     const [tx, l1, l2] = stake(p, randomUUID(), 10n, round);
-    expect(await txCode(admin, [tx!, l1!, l2!, project(p, -11n)])).toBe("AQ030");
+    expect(await asApp([tx!, l1!, l2!, project(p, -11n)])).toBe("AQ030");
     // An entry below the account's ledger_seq: p's loss (no player leg) lies below p's next stake.
     const settled = randomUUID();
-    expect(await txCode(admin, stake(p, settled, 10n, round))).toBe("ok");
+    expect(await asApp(stake(p, settled, 10n, round))).toBe("ok");
     expect(
-      await txCode(admin, [
+      await asApp([
         loss(settled, 10n),
         legSql(1, acct("escrow"), -10n),
         legSql(2, acct("house"), 10n),
       ]),
     ).toBe("ok");
-    expect(await txCode(admin, stake(p, randomUUID(), 10n, round))).toBe("ok");
+    expect(await asApp(stake(p, randomUUID(), 10n, round))).toBe("ok");
     const lossSeq = `(SELECT seq FROM ledger_transactions WHERE idempotency_key = 'loss:${settled}')`;
-    expect(await txCode(admin, [legSql(3, acct("player", p), 1n, AQC, lossSeq)])).toBe("AQ030");
+    expect(await asApp([legSql(3, acct("player", p), 1n, AQC, lossSeq)])).toBe("AQ030");
     // A player leg of another player.
     const [tx2, , l22] = stake(p, randomUUID(), 10n, round);
     expect(
-      await txCode(admin, [
-        tx2!,
-        legSql(1, acct("player", other), -10n),
-        l22!,
-        project(other, -10n),
-      ]),
+      await asApp([tx2!, legSql(1, acct("player", other), -10n), l22!, project(other, -10n)]),
     ).toBe("AQ030");
     // A projection that skips an entry of the same unit.
     const b1 = randomUUID();
     const b2 = randomUUID();
     const [ta, la1, la2] = stake(p, b1, 5n, round);
     const [tb, lb1, lb2, pb] = stake(p, b2, 5n, round);
-    expect(await txCode(admin, [ta!, la1!, la2!, tb!, lb1!, lb2!, pb!])).toBe("AQ030");
+    expect(await asApp([ta!, la1!, la2!, tb!, lb1!, lb2!, pb!])).toBe("AQ030");
   });
 
   it("append-only (AQ002 for the owner, 42501 for the app); accounts are never deleted", async () => {
@@ -402,17 +400,38 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     }
   });
 
-  it("the authority fence (AQ001): stale or expired epochs, even bypassing the store; grants pass", async () => {
+  it("the authority fence (AQ001): stale or expired epochs, even bypassing the store, grants included; a grant without an epoch (AQ042)", async () => {
     const p = await funded();
-    expect(await txCode(admin, stake(p, randomUUID(), 1n, round, 2n))).toBe("AQ001");
+    expect(await asApp(stake(p, randomUUID(), 1n, round, 2n))).toBe("AQ001");
     await setLease(admin, 1n, true);
     try {
-      expect(await txCode(admin, stake(p, randomUUID(), 1n, round, 1n))).toBe("AQ001");
-      expect(await txCode(admin, grant(player(), 5n))).toBe("ok");
+      expect(await asApp(stake(p, randomUUID(), 1n, round, 1n))).toBe("AQ001");
+      expect(await asApp(grant(player(), 5n))).toBe("AQ001");
     } finally {
       await setLease(admin, 1n);
     }
-    expect(await txCode(admin, stake(p, randomUUID(), 1n, round, 1n))).toBe("ok");
+    expect(await asApp(stake(p, randomUUID(), 1n, round, 1n))).toBe("ok");
+    const latePlayer = player();
+    const late = grant(latePlayer, 5n);
+    for (const epoch of [2n, 0n, -1n]) {
+      expect(await asApp(grant(latePlayer, 5n, epoch))).toBe("AQ001");
+    }
+    // The live lease does not help another login: neither a superuser nor the other slot.
+    for (const other of [null, ROLES.appB]) {
+      expect(await txCode(admin, stake(p, randomUUID(), 1n, round, 1n), other)).toBe("AQ001");
+      expect(await txCode(admin, late, other)).toBe("AQ001");
+    }
+    // No epoch: refused for everyone, the holder's login and a superuser included.
+    for (const login of [ROLES.app, ROLES.appB, null]) {
+      expect(await txCode(admin, grant(latePlayer, 5n, null), login)).toBe("AQ042");
+    }
+    const left = await admin.query(
+      `SELECT (SELECT count(*) FROM ledger_accounts WHERE player_id = $1)::text AS accounts,
+              (SELECT count(*) FROM ledger_transactions WHERE player_id = $1)::text AS transactions`,
+      [latePlayer],
+    );
+    expect(left.rows).toEqual([{ accounts: "0", transactions: "0" }]);
+    expect(await asApp(late)).toBe("ok");
   });
 
   it("privileges: the runtime role's exact ledger grants; the reader and PUBLIC get nothing", async () => {

@@ -11,8 +11,8 @@
 //      the command names (`conflict`), and have no terminal settlement yet (`already-settled`).
 //      Balance: a debit may not exceed it (`insufficient-funds`); a credit may not take it above
 //      MAX_MINOR (`not-representable`).
-//   4. append the transaction; the store fences the authority epoch (`stale-epoch`) and projects
-//      the balance.
+//   4. append the transaction; the store fences the command's own authority epoch (`stale-epoch`)
+//      and projects the balance. The epoch is never read, replaced or refreshed here.
 //
 // A refusal appends nothing, so the unit commits nothing: every failed operation leaves the
 // ledger unchanged. Store failures become `unavailable` (indeterminate for the caller; see
@@ -125,38 +125,33 @@ export class InternalLedgerWallet implements WalletPort {
   constructor(private readonly store: LedgerStore) {}
 
   async grant(c: GrantCommand): Promise<GrantOutcome> {
-    const command: LedgerCommand = {
-      kind: "grant",
-      playerId: c.playerId,
-      currency: c.currency,
-      amountMinor: c.amountMinor,
-    };
+    // Read once: what is validated here is what is written, whatever happens to `c` meanwhile.
+    const { playerId, currency, amountMinor, authorityEpoch } = c;
+    const command: LedgerCommand = { kind: "grant", playerId, currency, amountMinor };
     const bad = commandFieldError(command);
     if (bad !== null) return invalid(bad);
+    if (!isAuthorityEpoch(authorityEpoch)) return invalid("epoch");
     const key = keyOf(command);
     const digest = digestOf(command);
     return this.run<GrantOutcome>(async (scope) => {
-      const account = await scope.lockPlayerAccount(c.playerId, c.currency);
+      const account = await scope.lockPlayerAccount(playerId, currency);
       const prior = await scope.findByKey(key);
       if (prior !== null) return replayOrConflict(prior, digest);
       const balance = account?.balanceMinor ?? 0n;
-      if (balance > MAX_MINOR - c.amountMinor) return NOT_REPRESENTABLE;
-      const result = await append(scope, {
+      if (balance > MAX_MINOR - amountMinor) return NOT_REPRESENTABLE;
+      return append(scope, {
         kind: "grant",
         key,
         digest,
-        playerId: c.playerId,
-        currency: c.currency,
+        playerId,
+        currency,
         betId: null,
         roundNumber: null,
-        authorityEpoch: null,
-        amountMinor: c.amountMinor,
+        authorityEpoch,
+        amountMinor,
         stakeMinor: null,
-        entries: grantEntries(c.playerId, c.currency, c.amountMinor),
+        entries: grantEntries(playerId, currency, amountMinor),
       });
-      // A grant carries no epoch, so the fence cannot refuse it; if a store did, that is a defect.
-      if (result.status === "stale-epoch") throw new Error("a grant was fenced by epoch");
-      return result;
     });
   }
 

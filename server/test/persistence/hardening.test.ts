@@ -6,7 +6,9 @@
 // each clock test gives its own database a step-able clock: `clockjump.now()` = pg_catalog.now()
 // + an offset, placed BEFORE pg_catalog in the database's search_path. Every session and every
 // trigger (fence_epoch, rounds_transition) of that database then reads the stepped clock — the
-// same effect an NTP / VM clock step of the database host has on `now()`.
+// same effect an NTP / VM clock step of the database host has on `now()`. The two lease fences have a
+// fixed search_path (migration 0011), so the superuser repeats the change on them, in that
+// database only.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { Client, type Pool } from "pg";
@@ -61,7 +63,9 @@ async function database(clock = false): Promise<TestDatabase> {
           $$ SELECT pg_catalog.now() + make_interval(secs => (SELECT offset_ms FROM clockjump.state)::double precision / 1000) $$;
         GRANT USAGE ON SCHEMA clockjump TO ${ROLES.app};
         GRANT SELECT ON clockjump.state TO ${ROLES.app};
-        ALTER DATABASE ${db.name} SET search_path = clockjump, pg_catalog, public;`);
+        ALTER DATABASE ${db.name} SET search_path = clockjump, pg_catalog, public;
+        ALTER FUNCTION public.fence_epoch() SET search_path = clockjump, pg_catalog, pg_temp;
+        ALTER FUNCTION public.grant_holder_fence() SET search_path = clockjump, pg_catalog, pg_temp;`);
     } finally {
       await c.end();
     }
@@ -392,6 +396,7 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "authority_lease.epoch",
         "authority_lease.expires_at",
         "authority_lease.holder",
+        "authority_lease.holder_login", // migration 0011
         "authority_lease.renewals",
         // P8-9b Stage A (migration 0006): only a player account's projection moves.
         "ledger_accounts.balance_minor",
@@ -490,6 +495,8 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
     ]) {
       expect([sql, await code(runtime, sql)]).toEqual([sql, "42501"]);
     }
+    // Migration 0011: a grant needs the current epoch, held by this login.
+    const authorityEpoch = await takeLease(ledger.admin, "fk-test");
     // A registered player: both foreign keys (ledger_accounts, ledger_transactions) pass as app.
     const [player] = await addPlayers(ledger.admin, 1);
     const store = new PgLedgerStore(runtime);
@@ -497,6 +504,7 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
       playerId: player!,
       currency: AQC,
       amountMinor: 500n,
+      authorityEpoch,
     });
     expect(granted.status).toBe("ok");
     const counts = async () =>
@@ -519,8 +527,9 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
       [
         "ledger_transactions_player_id_fkey",
         `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency,
-                                          amount_minor, entry_count)
-         VALUES ('grant:${unknown}:initial', repeat('0', 64), 'grant', '${unknown}', '${AQC}', 500, 2)`,
+                                          authority_epoch, amount_minor, entry_count)
+         VALUES ('grant:${unknown}:initial', repeat('0', 64), 'grant', '${unknown}', '${AQC}',
+                 ${authorityEpoch}, 500, 2)`,
       ],
     ] as const) {
       await expect(runtime.query(sql), constraint).rejects.toMatchObject({

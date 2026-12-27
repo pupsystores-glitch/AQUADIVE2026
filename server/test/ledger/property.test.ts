@@ -99,7 +99,7 @@ class Rng {
 type Settled = { betId: string; playerId: string; currency: string; epoch: bigint };
 
 type Op =
-  | { t: "grant"; playerId: string; currency: string; amountMinor: bigint }
+  | { t: "grant"; playerId: string; currency: string; amountMinor: bigint; epoch: bigint }
   | {
       t: "stake";
       betId: string;
@@ -189,6 +189,7 @@ class Model {
         if (!UUID_RE.test(op.playerId)) return inv("player-id");
         if (!CURRENCY_RE.test(op.currency)) return inv("currency");
         if (!validAmount(op.amountMinor)) return inv("amount");
+        if (!validPositive64(op.epoch)) return inv("epoch");
         const key = `grant:${op.playerId}:initial`;
         const content = `grant|${op.playerId}|${op.currency}|${op.amountMinor}`;
         const prior = this.contents.get(key);
@@ -197,6 +198,7 @@ class Model {
         if (this.bal(op.playerId, op.currency) + op.amountMinor > MAX_MINOR) {
           return { status: "not-representable" };
         }
+        if (op.epoch !== this.epoch) return { status: "stale-epoch" };
         return {
           status: "ok",
           key,
@@ -437,7 +439,13 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
   // Each band falls back to a new stake only when it has nothing to act on.
   const roll = r.int(100);
   if (roll < 8) {
-    return { t: "grant", playerId: player(), currency: currency(), amountMinor: grantAmount(r) };
+    return {
+      t: "grant",
+      playerId: player(),
+      currency: currency(),
+      amountMinor: grantAmount(r),
+      epoch: epoch(),
+    };
   }
   if (roll < 36) return newStake();
   if (roll < 43) return betIds.length > 0 ? replayStake() : newStake();
@@ -457,22 +465,30 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
   if (roll < 89) {
     // One malformed field.
     const account = { playerId: player(), currency: "AQC" };
-    switch (r.int(12)) {
+    switch (r.int(13)) {
       case 0:
         return {
           t: "grant",
           playerId: player(),
           currency: "AQC",
           amountMinor: r.pick([0n, -1n, MAX_MINOR + 1n]),
+          epoch: m.epoch,
         };
       case 1:
-        return { t: "grant", playerId: player().toUpperCase(), currency: "AQC", amountMinor: 1n };
+        return {
+          t: "grant",
+          playerId: player().toUpperCase(),
+          currency: "AQC",
+          amountMinor: 1n,
+          epoch: m.epoch,
+        };
       case 2:
         return {
           t: "grant",
           playerId: player(),
           currency: r.pick(["aqc", "A", "AQC-1"]),
           amountMinor: 1n,
+          epoch: m.epoch,
         };
       case 3:
         return { ...(newStake() as Extract<Op, { t: "stake" }>), betId: "bet-1" };
@@ -503,6 +519,8 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
         return { t: "loss", ...account, playerId: "p1", betId: r.uuid(), epoch: m.epoch };
       case 10:
         return { t: "void", ...account, currency: "aqc", betId: r.uuid(), epoch: m.epoch };
+      case 11:
+        return { t: "grant", ...account, amountMinor: 1n, epoch: r.pick([0n, MAX_INT64 + 1n]) };
       default:
         return { t: "void", ...account, betId: r.pick([...betIds, r.uuid()]), epoch: 0n };
     }
@@ -534,7 +552,7 @@ type Outcome = {
 function execute(wallet: WalletPort, op: Op): Promise<Outcome> {
   switch (op.t) {
     case "grant":
-      return wallet.grant(op);
+      return wallet.grant({ ...op, authorityEpoch: op.epoch });
     case "stake":
       return wallet.reserveStake({ ...op, authorityEpoch: op.epoch });
     case "win":
@@ -732,6 +750,7 @@ async function runSequence(
               playerId: h.ctx.players[step]!,
               currency: step === 3 ? "XQA" : "AQC",
               amountMinor: grantAmount(r),
+              epoch: h.model.epoch,
             }
           : genOp(r, h.model, h.ctx, false);
       stats.ops += 1;
@@ -779,6 +798,7 @@ async function runConcurrentSequence(index: number, stats: Stats): Promise<void>
         playerId: p,
         currency: i === 3 ? "XQA" : "AQC",
         amountMinor: grantAmount(r),
+        epoch: h.model.epoch,
       };
       const exp = h.model.predict(op);
       stats.ops += 1;

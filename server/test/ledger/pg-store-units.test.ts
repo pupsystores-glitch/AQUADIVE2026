@@ -329,9 +329,14 @@ describe("subjects (what a key names)", () => {
 });
 
 describe("unit control flow (fake connection)", () => {
-  it("grant: player account lock (created 0/0) → lookup → inserts → projection → COMMIT alone", async () => {
+  it("grant: player account lock (created 0/0) → lookup → lease fence → inserts → projection → COMMIT alone", async () => {
     const { wallet, last } = setup();
-    const r = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1_000n });
+    const r = await wallet.grant({
+      playerId: P,
+      currency: "AQC",
+      amountMinor: 1_000n,
+      authorityEpoch: 3n,
+    });
     expect(r.status).toBe("ok");
     expect(r.status === "ok" && r.balance).toEqual({
       balanceMinor: 1_000n,
@@ -345,12 +350,16 @@ describe("unit control flow (fake connection)", () => {
       "account-insert",
       "player-lock",
       "lookup",
+      "fence",
       "system",
       "tx-insert",
       "entries",
       "projection",
       "commit",
     ]);
+    // The fence and the row carry the command's own epoch.
+    expect(c.values[5]).toEqual(["3"]);
+    expect(c.values[7]!.slice(6, 11)).toEqual([null, "3", "1000", null, "2"]);
     expect(c.sql[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED");
     expect(c.sql.at(-1)).toBe("COMMIT");
     expect(c.sql[1]).toMatch(
@@ -614,7 +623,12 @@ describe("unit control flow (fake connection)", () => {
       { match: /lookup/, reply: new Error("Connection terminated unexpectedly") },
     ]);
     expect(
-      await lost.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n }),
+      await lost.wallet.grant({
+        playerId: P,
+        currency: "AQC",
+        amountMinor: 1n,
+        authorityEpoch: 3n,
+      }),
     ).toMatchObject({
       status: "unavailable",
       applied: "no",
@@ -629,7 +643,9 @@ describe("unit control flow (fake connection)", () => {
       pgError("57014"),
     ]) {
       const { wallet, last } = setup([{ match: /commit/, reply }]);
-      expect(await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toEqual({
+      expect(
+        await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n, authorityEpoch: 3n }),
+      ).toEqual({
         status: "unavailable",
         applied: "unknown",
         reason: "commit-indeterminate",
@@ -649,7 +665,9 @@ describe("unit control flow (fake connection)", () => {
     ];
     for (const [reply, reason] of cases) {
       const { wallet, last } = setup([{ match: /commit/, reply }]);
-      expect(await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toEqual({
+      expect(
+        await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n, authorityEpoch: 3n }),
+      ).toEqual({
         status: "unavailable",
         applied: "no",
         reason,
@@ -684,7 +702,9 @@ describe("unit control flow (fake connection)", () => {
     const a = setup();
     a.pool.connectError = new Error("ECONNREFUSED");
     await expect(a.store.transact(async () => 1)).rejects.toMatchObject({ failure: "unavailable" });
-    expect(await a.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n })).toMatchObject({
+    expect(
+      await a.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n, authorityEpoch: 3n }),
+    ).toMatchObject({
       status: "unavailable",
       applied: "no",
     });
@@ -703,7 +723,7 @@ describe("unit control flow (fake connection)", () => {
       currency: "AQC",
       betId: null,
       roundNumber: null,
-      authorityEpoch: null,
+      authorityEpoch: 3n,
       amountMinor: 5n,
       stakeMinor: null,
       entries: [
@@ -727,6 +747,88 @@ describe("unit control flow (fake connection)", () => {
   });
 });
 
+describe("grants are fenced by the command's own epoch (Holder-Binding A.1)", () => {
+  const command = { playerId: P, currency: "AQC", amountMinor: 5n, authorityEpoch: 3n };
+  const grantRow = (epoch: string | null) => ({
+    seq: "40",
+    key: grantKey(P),
+    digest: digestOf({ kind: "grant", playerId: P, currency: "AQC", amountMinor: 5n }),
+    kind: "grant",
+    player_id: P,
+    currency: "AQC",
+    bet_id: null,
+    round_number: null,
+    authority_epoch: epoch,
+    amount_minor: "5",
+    stake_minor: null,
+    entries: [
+      ["issuance", null, "AQC", "-5"],
+      ["player", P, "AQC", "5"],
+    ],
+  });
+  const BEFORE_FENCE = ["begin", "player-lock", "account-insert", "player-lock", "lookup"];
+
+  it("a stale epoch at the lease check: nothing inserted, the account it created is rolled back", async () => {
+    const { wallet, pool, last } = setup([{ match: /fence/, reply: { rows: [] } }]);
+    expect(await wallet.grant(command)).toEqual({ status: "stale-epoch" });
+    expect(last().log).toEqual([...BEFORE_FENCE, "fence", "rollback"]);
+    expect(last().values[5]).toEqual(["3"]);
+    expect(pool.clients).toHaveLength(1); // no second attempt
+  });
+
+  it("the database's refusals: another login or epoch (AQ001) is stale-epoch, no epoch (AQ042) store-rejected", async () => {
+    for (const [code, outcome] of [
+      ["AQ001", { status: "stale-epoch" }],
+      ["AQ042", { status: "unavailable", applied: "no", reason: "store-rejected" }],
+    ] as const) {
+      const { wallet, pool, last } = setup([{ match: /tx-insert/, reply: pgError(code) }]);
+      expect(await wallet.grant(command)).toEqual(outcome);
+      expect(last().log.slice(-2)).toEqual(["tx-insert", "rollback"]);
+      expect(pool.clients).toHaveLength(1);
+    }
+  });
+
+  it("a committed grant (epoch 1, or historical without one) replays under epoch 3: no fence, no write", async () => {
+    for (const [stored, epoch] of [
+      ["1", 1n],
+      [null, null],
+    ] as const) {
+      const { wallet, last } = setup([{ match: /lookup/, reply: { rows: [grantRow(stored)] } }]);
+      expect(await wallet.grant(command)).toMatchObject({
+        status: "replayed",
+        transaction: { seq: 40n, authorityEpoch: epoch },
+      });
+      expect(last().log).toEqual([...BEFORE_FENCE, "rollback"]);
+      expect(await wallet.grant({ ...command, amountMinor: 6n })).toEqual({
+        status: "conflict",
+        key: grantKey(P),
+      });
+      expect(last().log).toEqual([...BEFORE_FENCE, "rollback"]);
+    }
+  });
+
+  it("an uncertain COMMIT, then a takeover: never retried by itself; a retry sends the same epoch and is stale", async () => {
+    let takenOver = false;
+    const { wallet, pool, last } = setup([
+      { match: /commit/, reply: new Error("Connection terminated unexpectedly") },
+      { match: /fence/, reply: () => ({ rows: takenOver ? [] : [{}] }) },
+    ]);
+    expect(await wallet.grant(command)).toMatchObject({ applied: "unknown" });
+    expect(pool.clients).toHaveLength(1);
+    expect(last().destroyed).toBe(true);
+    takenOver = true;
+    // A new connection gains nothing: the command still carries its own epoch.
+    expect(await wallet.grant(command)).toEqual({ status: "stale-epoch" });
+    expect(pool.clients).toHaveLength(2);
+    for (const c of pool.clients) {
+      const lease = c.sql.flatMap((s, i) => (s.includes("authority_lease") ? [i] : []));
+      expect(lease).toHaveLength(1);
+      expect(c.sql[lease[0]!]).toMatch(/^SELECT 1 FROM authority_lease/); // compared, never read
+      expect(c.values[lease[0]!]).toEqual(["3"]);
+    }
+  });
+});
+
 describe("unit discipline (lock order and misuse are defects, never committed)", () => {
   const grantPlan = (amount = 5n): PostingPlan => ({
     kind: "grant",
@@ -736,7 +838,7 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
     currency: "AQC",
     betId: null,
     roundNumber: null,
-    authorityEpoch: null,
+    authorityEpoch: 3n,
     amountMinor: amount,
     stakeMinor: null,
     entries: [
@@ -817,7 +919,21 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
     };
     await refused((s) => s.append(foreign));
     await refused((s) => s.append({ ...grantPlan(), key: grantKey(B) }));
-    await refused((s) => s.append({ ...grantPlan(), authorityEpoch: 1n }));
+  });
+
+  it("a new grant or stake without a valid epoch is refused before the fence", async () => {
+    for (const authorityEpoch of [null, undefined, 0n, 2n ** 63n, 3, "3"]) {
+      for (const plan of [
+        grantPlan(),
+        { ...grantPlan(), kind: "stake", key: betKey("stake", B), betId: B, stakeMinor: 5n },
+      ]) {
+        const c = await refused(async (s) => {
+          await s.lockPlayerAccount(P, "AQC");
+          await s.append({ ...plan, authorityEpoch } as PostingPlan);
+        });
+        expect(c.log).toEqual(["begin", "player-lock", "rollback"]);
+      }
+    }
   });
 
   it("concurrent operations in one unit are refused", async () => {
@@ -836,7 +952,7 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
         return "returned early";
       }),
     ).rejects.toMatchObject({ failure: "rejected" });
-    expect(last().log).toEqual(["begin", "player-lock", "system", "rollback"]);
+    expect(last().log).toEqual(["begin", "player-lock", "fence", "rollback"]);
   });
 
   it("a swallowed failure still prevents COMMIT and is thrown", async () => {
@@ -869,7 +985,12 @@ describe("64-bit values (no JavaScript number holds money)", () => {
   it("amounts above 2^53 and MAX_MINOR round-trip exactly as text", async () => {
     const odd = 2n ** 53n + 1n;
     const { wallet, last } = setup([], { id: "7", balance: MAX_MINOR - odd, seq: 1n });
-    const r = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: odd });
+    const r = await wallet.grant({
+      playerId: P,
+      currency: "AQC",
+      amountMinor: odd,
+      authorityEpoch: 3n,
+    });
     expect(r.status === "ok" && r.balance.balanceMinor).toBe(MAX_MINOR);
     expect(last().values.find((v) => v.includes(odd.toString()))).toBeDefined();
   });

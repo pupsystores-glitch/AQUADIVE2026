@@ -16,6 +16,7 @@ import { latestRounds } from "../../src/persistence/history";
 import { LeaseKeeper, type LeaseOptions } from "../../src/persistence/lease";
 import { RoundStore } from "../../src/persistence/round-store";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
+import { releaseLease } from "../helpers/pg-ledger";
 
 // Ratios as the defaults; a 1.5 s stall tolerance (fence − renew) survives the full parallel suite
 // on this machine (600 ms did not: a loaded acquisition then self-fences, correctly but uselessly).
@@ -51,7 +52,7 @@ function keeper(holder: string, extra: Partial<LeaseOptions> = {}): LeaseKeeper 
 }
 /** Test reset: the lease as after a planned release (immediate acquisition allowed). */
 async function freeLease(): Promise<void> {
-  await probe.query("UPDATE authority_lease SET expires_at = '-infinity'");
+  await releaseLease(probe); // as the login that holds it (migration 0011)
 }
 async function waitExpired(): Promise<void> {
   for (let i = 0; i < 100; i++) {

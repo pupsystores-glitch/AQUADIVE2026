@@ -1,12 +1,13 @@
 // P8-9a InternalLedgerWallet over the in-memory oracle (contract L-4 – L-9). A test model only:
 // it does NOT prove PostgreSQL transaction, locking or constraint behaviour (P8-9b).
 import { beforeEach, describe, expect, it } from "vitest";
+import { digestOf, MAX_INT64 } from "../../src/ledger/keys";
 import { MAX_MINOR } from "../../src/ledger/money";
 import { reconcile } from "../../src/ledger/reconcile";
 import { LedgerStoreError, type LedgerScope, type LedgerStore } from "../../src/ledger/store";
 import type { PostingPlan, TerminalKind } from "../../src/ledger/types";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
-import type { SettleOutcome } from "../../src/settlement/wallet-port";
+import type { GrantCommand, SettleOutcome } from "../../src/settlement/wallet-port";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
 
 const P1 = "0190a0b0-0000-7000-8000-000000000001";
@@ -33,8 +34,8 @@ const expectConsistent = () => {
   expect(report.findings).toEqual([]);
   return report;
 };
-const grant = (playerId: string, amountMinor: bigint, currency = "AQC") =>
-  wallet.grant({ playerId, currency, amountMinor });
+const grant = (playerId: string, amountMinor: bigint, currency = "AQC", authorityEpoch = 1n) =>
+  wallet.grant({ playerId, currency, amountMinor, authorityEpoch });
 const stake = (betId: string, playerId: string, stakeMinor: bigint, extra: object = {}) =>
   wallet.reserveStake({
     betId,
@@ -66,7 +67,7 @@ describe("grant (L-8: mechanism only, amount required, nothing calls it)", () =>
     expect(r.status).toBe("ok");
     if (r.status !== "ok") return;
     expect(r.transaction.key).toBe(`grant:${P1}:initial`);
-    expect(r.transaction.authorityEpoch).toBeNull();
+    expect(r.transaction.authorityEpoch).toBe(1n);
     expect(r.balance).toEqual({
       balanceMinor: 100_000n,
       currency: "AQC",
@@ -98,13 +99,157 @@ describe("grant (L-8: mechanism only, amount required, nothing calls it)", () =>
     for (const amountMinor of [0n, -1n, MAX_MINOR + 1n, 5 as unknown as bigint]) {
       expect(await grant(P1, amountMinor)).toEqual({ status: "invalid", reason: "amount" });
     }
-    expect(await wallet.grant({ playerId: "p1", currency: "AQC", amountMinor: 1n })).toEqual({
+    expect(
+      await wallet.grant({ playerId: "p1", currency: "AQC", amountMinor: 1n, authorityEpoch: 1n }),
+    ).toEqual({
       status: "invalid",
       reason: "player-id",
     });
     expect(await grant(P1, 1n, "aqc")).toEqual({ status: "invalid", reason: "currency" });
     expect(store.transactionCount).toBe(0);
     expect(store.commits + store.aborts).toBe(0);
+  });
+});
+
+describe("grant: the authority epoch it was authorized under (Holder-Binding A.1)", () => {
+  const STALE = { status: "stale-epoch" };
+
+  it("a missing, malformed or out-of-range epoch is invalid before the store is touched", async () => {
+    for (const epoch of [undefined, null, 1, "1", true, {}, 0n, -1n, MAX_INT64 + 1n]) {
+      const command = { playerId: P1, currency: "AQC", amountMinor: 1n, authorityEpoch: epoch };
+      expect(await wallet.grant(command as GrantCommand), String(epoch)).toEqual({
+        status: "invalid",
+        reason: "epoch",
+      });
+    }
+    const missing = { playerId: P1, currency: "AQC", amountMinor: 1n } as GrantCommand;
+    expect(await wallet.grant(missing)).toEqual({ status: "invalid", reason: "epoch" });
+    expect(store.commits + store.aborts).toBe(0);
+  });
+
+  it("only the current epoch grants: an older, a later and an A → B → A epoch leave nothing", async () => {
+    await grant(P1, 500n); // epoch 1: A's first tenure
+    const before = store.snapshot();
+    for (const current of [2n, 3n]) {
+      // 2: a restart, or B; 3: A again. Epoch 1 never becomes valid again.
+      store.currentEpoch = current;
+      expect(await grant(P2, 5n, "AQC", 1n)).toEqual(STALE);
+    }
+    expect(await grant(P2, 5n, "AQC", 4n)).toEqual(STALE);
+    expect(store.snapshot()).toEqual(before);
+    const r = await grant(P2, 5n, "AQC", 3n);
+    // The refusals took no sequence number either.
+    expect(r).toMatchObject({ status: "ok", transaction: { authorityEpoch: 3n, seq: 2n } });
+    expectConsistent();
+  });
+
+  it("a committed grant replays under any epoch, unchanged; different content is still a conflict", async () => {
+    const first = await grant(P1, 500n);
+    if (first.status !== "ok") throw new Error("grant failed");
+    store.currentEpoch = 7n;
+    const before = store.snapshot();
+    // The new holder (7) and the stale one (1): one answer, the original transaction and epoch.
+    for (const epoch of [7n, 1n]) {
+      expect(await grant(P1, 500n, "AQC", epoch)).toEqual({
+        status: "replayed",
+        transaction: first.transaction,
+      });
+      const conflict = { status: "conflict", key: first.transaction.key };
+      expect(await grant(P1, 501n, "AQC", epoch)).toEqual(conflict);
+      expect(await grant(P1, 500n, "XQA", epoch)).toEqual(conflict);
+    }
+    expect(first.transaction.authorityEpoch).toBe(1n);
+    expect(store.snapshot()).toEqual(before);
+  });
+
+  it("an uncertain COMMIT across an epoch change: replayed if it committed, else only the new epoch applies it", async () => {
+    for (const [fault, playerId] of [
+      ["indeterminate-committed", P1],
+      ["indeterminate-lost", P2],
+    ] as const) {
+      const old = store.currentEpoch;
+      store.faults.push(fault);
+      const units = store.commits + store.aborts;
+      expect(await grant(playerId, 40n, "AQC", old)).toEqual({
+        status: "unavailable",
+        applied: "unknown",
+        reason: "commit-indeterminate",
+      });
+      expect(store.commits + store.aborts).toBe(units + 1); // one unit: nothing was retried
+      store.currentEpoch = old + 1n;
+      const committed = fault === "indeterminate-committed";
+      expect((await grant(playerId, 40n, "AQC", old)).status).toBe(
+        committed ? "replayed" : "stale-epoch",
+      );
+      const next = await grant(playerId, 40n, "AQC", old + 1n);
+      expect(next).toMatchObject({
+        status: committed ? "replayed" : "ok",
+        transaction: { authorityEpoch: committed ? old : old + 1n },
+      });
+      expect(await balanceOf(playerId)).toMatchObject({ balanceMinor: 40n });
+    }
+    expectConsistent();
+  });
+
+  it("the command's epoch is the one it was called with, even if the object changes meanwhile", async () => {
+    const command = { playerId: P1, currency: "AQC", amountMinor: 5n, authorityEpoch: 1n };
+    store.currentEpoch = 2n;
+    const running = wallet.grant(command);
+    Object.assign(command, { authorityEpoch: 2n, amountMinor: 9n });
+    expect(await running).toEqual(STALE);
+    expect(store.transactionCount).toBe(0);
+  });
+
+  it("a historical grant without an epoch replays as it is, or conflicts; nothing is appended", async () => {
+    await grant(P1, 500n);
+    const historical = Object.freeze({
+      ...store.snapshot().transactions[0]!,
+      authorityEpoch: null,
+    });
+    const old = new InternalLedgerWallet({
+      transact: (work) =>
+        work({
+          lockPlayerAccount: () => Promise.resolve(null),
+          findByKey: () => Promise.resolve(historical),
+          findTerminal: () => Promise.resolve(null),
+          append: () => Promise.reject(new Error("must not append")),
+        }),
+      playerAccount: () => Promise.resolve(null),
+    });
+    const command = { playerId: P1, currency: "AQC", amountMinor: 500n, authorityEpoch: 9n };
+    expect(await old.grant(command)).toEqual({ status: "replayed", transaction: historical });
+    expect(await old.grant({ ...command, amountMinor: 1n })).toEqual({
+      status: "conflict",
+      key: historical.key,
+    });
+  });
+
+  it("the grant's key and digest are unchanged and do not depend on the epoch (fixed value)", async () => {
+    // SHA-256 of ["aquadive.ledger.v1","grant","<P1>","AQC","500"].
+    const DIGEST = "875992d09e070b4b77a10dab1ce2f5a8d0bfc27f13ea0e1fd65395710eb71d75";
+    expect(digestOf({ kind: "grant", playerId: P1, currency: "AQC", amountMinor: 500n })).toBe(
+      DIGEST,
+    );
+    for (const epoch of [1n, 8n]) {
+      store = new MemoryLedgerStore();
+      wallet = new InternalLedgerWallet(store);
+      store.currentEpoch = epoch;
+      expect(await grant(P1, 500n, "AQC", epoch)).toMatchObject({
+        transaction: { key: `grant:${P1}:initial`, digest: DIGEST, authorityEpoch: epoch },
+      });
+    }
+  });
+
+  it("the oracle refuses a new grant without an epoch, as the database does", async () => {
+    await grant(P1, 5n);
+    const { seq: _seq, ...plan } = store.snapshot().transactions[0]!;
+    store = new MemoryLedgerStore();
+    const append = store.transact(async (scope) => {
+      await scope.lockPlayerAccount(P1, "AQC");
+      return scope.append({ ...plan, authorityEpoch: null });
+    });
+    await expect(append).rejects.toMatchObject({ failure: "rejected" });
+    expect(store.transactionCount).toBe(0);
   });
 });
 
@@ -452,7 +597,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
         currency: "AQC",
         betId: null,
         roundNumber: null,
-        authorityEpoch: null,
+        authorityEpoch: 1n,
         amountMinor: 5n,
         stakeMinor: null,
         entries: [
@@ -482,7 +627,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       currency: "AQC",
       betId: null,
       roundNumber: null,
-      authorityEpoch: null,
+      authorityEpoch: 1n,
       amountMinor: 5n,
       stakeMinor: null,
     };
@@ -554,7 +699,9 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       playerAccount: () => Promise.reject(error),
     });
     const rejected = new InternalLedgerWallet(failing(new LedgerStoreError("rejected", "x")));
-    expect(await rejected.grant({ playerId: P1, currency: "AQC", amountMinor: 1n })).toEqual({
+    expect(
+      await rejected.grant({ playerId: P1, currency: "AQC", amountMinor: 1n, authorityEpoch: 1n }),
+    ).toEqual({
       status: "unavailable",
       applied: "no",
       reason: "store-rejected",
@@ -673,7 +820,7 @@ describe("representability bound (L-1: not an economic limit)", () => {
     };
     const guarded = new InternalLedgerWallet(existing);
     const g = (amountMinor: bigint) =>
-      guarded.grant({ playerId: P1, currency: "AQC", amountMinor });
+      guarded.grant({ playerId: P1, currency: "AQC", amountMinor, authorityEpoch: 1n });
     expect(await g(6n)).toEqual({ status: "not-representable" });
     expect(appended).toEqual([]);
     expect(await g(5n)).toMatchObject({ status: "unavailable" }); // reaches append: within bound

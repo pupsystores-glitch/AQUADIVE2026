@@ -2825,7 +2825,7 @@ The failure records are kept.
     - a credential-rotation runbook.
   - Changing `ledger-reconciler.ts` is NOT authorized.
   - Implementing Migration 0010, revoking application grants and rotating credentials are all NOT authorized.
-- **D-HB — MANDATORY FUTURE GATE.**
+- **D-HB — MANDATORY FUTURE GATE.** _(Update 2026-12-28: implemented and qualified on Windows for local development, §58; HB-6 – HB-8 stay open.)_
   - Holder-Binding design, implementation and qualification must be decided before whichever comes first:
     - P8-10 ledger wiring;
     - a multi-instance Authority;
@@ -2900,7 +2900,7 @@ The failure records are kept.
 
 ## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
 
-**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8). Option C, ledger serialization by account row, is implemented and qualified on Windows (§57.9); earlier statements that `aquadive_app` keeps an advisory lock, or that Option C is not reviewed or not authorized, are superseded.** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8). Option C, ledger serialization by account row, is implemented and qualified on Windows (§57.9); earlier statements that `aquadive_app` keeps an advisory lock, or that Option C is not reviewed or not authorized, are superseded. Holder-Binding is implemented and qualified on Windows (§58); there are now six roles.** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 57.1 Decision register
 
@@ -3003,7 +3003,7 @@ The failure records are kept.
 
 ### 57.9 Option C: ledger serialization by account row (2026-12-27)
 
-- **Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Committed locally on top of `55ccc06`, not pushed at the time of writing. Not Linux qualification and not production readiness; the ledger is still not wired.
+- **Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Committed locally on top of `55ccc06`, not pushed at the time of writing _(commit `b26ebfe`, published 2026-12-27)_. Not Linux qualification and not production readiness; the ledger is still not wired.
 - **Architecture:** the player account row (player, currency), locked `FOR UPDATE`, replaces the advisory subject lock (G-1). It is taken before any lookup, so all commands of one bet serialize, losses included. An absent account is created at 0/0 and then locked. No migration or schema change.
 - **Lock order (G-3):** account row → lease row (`FOR KEY SHARE`) → inserts. One account per unit. A ledger unit must not run inside `LeaseKeeper.fenced()`.
 - **Settlement identity:** `settleWin`, `settleLoss` and `voidBet` require `playerId` and `currency` from the server's own record of the bet. A mismatch with the committed stake is a `conflict` with no effect.
@@ -3019,5 +3019,57 @@ The failure records are kept.
 - **Open findings, memberships:** `AQ062` is an advisory-privilege refusal, not a membership check. `prepareSchema` does not reject every membership, and the reader has no startup check of its own. Coverage needs a final decision before O-9 can close.
 - **Still open:** O-6 drift detection; D-O9-5 (closure evidence and the migrator's remaining advisory lock); large objects and the remaining lock-table risks; Holder-Binding; A10; dump and restore qualification; `pg_hba.conf` (deferred layer); Linux qualification. Deferred maintenance: the outdated "subject lock" comment in `server/src/ledger/reconciliation.ts`. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 - **Next proposed task:** a read-only Holder-Binding architecture review; it needs its own authorization. Details and evidence: `server/README.md` §34.18.
+
+## 58. P8-9 Holder-Binding and epoch-fenced grants (migration 0011, 2026-12-28)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Committed locally on top of `b26ebfe`, not pushed at the time of writing. Not Linux qualification and not production readiness; the ledger is still not wired. Procedures, full results and evidence: `server/README.md` §35. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 58.1 Architecture
+
+- **Two Authority login slots:** `aquadive_app` (slot a) and `aquadive_app_b` (slot b), with separate credentials, identical direct privileges and no role membership. The database model now has **six roles**.
+- **Holder login binding:** `authority_lease.holder_login` stores the login that acquired the lease. It is always `session_user`; the application roles cannot choose it.
+- **Authorization:** every fenced write needs the current epoch, an unexpired lease **and** the holder's login (`AQ001`). Acquisition stores the acquirer's own login; renewal and release need the holder's login (`AQ040`).
+- **Audit attribution:** the database stamps `audit_log.db_login`. An acquisition commits only with one matching audit row (`AQ041`).
+- **Epoch-fenced grants:** every new grant names the epoch it was authorized under (`AQ042` without one) and passes the same check. The epoch comes from the caller's own lease and is never looked up or replaced.
+- **Lock order:** account row → lease row (`FOR KEY SHARE`), for grants too. A ledger unit must not run inside `LeaseKeeper.fenced()`.
+- **Startup:** the Authority harness refuses slots that are not configured alike (`verifyAuthoritySlots`) and pools of two different slots (`slot-mismatch`).
+
+### 58.2 Behaviour
+
+- **Planned handover:** after a release, the other slot can acquire at once, with the next epoch.
+- **Crash takeover:** the standby first sees the lease unchanged for a full TTL. The crashed process is then refused.
+- **Same-slot restart:** both processes share a login, so the epoch alone stops the older one. A login is not a process, and the epoch is not a secret.
+- **Historical grants** keep a NULL epoch: unattributed, not backfilled, not a discrepancy.
+- **Replay across epochs:** a committed grant answers `replayed` with its original epoch and writes nothing.
+- **Uncertain COMMIT:** the outcome is `unavailable`, `applied: "unknown"`. The caller repeats the same command. After a takeover, the new holder gets a replay if it had committed; otherwise it is applied once under the new epoch.
+- **Expiry is checked at transaction start.** A transaction that began before the expiry may commit just after it, but never after the next epoch does.
+
+### 58.3 Migration, upgrade and rollback
+
+- **Migration 0011,** final SHA-256 `1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0`. It rewrites no existing value and ends with an exact self-check of privileges, triggers and constraints.
+- **Upgrade:** stop every runtime → take and verify a backup → build → run the six-role bootstrap (`server/dev/pg-roles-dev.cjs`) with a **new** password for `aquadive_app` and a different one for `aquadive_app_b` → migrate → start the slots.
+- **Rollback: an old build cannot simply be restored after 0011.** It needs the verified pre-migration backup together with the old build, or an approved forward migration. Old Authority code must never run against the new schema; its startup check is what refuses it, not the lease guard in every case (`server/README.md` §35.6).
+
+### 58.4 Qualification (Windows development evidence only)
+
+- **Original Stage B: 470 distinct cases passed, 6 failed.** Two diagnosed defects, both in tests: a connection ID read before a refused write (5 cases), and a missing expected grant key (1 case). The regression was not started.
+- **FIX1** corrected exactly those two test files. The other 32 qualified files, 0011 included, are unchanged.
+- **After FIX1:** migration probes 35/35 (Stage B), Holder-Binding 51/51, fence races 5/5 in each of five runs, grant and takeover 10/10 in each of five runs. **Full regression: 83 files, 2203 passed, 0 failed.**
+- **Consolidated (combined evidence, not one run): 2209 distinct cases passed, 0 failed, 6 never run.** The 6 are five `todo` placeholders for process-restart behaviour, without a test body, and one Linux host check.
+- **Takeover races:** 1000 seeded attempts and 3974 ledger operations over the five runs. None was reported as successful after a takeover, and reconciliation found nothing. All five runs used one seed, with different execution timing; they are not independent samples.
+- **No performance claim:** these runs qualify correctness. The §29 ledger target is still unmeasured.
+
+### 58.5 Effect on D-HB and open obligations
+
+D-HB (§55.3) required Holder-Binding to be decided before P8-10 wiring, a multi-instance Authority or network activation. It is now implemented and qualified on Windows for local development. That authorizes none of the three.
+
+- **HB-6 — OPEN:** a compromised standby credential can still force a takeover of a live lease. Accepted for offline local development only; a decision is required before network activation.
+- **HB-7 — DEFERRED:** further authorization controls (per-lease secrets, restricted database functions).
+- **HB-8 — DEFERRED:** a cap on the lease expiry and a mandatory release audit row.
+- **O-6 — OPEN:** privilege drift detection after startup.
+- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks, including the migrator's advisory lock.
+- **Role membership coverage — OPEN:** needs a final decision before O-9 can close (§57.9).
+- **Also open:** A10; dump and restore qualification, on which the rollback depends; `pg_hba.conf` deployment protection; Linux qualification; final P8-9 closure.
+- **Next proposed task:** a read-only O-6 architecture review; it needs its own authorization.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*
