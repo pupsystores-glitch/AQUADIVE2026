@@ -3,8 +3,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { MAX_MINOR } from "../../src/ledger/money";
 import { reconcile } from "../../src/ledger/reconcile";
-import { LedgerStoreError, type LedgerStore } from "../../src/ledger/store";
-import type { TerminalKind } from "../../src/ledger/types";
+import { LedgerStoreError, type LedgerScope, type LedgerStore } from "../../src/ledger/store";
+import type { PostingPlan, TerminalKind } from "../../src/ledger/types";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
 import type { SettleOutcome } from "../../src/settlement/wallet-port";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
@@ -45,12 +45,20 @@ const stake = (betId: string, playerId: string, stakeMinor: bigint, extra: objec
     authorityEpoch: 1n,
     ...extra,
   });
-const settle = (betId: string, kind: TerminalKind, payoutMinor = 0n, epoch = 1n) =>
-  kind === "cashout" || kind === "jackpot"
-    ? wallet.settleWin({ betId, kind, payoutMinor, authorityEpoch: epoch })
+const settle = (
+  betId: string,
+  kind: TerminalKind,
+  payoutMinor = 0n,
+  epoch = 1n,
+  { playerId = P1, currency = "AQC" } = {},
+) => {
+  const bet = { betId, playerId, currency, authorityEpoch: epoch };
+  return kind === "cashout" || kind === "jackpot"
+    ? wallet.settleWin({ ...bet, kind, payoutMinor })
     : kind === "loss"
-      ? wallet.settleLoss({ betId, authorityEpoch: epoch })
-      : wallet.voidBet({ betId, authorityEpoch: epoch });
+      ? wallet.settleLoss(bet)
+      : wallet.voidBet(bet);
+};
 
 describe("grant (L-8: mechanism only, amount required, nothing calls it)", () => {
   it("credits the player from the issuance account", async () => {
@@ -288,9 +296,47 @@ describe("settlement (L-6, L-9)", () => {
     expect(store.snapshot()).toEqual(before);
   });
 
+  it("another player or currency than the stake's: a conflict before and after the settlement, no effect", async () => {
+    await grant(P2, 1_000n);
+    const others = [{ playerId: P2 }, { currency: "XQA" }, { playerId: P2, currency: "XQA" }];
+    for (const kind of KINDS) {
+      const own = newBet();
+      await stake(own, P1, 100n);
+      const refuseOthers = async (key: string) => {
+        const before = store.snapshot();
+        for (const other of others) {
+          expect(await settle(own, kind, 150n, 1n, other)).toEqual({ status: "conflict", key });
+        }
+        expect(store.snapshot()).toEqual(before);
+      };
+      await refuseOthers(`stake:${own}`);
+      expect((await settle(own, kind, 150n)).status).toBe("ok");
+      await refuseOthers(`${kind}:${own}`); // never a replay of another account's settlement
+      expect((await settle(own, kind, 150n)).status).toBe("replayed");
+    }
+    expectConsistent();
+  });
+
+  it("refuses a malformed player or currency before touching the store", async () => {
+    const units = store.commits + store.aborts;
+    for (const kind of KINDS) {
+      expect(await settle(bet, kind, 150n, 1n, { playerId: "p1" })).toEqual({
+        status: "invalid",
+        reason: "player-id",
+      });
+      expect(await settle(bet, kind, 150n, 1n, { currency: "aqc" })).toEqual({
+        status: "invalid",
+        reason: "currency",
+      });
+    }
+    expect(store.commits + store.aborts).toBe(units);
+  });
+
   it("refuses an invalid kind passed at run time", async () => {
     const r = await wallet.settleWin({
       betId: bet,
+      playerId: P1,
+      currency: "AQC",
       kind: "loss" as never,
       payoutMinor: 100n,
       authorityEpoch: 1n,
@@ -397,6 +443,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
     await grant(P1, 1_000n);
     const before = store.snapshot();
     const work = store.transact(async (scope) => {
+      await scope.lockPlayerAccount(P2, "AQC");
       const r = await scope.append({
         kind: "grant",
         key: `grant:${P2}:initial`,
@@ -439,8 +486,9 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       amountMinor: 5n,
       stakeMinor: null,
     };
-    const unbalanced = store.transact((scope) =>
-      scope.append({
+    const unbalanced = store.transact(async (scope) => {
+      await scope.lockPlayerAccount(P2, "AQC");
+      return scope.append({
         ...plan,
         entries: [
           { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: -4n },
@@ -450,13 +498,15 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
             amountMinor: 5n,
           },
         ],
-      }),
-    );
+      });
+    });
     await expect(unbalanced).rejects.toMatchObject({ failure: "rejected" });
-    const overdraw = store.transact((scope) =>
-      scope.append({
+    const overdraw = store.transact(async (scope) => {
+      await scope.lockPlayerAccount(P1, "AQC");
+      return scope.append({
         ...plan,
         key: `stake:${newBet()}`,
+        playerId: P1,
         entries: [
           {
             account: { owner: "player", playerId: P1, currency: "AQC" },
@@ -465,9 +515,36 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
           },
           { account: { owner: "house", currency: "AQC" }, currency: "AQC", amountMinor: 11n },
         ],
-      }),
-    );
-    await expect(overdraw).rejects.toBeInstanceOf(LedgerStoreError);
+      });
+    });
+    await expect(overdraw).rejects.toThrow(/player balance would be -1$/);
+    expect(store.snapshot()).toEqual(before);
+  });
+
+  it("the oracle refuses a lookup or an append without the account lock, and a second account", async () => {
+    await grant(P1, 10n);
+    const before = store.snapshot();
+    const refusals: [(s: LedgerScope) => Promise<unknown>, RegExp][] = [
+      [(s) => s.findByKey(`grant:${P1}:initial`), /must be locked first/],
+      [(s) => s.findTerminal(newBet()), /must be locked first/],
+      [(s) => s.append({} as PostingPlan), /must be locked first/],
+      [
+        async (s) => {
+          await s.lockPlayerAccount(P1, "AQC");
+          await s.lockPlayerAccount(P2, "AQC");
+        },
+        /one player account at most/,
+      ],
+      [
+        async (s) => {
+          await s.lockPlayerAccount(P1, "AQC");
+          await s.lockPlayerAccount(P1, "XQA");
+        },
+        /one player account at most/,
+      ],
+    ];
+    for (const [work, message] of refusals)
+      await expect(store.transact(work)).rejects.toThrow(message);
     expect(store.snapshot()).toEqual(before);
   });
 
@@ -483,7 +560,14 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       reason: "store-rejected",
     });
     const broken = new InternalLedgerWallet(failing(new TypeError("bug")));
-    expect(await broken.settleLoss({ betId: newBet(), authorityEpoch: 1n })).toEqual({
+    expect(
+      await broken.settleLoss({
+        betId: newBet(),
+        playerId: P1,
+        currency: "AQC",
+        authorityEpoch: 1n,
+      }),
+    ).toEqual({
       status: "unavailable",
       applied: "unknown",
       reason: "internal-error",
@@ -524,6 +608,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       ],
     });
     const result = await store.transact(async (scope) => {
+      await scope.lockPlayerAccount(P1, "AQC");
       expect((await scope.append(stakeTx(newBet(), 5n))).status).toBe("appended");
       return scope.append(stakeTx(newBet(), 4n));
     });
@@ -642,7 +727,7 @@ describe("currencies are preserved per account (L-1, L-3)", () => {
     await stake(b, P2, 100n, { currency: "XQA" });
     expect((await stake(newBet(), P1, 1n, { currency: "XQA" })).status).toBe("insufficient-funds");
     await settle(a, "cashout", 300n);
-    await settle(b, "loss");
+    await settle(b, "loss", 0n, 1n, { playerId: P2, currency: "XQA" });
     for (const tx of store.snapshot().transactions) {
       for (const e of tx.entries) {
         expect(e.currency).toBe(tx.currency);
@@ -667,9 +752,9 @@ describe("conservation over every path", () => {
     const bets = Array.from({ length: 5 }, newBet);
     for (const [i, bet] of bets.entries()) await stake(bet, i % 2 ? P2 : P1, 1_000n);
     await settle(bets[0]!, "cashout", 2_500n);
-    await settle(bets[1]!, "jackpot", 40_000n);
+    await settle(bets[1]!, "jackpot", 40_000n, 1n, { playerId: P2 });
     await settle(bets[2]!, "loss");
-    await settle(bets[3]!, "void");
+    await settle(bets[3]!, "void", 0n, 1n, { playerId: P2 });
     const report = expectConsistent();
     expect(report.balances.get("issuance:AQC")).toBe(-20_000n);
     expect(report.balances.get("escrow:AQC")).toBe(1_000n); // bets[4] is open

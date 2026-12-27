@@ -26,6 +26,8 @@
 // P8-9d-4 (OD-H2): migration 0008 also refuses that direct UPDATE once no fence is open (AQ040)
 // and an acquisition without its audit row (AQ041); T4 step 4 now moves the epoch only by the
 // audited ACQUIRE_SQL. Steps 1–3 (the row-lock wait and its pg_blocking_pids evidence) are unchanged.
+// O-9 Option C: the units serialize on their player account row (account → lease); T2 / T3 verify that
+// a unit waiting for the lease holds that row and no advisory lock.
 import { randomUUID } from "node:crypto";
 import { Client, type ClientBase, type Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -40,7 +42,7 @@ import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-walle
 import { addPlayers, addRound, AQC } from "../helpers/pg-ledger";
 import { freshDatabase, PG_URL, sleep, type TestDatabase } from "../helpers/pg";
 
-const PINNED_SYSTEM_ID = "7716962155274444024";
+const PINNED_SYSTEM_ID = "7723720421706076952"; // the private o9 cluster (owner decision D9)
 const PINNED_HOST = "127.0.0.1";
 const PINNED_PORT = "55432";
 const SENTINEL = "aqd_pgq_sentinel";
@@ -478,6 +480,7 @@ async function holdUnit(store: PgLedgerStore, plan: PostingPlan, what: string): 
   const fenced = new Promise<void>((r) => (signal = r));
   const outcome = settle(
     store.transact(async (s) => {
+      await s.lockPlayerAccount(plan.playerId, plan.currency);
       const r = await s.append(plan);
       if (r.status !== "appended") throw new Error(`${what}: ${r.status}`);
       signal();
@@ -768,7 +771,10 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
           }),
         );
         const unitQ = settle(
-          storeQ.transact(async (s) => (await s.append(stakePlan(q, betQ, 5n, round, E))).status),
+          storeQ.transact(async (s) => {
+            await s.lockPlayerAccount(q, AQC);
+            return (await s.append(stakePlan(q, betQ, 5n, round, E))).status;
+          }),
         );
         const epq = await epqPool.connect();
         let epqRows: number;
@@ -784,6 +790,15 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
               WHERE pid = $1 AND locktype = 'advisory' AND granted`,
             [wP.pid],
           );
+          // The waiting unit already holds its account row (lock order: account → lease).
+          const accountLock = codeOf(
+            await settle(
+              admin.query(
+                "SELECT 1 FROM ledger_accounts WHERE owner_kind = 'player' AND player_id = $1::uuid FOR UPDATE NOWAIT",
+                [p!],
+              ),
+            ),
+          );
           obs(S, "units-blocked-behind-takeover", {
             epoch: E,
             uncommittedEpoch: moved,
@@ -795,9 +810,11 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
               waitEvent: w.waitEvent,
               blockers: w.blockers,
             })),
-            unitHoldsSubjectLock: advisory === "1",
+            unitHoldsAccountLock: accountLock === "55P03",
+            unitAdvisoryLocks: advisory,
           });
-          expect(advisory).toBe("1");
+          expect(advisory).toBe("0");
+          expect(accountLock).toBe("55P03");
 
           // 3. Release the takeover.
           await tk.query(finish);
@@ -999,7 +1016,12 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
                   roundNumber: round,
                   authorityEpoch: E,
                 })
-              : await wallet.settleLoss({ betId: pl.betId, authorityEpoch: E });
+              : await wallet.settleLoss({
+                  betId: pl.betId,
+                  playerId: pl.playerId,
+                  currency: AQC,
+                  authorityEpoch: E,
+                });
           return { pl, status: r.status, afterTakeover: takeoverDone };
         });
         const renewal =

@@ -1,10 +1,9 @@
 // P8-9b Stage A, Group A: PgLedgerStore control flow WITHOUT PostgreSQL. A scripted fake connection
 // answers the store's statements, so these tests prove the store's own decisions: statement order
-// (subject lock → lookup → player lock → lease fence → inserts), COMMIT only after an append and
+// (player account lock → lookups → lease fence → inserts), COMMIT only after an append and
 // sent alone, ROLLBACK otherwise, error classification (gate §3.10), indeterminate COMMIT, and
 // connection disposal. They are NOT database evidence: the database's behaviour (locks, triggers,
 // constraints) is proven only by pg-schema.test.ts and pg-store.test.ts on a real PostgreSQL.
-import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { betKey, digestOf, grantKey } from "../../src/ledger/keys";
 import { MAX_MINOR } from "../../src/ledger/money";
@@ -15,7 +14,6 @@ import {
   classifyCommitError,
   classifyStatementError,
   PgLedgerStore,
-  subjectLockKey,
   subjectOfKey,
   type LedgerClient,
   type LedgerPool,
@@ -44,7 +42,7 @@ function label(sql: string): string {
   if (/^BEGIN/.test(s)) return "begin";
   if (s === "COMMIT") return "commit";
   if (s === "ROLLBACK") return "rollback";
-  if (/pg_advisory_xact_lock/.test(s)) return "subject";
+  if (/advisory/i.test(s)) return "advisory";
   if (/FROM authority_lease/.test(s)) return "fence";
   if (/^SELECT t\.seq/.test(s)) return "lookup";
   if (/^SELECT id::text AS id, balance_minor/.test(s)) return "player-lock";
@@ -235,6 +233,14 @@ function stakeRow(betId = B, stake = 300n) {
   };
 }
 
+/** Lookups that find the open bet B: its stake, and no settlement. */
+const OPEN_BET: Rule = {
+  match: /lookup/,
+  reply: (v) => ({ rows: v[0] === betKey("stake", B) ? [stakeRow()] : [] }),
+};
+/** The bet B as its own account names it. */
+const OWN = { betId: B, playerId: P, currency: "AQC" };
+
 describe("error classification (gate §3.10)", () => {
   it("statement failures before COMMIT: rule breaks are rejected, operational ones unavailable", () => {
     for (const code of [
@@ -302,7 +308,7 @@ describe("error classification (gate §3.10)", () => {
   });
 });
 
-describe("subjects (gate G-1)", () => {
+describe("subjects (what a key names)", () => {
   it("a key names its bet, or the player of a grant; anything else has no subject", () => {
     for (const kind of ["stake", "cashout", "loss", "jackpot", "void"] as const) {
       expect(subjectOfKey(betKey(kind, B))).toBe(`bet:${B}`);
@@ -320,20 +326,10 @@ describe("subjects (gate G-1)", () => {
       expect(subjectOfKey(bad), bad).toBeNull();
     }
   });
-
-  it("the lock key is the first 8 bytes of SHA-256 over a namespaced subject, signed", () => {
-    const expected = createHash("sha256")
-      .update(`aquadive|ledger|bet:${B}`)
-      .digest()
-      .readBigInt64BE(0);
-    expect(subjectLockKey(`bet:${B}`)).toBe(expected);
-    expect(subjectLockKey(`bet:${B}`)).not.toBe(subjectLockKey(`player:${B}`));
-    expect(subjectLockKey(`bet:${B}`)).not.toBe(subjectLockKey(`bet:${B2}`));
-  });
 });
 
 describe("unit control flow (fake connection)", () => {
-  it("grant: subject lock → lookup → player lock (created 0/0) → inserts → projection → COMMIT alone", async () => {
+  it("grant: player account lock (created 0/0) → lookup → inserts → projection → COMMIT alone", async () => {
     const { wallet, last } = setup();
     const r = await wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1_000n });
     expect(r.status).toBe("ok");
@@ -345,11 +341,10 @@ describe("unit control flow (fake connection)", () => {
     const c = last();
     expect(c.log).toEqual([
       "begin",
-      "subject",
-      "lookup",
       "player-lock",
       "account-insert",
       "player-lock",
+      "lookup",
       "system",
       "tx-insert",
       "entries",
@@ -358,21 +353,24 @@ describe("unit control flow (fake connection)", () => {
     ]);
     expect(c.sql[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED");
     expect(c.sql.at(-1)).toBe("COMMIT");
-    expect(c.values[1]).toEqual([subjectLockKey(`player:${P}`).toString()]);
+    expect(c.sql[1]).toMatch(
+      /owner_kind = 'player' AND player_id = \$1::uuid AND currency = \$2\s+FOR UPDATE$/,
+    );
+    expect(c.values[1]).toEqual([P, "AQC"]);
+    expect(c.sql[2]).toMatch(/ON CONFLICT .* DO NOTHING$/);
     expect(c.released).toBe(false);
     expect(c.listenerCount).toBe(0);
   });
 
-  it("stake: the lease fence comes after the player lock and before the insert (G-2, G-3)", async () => {
+  it("stake: the lease fence comes after the account lock and the lookup, and before the insert (G-2, G-3)", async () => {
     const { wallet, last } = setup([], { id: "7", balance: 500n, seq: 12n });
     const r = await wallet.reserveStake(stakeCommand());
     expect(r.status === "ok" && r.balance.balanceMinor).toBe(200n);
     const c = last();
     expect(c.log).toEqual([
       "begin",
-      "subject",
-      "lookup",
       "player-lock",
+      "lookup",
       "fence",
       "system",
       "tx-insert",
@@ -380,29 +378,27 @@ describe("unit control flow (fake connection)", () => {
       "projection",
       "commit",
     ]);
-    expect(c.values[1]).toEqual([subjectLockKey(`bet:${B}`).toString()]);
-    expect(c.values[4]).toEqual(["3"]);
-    expect(c.sql[4]).toMatch(/epoch = \$1::bigint AND expires_at > now\(\) FOR KEY SHARE/);
+    expect(c.values[3]).toEqual(["3"]);
+    expect(c.sql[3]).toMatch(/epoch = \$1::bigint AND expires_at > now\(\) FOR KEY SHARE/);
     // All 64-bit values cross the driver as text.
-    const tx = c.values[6]!;
+    const tx = c.values[5]!;
     expect(tx.slice(6, 11)).toEqual(["9", "3", "300", "300", "2"]);
-    expect(c.values[7]).toEqual(["42", "AQC", ["1", "2"], ["7", "2"], ["-300", "300"]]);
+    expect(c.values[6]).toEqual(["42", "AQC", ["1", "2"], ["7", "2"], ["-300", "300"]]);
   });
 
-  it("a settlement locks the bet once for its key, the stake and the terminal lookups", async () => {
-    const { wallet, last } = setup([
-      {
-        match: /lookup/,
-        reply: (v) => ({ rows: v[0] === betKey("stake", B) ? [stakeRow()] : [] }),
-      },
-    ]);
-    const r = await wallet.settleLoss({ betId: B, authorityEpoch: 3n });
-    expect(r.status).toBe("ok");
+  it("a loss, which has no player leg, still locks the account before its three lookups", async () => {
+    const { wallet, last } = setup([OPEN_BET], { id: "7", balance: 500n, seq: 40n });
+    const r = await wallet.settleLoss({ ...OWN, authorityEpoch: 3n });
+    expect(r.status === "ok" && r.balance).toEqual({
+      balanceMinor: 500n,
+      currency: "AQC",
+      ledgerSeq: 40n,
+    });
     const c = last();
-    expect(c.log.filter((l) => l === "subject")).toHaveLength(1);
+    expect(c.values.at(-2)).toEqual(["7"]);
     expect(c.log).toEqual([
       "begin",
-      "subject",
+      "player-lock",
       "lookup",
       "lookup",
       "lookup",
@@ -415,6 +411,83 @@ describe("unit control flow (fake connection)", () => {
     ]);
   });
 
+  it("cashout, jackpot and void: one account lock, then the lookups, the fence and the inserts", async () => {
+    for (const run of [
+      (w: InternalLedgerWallet) =>
+        w.settleWin({ ...OWN, kind: "cashout", payoutMinor: 900n, authorityEpoch: 3n }),
+      (w: InternalLedgerWallet) =>
+        w.settleWin({ ...OWN, kind: "jackpot", payoutMinor: 900n, authorityEpoch: 3n }),
+      (w: InternalLedgerWallet) => w.voidBet({ ...OWN, authorityEpoch: 3n }),
+    ]) {
+      const { wallet, last } = setup([OPEN_BET], { id: "7", balance: 500n, seq: 40n });
+      expect((await run(wallet)).status).toBe("ok");
+      expect(last().log).toEqual([
+        "begin",
+        "player-lock",
+        "lookup",
+        "lookup",
+        "lookup",
+        "fence",
+        "system",
+        "tx-insert",
+        "entries",
+        "projection",
+        "commit",
+      ]);
+    }
+  });
+
+  it("a settlement for another player or currency: conflict, no fence, nothing inserted, ROLLBACK", async () => {
+    for (const other of [{ playerId: B2 }, { currency: "XQA" }]) {
+      const { wallet, last } = setup([OPEN_BET]);
+      expect(await wallet.voidBet({ ...OWN, ...other, authorityEpoch: 3n })).toEqual({
+        status: "conflict",
+        key: betKey("stake", B),
+      });
+      // The account it created to lock is rolled back with the unit.
+      expect(last().log).toEqual([
+        "begin",
+        "player-lock",
+        "account-insert",
+        "player-lock",
+        "lookup",
+        "lookup",
+        "rollback",
+      ]);
+    }
+  });
+
+  it("D3: a key race lost to another account is rejected and rolled back, never retried or replayed; the next attempt conflicts", async () => {
+    let committed = false;
+    const other = { ...stakeRow(), player_id: B2, digest: "f".repeat(64) };
+    const { wallet, pool } = setup(
+      [
+        { match: /lookup/, reply: () => ({ rows: committed ? [other] : [] }) },
+        {
+          match: /tx-insert/,
+          reply: () => {
+            committed = true; // the competing unit committed while this INSERT waited
+            return pgError("23505");
+          },
+        },
+      ],
+      { id: "7", balance: 500n, seq: 1n },
+    );
+    expect(await wallet.reserveStake(stakeCommand())).toEqual({
+      status: "unavailable",
+      applied: "no",
+      reason: "store-rejected",
+    });
+    expect(pool.clients).toHaveLength(1);
+    expect(pool.clients[0]!.log.slice(-2)).toEqual(["tx-insert", "rollback"]);
+    for (let i = 0; i < 2; i += 1) {
+      expect(await wallet.reserveStake(stakeCommand())).toEqual({
+        status: "conflict",
+        key: betKey("stake", B),
+      });
+    }
+  });
+
   it("replay: the lookup finds the key → nothing appended → ROLLBACK, never COMMIT", async () => {
     const { wallet, last } = setup([{ match: /lookup/, reply: { rows: [stakeRow()] } }]);
     const r = await wallet.reserveStake(stakeCommand());
@@ -422,7 +495,14 @@ describe("unit control flow (fake connection)", () => {
     if (r.status !== "replayed") return;
     expect(r.transaction.seq).toBe(40n);
     expect(r.transaction.entries).toEqual(stakeEntries(P, "AQC", 300n));
-    expect(last().log).toEqual(["begin", "subject", "lookup", "rollback"]);
+    expect(last().log).toEqual([
+      "begin",
+      "player-lock",
+      "account-insert",
+      "player-lock",
+      "lookup",
+      "rollback",
+    ]);
     const conflict = await setup([
       { match: /lookup/, reply: { rows: [stakeRow()] } },
     ]).wallet.reserveStake(stakeCommand(B, 301n));
@@ -438,11 +518,10 @@ describe("unit control flow (fake connection)", () => {
     });
     expect(last().log).toEqual([
       "begin",
-      "subject",
-      "lookup",
       "player-lock",
       "account-insert",
       "player-lock",
+      "lookup",
       "rollback",
     ]);
   });
@@ -468,7 +547,7 @@ describe("unit control flow (fake connection)", () => {
       seq: 1n,
     });
     expect(await wallet.reserveStake(stakeCommand())).toEqual({ status: "stale-epoch" });
-    expect(last().log).toEqual(["begin", "subject", "lookup", "player-lock", "fence", "rollback"]);
+    expect(last().log).toEqual(["begin", "player-lock", "lookup", "fence", "rollback"]);
   });
 
   it("stale epoch from the fence trigger (AQ001 on insert): stale-epoch, ROLLBACK", async () => {
@@ -503,6 +582,7 @@ describe("unit control flow (fake connection)", () => {
     };
     await expect(
       store.transact(async (s) => {
+        await s.lockPlayerAccount(P, "AQC");
         expect((await s.append(plan)).status).toBe("stale-epoch");
         return s.append(plan);
       }),
@@ -531,7 +611,7 @@ describe("unit control flow (fake connection)", () => {
     });
     expect(busy.last().log).not.toContain("commit");
     const lost = setup([
-      { match: /subject/, reply: new Error("Connection terminated unexpectedly") },
+      { match: /lookup/, reply: new Error("Connection terminated unexpectedly") },
     ]);
     expect(
       await lost.wallet.grant({ playerId: P, currency: "AQC", amountMinor: 1n }),
@@ -583,11 +663,11 @@ describe("unit control flow (fake connection)", () => {
     const boom = new Error("boom");
     await expect(
       store.transact(async (s) => {
-        await s.findByKey(grantKey(P));
+        await s.lockPlayerAccount(P, "AQC");
         throw boom;
       }),
     ).rejects.toBe(boom);
-    expect(last().log).toEqual(["begin", "subject", "lookup", "rollback"]);
+    expect(last().log.at(-1)).toBe("rollback");
     expect(last().destroyed).toBe(false);
   });
 
@@ -637,7 +717,7 @@ describe("unit control flow (fake connection)", () => {
     };
     await expect(
       store.transact(async (s) => {
-        await s.findByKey(grantKey(P));
+        await s.lockPlayerAccount(P, "AQC");
         await s.append(plan);
         last().emitError();
       }),
@@ -682,27 +762,35 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
     return last();
   }
 
-  it("one subject per unit", async () => {
-    await refused(async (s) => {
-      await s.findByKey(betKey("stake", B));
-      await s.findByKey(betKey("stake", B2));
-    });
+  it("no lookup and no append before the account lock: refused before any statement", async () => {
+    for (const work of [
+      (s: LedgerScope) => s.findByKey(betKey("stake", B)),
+      (s: LedgerScope) => s.findTerminal(B),
+      (s: LedgerScope) => s.append(grantPlan()),
+    ]) {
+      expect((await refused(work)).log).toEqual(["begin", "rollback"]);
+    }
   });
 
-  it("the subject lock may not follow the player lock", async () => {
+  it("one player account per unit: neither another player nor another currency", async () => {
+    for (const [playerId, currency] of [
+      ["0190a0b0-0000-7000-8000-000000000002", "AQC"],
+      [P, "XQA"],
+    ] as const) {
+      const c = await refused(async (s) => {
+        await s.lockPlayerAccount(P, "AQC");
+        await s.lockPlayerAccount(playerId, currency);
+      });
+      expect(c.log).toEqual(["begin", "player-lock", "rollback"]);
+    }
+  });
+
+  it("an append for an account other than the locked one is refused before the fence", async () => {
     const c = await refused(async (s) => {
-      await s.lockPlayerAccount(P, "AQC");
-      await s.findByKey(grantKey(P));
+      await s.lockPlayerAccount(B2, "AQC");
+      await s.append(grantPlan());
     });
-    expect(c.log).not.toContain("subject");
-  });
-
-  it("one player account per unit", async () => {
-    await refused(async (s) => {
-      await s.findByKey(grantKey(P));
-      await s.lockPlayerAccount(P, "AQC");
-      await s.lockPlayerAccount("0190a0b0-0000-7000-8000-000000000002", "AQC");
-    });
+    expect(c.log).toEqual(["begin", "player-lock", "rollback"]);
   });
 
   it("malformed keys and ids are refused before any statement", async () => {
@@ -734,6 +822,7 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
 
   it("concurrent operations in one unit are refused", async () => {
     await refused(async (s) => {
+      await s.lockPlayerAccount(P, "AQC");
       await Promise.all([s.findByKey(grantKey(P)), s.findByKey(grantKey(P))]);
     });
   });
@@ -742,11 +831,12 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
     const { store, last } = setup([], { id: "7", balance: 500n, seq: 1n });
     await expect(
       store.transact(async (s) => {
+        await s.lockPlayerAccount(P, "AQC");
         void s.append(grantPlan()).catch(() => undefined);
         return "returned early";
       }),
     ).rejects.toMatchObject({ failure: "rejected" });
-    expect(last().log).toEqual(["begin", "subject", "rollback"]);
+    expect(last().log).toEqual(["begin", "player-lock", "system", "rollback"]);
   });
 
   it("a swallowed failure still prevents COMMIT and is thrown", async () => {
@@ -757,7 +847,7 @@ describe("unit discipline (lock order and misuse are defects, never committed)",
     });
     await expect(
       store.transact(async (s) => {
-        await s.findByKey(grantKey(P));
+        await s.lockPlayerAccount(P, "AQC");
         await s.append(grantPlan()).catch(() => undefined);
         return "pretend ok";
       }),

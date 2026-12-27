@@ -138,10 +138,28 @@ async function workload(currencies = ["AQC"]): Promise<MemoryLedgerStore> {
     await stake(5, 0, 50n, 2n); // stays open
     await stake(6, 1, 60n, 2n); // stays open
     const ok = (r: { status: string }) => expect(r.status).toBe("ok");
-    ok(await w.settleWin({ betId: b(1), kind: "cashout", payoutMinor: 250n, authorityEpoch: 1n }));
-    ok(await w.settleLoss({ betId: b(2), authorityEpoch: 1n }));
-    ok(await w.voidBet({ betId: b(3), authorityEpoch: 1n }));
-    ok(await w.settleWin({ betId: b(4), kind: "jackpot", payoutMinor: 400n, authorityEpoch: 1n }));
+    ok(
+      await w.settleWin({
+        betId: b(1),
+        playerId: p(0),
+        currency,
+        kind: "cashout",
+        payoutMinor: 250n,
+        authorityEpoch: 1n,
+      }),
+    );
+    ok(await w.settleLoss({ betId: b(2), playerId: p(1), currency, authorityEpoch: 1n }));
+    ok(await w.voidBet({ betId: b(3), playerId: p(2), currency, authorityEpoch: 1n }));
+    ok(
+      await w.settleWin({
+        betId: b(4),
+        playerId: p(3),
+        currency,
+        kind: "jackpot",
+        payoutMinor: 400n,
+        authorityEpoch: 1n,
+      }),
+    );
   }
   return store;
 }

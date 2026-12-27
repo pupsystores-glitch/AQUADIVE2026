@@ -8,7 +8,8 @@
 //   ok                 the transaction committed; its record and the player's balance after it.
 //   replayed           the same business fact with the same content was already committed: no new
 //                      effect; the original transaction is returned (L-5).
-//   conflict           the business key is already used with DIFFERENT content: no effect.
+//   conflict           the business key is already used with DIFFERENT content, or a settlement
+//                      names another player or currency than the bet's stake: no effect.
 //   insufficient-funds the stake exceeds the player's available balance: no effect.
 //   unknown-bet        a settlement names a bet with no committed stake: no effect.
 //   already-settled    the bet already has a terminal settlement of another kind: no effect.
@@ -21,7 +22,14 @@
 //                      knows: "no" (it did not run or it rolled back) or "unknown" (COMMIT sent,
 //                      no answer, or an unexpected error). Resolve it by retrying the SAME command:
 //                      the business key guarantees at most one effect (a committed original comes
-//                      back as `replayed`).
+//                      back as `replayed`). One bet id used at the same moment by two players or
+//                      currencies (or two initial grants of one player in two currencies) may answer
+//                      the loser `store-rejected`, applied "no"; its retry is then a `conflict`.
+//
+// A settlement names its bet's player and currency. Both come from the server's own record of the
+// bet, never from a client: they select the account that serializes the bet, and the store's
+// committed stake decides whether they are right. `unknown-bet` is only an answer about the account
+// named, so a wrong identity must never be used to conclude that a stake does not exist.
 //
 // The amounts are integers already computed by the caller: settleWin takes the payout in minor
 // units, so payout precision (OD-7), limits (OD-12), jackpot timing (OD-20) and the multiplier
@@ -49,20 +57,24 @@ export interface ReserveStakeCommand {
   readonly authorityEpoch: bigint;
 }
 
-export interface SettleWinCommand {
+/** The bet a settlement ends, with its stake's player and currency (server-authoritative). */
+interface SettlementIdentity {
   readonly betId: string;
+  readonly playerId: string;
+  readonly currency: string;
+}
+
+export interface SettleWinCommand extends SettlementIdentity {
   readonly kind: WinKind;
   readonly payoutMinor: bigint;
   readonly authorityEpoch: bigint;
 }
 
-export interface SettleLossCommand {
-  readonly betId: string;
+export interface SettleLossCommand extends SettlementIdentity {
   readonly authorityEpoch: bigint;
 }
 
-export interface VoidBetCommand {
-  readonly betId: string;
+export interface VoidBetCommand extends SettlementIdentity {
   readonly authorityEpoch: bigint;
 }
 

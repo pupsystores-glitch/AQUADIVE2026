@@ -42,12 +42,26 @@ beforeAll(async () => {
   ok(await place(B4, P2, 300n));
   ok(await place(B5, P1, 200n));
   ok(
-    await wallet.settleWin({ betId: B1, kind: "cashout", payoutMinor: 2_500n, authorityEpoch: 1n }),
+    await wallet.settleWin({
+      betId: B1,
+      playerId: P1,
+      currency: "AQC",
+      kind: "cashout",
+      payoutMinor: 2_500n,
+      authorityEpoch: 1n,
+    }),
   );
-  ok(await wallet.settleLoss({ betId: B2, authorityEpoch: 1n }));
-  ok(await wallet.voidBet({ betId: B3, authorityEpoch: 1n }));
+  ok(await wallet.settleLoss({ betId: B2, playerId: P1, currency: "AQC", authorityEpoch: 1n }));
+  ok(await wallet.voidBet({ betId: B3, playerId: P2, currency: "AQC", authorityEpoch: 1n }));
   ok(
-    await wallet.settleWin({ betId: B4, kind: "jackpot", payoutMinor: 9_000n, authorityEpoch: 1n }),
+    await wallet.settleWin({
+      betId: B4,
+      playerId: P2,
+      currency: "AQC",
+      kind: "jackpot",
+      payoutMinor: 9_000n,
+      authorityEpoch: 1n,
+    }),
   );
   healthy = store.snapshot();
 });

@@ -146,9 +146,10 @@ export async function prepareDatabase(admin: Admin, dbName: string): Promise<voi
 //
 // PostgreSQL lets every role execute the built-in advisory-lock functions. prepareSchema removes
 // that in the database it is connected to: PUBLIC and the five roles lose EXECUTE on all of them,
-// and only the app (ledger subject lock) and the migrator (migration lock) get back
-// pg_advisory_xact_lock(bigint). PARTIAL mitigation: those two can still block a computable key or
-// fill the cluster-wide lock table, and other databases are not covered. O-9 stays open.
+// and only the migrator (migration lock) gets back pg_advisory_xact_lock(bigint). The app needs none
+// since the ledger serializes on account rows (Option C). PARTIAL mitigation: the migrator can still
+// block a computable key, filling the cluster-wide lock table by other means is not prevented, and
+// other databases are not covered. O-9 stays open.
 
 /** PostgreSQL 16's built-in advisory-lock functions, as "<name>(<argument types>)". */
 export const ADVISORY_FUNCTIONS: readonly string[] = Object.freeze([
@@ -170,7 +171,7 @@ export const ADVISORY_FUNCTIONS: readonly string[] = Object.freeze([
 /** The one advisory function any of the five roles keeps, and the roles that keep it. */
 export const ADVISORY_ALLOWED = Object.freeze({
   signature: "pg_advisory_xact_lock(bigint)",
-  roles: Object.freeze([ROLES.app, ROLES.migrator]),
+  roles: Object.freeze([ROLES.migrator]),
 });
 
 const sqlList = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ");

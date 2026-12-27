@@ -4,12 +4,13 @@
 // Each command is validated first (a malformed command never reaches the store), then decided and
 // applied inside ONE store unit (LedgerStore.transact), in the order of L-4:
 //
-//   1. idempotency: the key is already committed → same digest: `replayed`; else `conflict`.
-//   2. settlements: the bet's stake must be committed (`unknown-bet`) and the bet must have no
-//      terminal settlement yet (`already-settled`).
-//   3. lock the player account (for any transaction with a player leg) and check the balance:
-//      a debit may not exceed it (`insufficient-funds`); a credit may not take it above MAX_MINOR
-//      (`not-representable`).
+//   1. lock the player's account (player, currency). Every later step runs under this lock, which
+//      serializes all commands of one bet, losses included.
+//   2. idempotency: the key is already committed → same content: `replayed`; else `conflict`.
+//   3. settlements: the bet's stake must be committed (`unknown-bet`), for the player and currency
+//      the command names (`conflict`), and have no terminal settlement yet (`already-settled`).
+//      Balance: a debit may not exceed it (`insufficient-funds`); a credit may not take it above
+//      MAX_MINOR (`not-representable`).
 //   4. append the transaction; the store fences the authority epoch (`stale-epoch`) and projects
 //      the balance.
 //
@@ -135,9 +136,9 @@ export class InternalLedgerWallet implements WalletPort {
     const key = keyOf(command);
     const digest = digestOf(command);
     return this.run<GrantOutcome>(async (scope) => {
+      const account = await scope.lockPlayerAccount(c.playerId, c.currency);
       const prior = await scope.findByKey(key);
       if (prior !== null) return replayOrConflict(prior, digest);
-      const account = await scope.lockPlayerAccount(c.playerId, c.currency);
       const balance = account?.balanceMinor ?? 0n;
       if (balance > MAX_MINOR - c.amountMinor) return NOT_REPRESENTABLE;
       const result = await append(scope, {
@@ -174,9 +175,9 @@ export class InternalLedgerWallet implements WalletPort {
     const key = keyOf(command);
     const digest = digestOf(command);
     return this.run<ReserveStakeOutcome>(async (scope) => {
+      const account = await scope.lockPlayerAccount(c.playerId, c.currency);
       const prior = await scope.findByKey(key);
       if (prior !== null) return replayOrConflict(prior, digest);
-      const account = await scope.lockPlayerAccount(c.playerId, c.currency);
       const balance = account?.balanceMinor ?? 0n;
       if (balance < c.stakeMinor) {
         return {
@@ -202,18 +203,15 @@ export class InternalLedgerWallet implements WalletPort {
 
   settleWin(c: SettleWinCommand): Promise<SettleOutcome> {
     if (!WIN_KINDS.includes(c.kind)) return Promise.resolve(invalid("kind"));
-    return this.settle(
-      { kind: c.kind, betId: c.betId, payoutMinor: c.payoutMinor },
-      c.authorityEpoch,
-    );
+    return this.settle({ kind: c.kind, betId: c.betId, payoutMinor: c.payoutMinor }, c);
   }
 
   settleLoss(c: SettleLossCommand): Promise<SettleOutcome> {
-    return this.settle({ kind: "loss", betId: c.betId }, c.authorityEpoch);
+    return this.settle({ kind: "loss", betId: c.betId }, c);
   }
 
   voidBet(c: VoidBetCommand): Promise<SettleOutcome> {
-    return this.settle({ kind: "void", betId: c.betId }, c.authorityEpoch);
+    return this.settle({ kind: "void", betId: c.betId }, c);
   }
 
   async balance(playerId: string, currency: string): Promise<BalanceOutcome> {
@@ -235,25 +233,36 @@ export class InternalLedgerWallet implements WalletPort {
     }
   }
 
-  private async settle(command: LedgerCommand, epoch: bigint): Promise<SettleOutcome> {
+  private async settle(
+    command: LedgerCommand,
+    { playerId, currency, authorityEpoch }: SettleLossCommand,
+  ): Promise<SettleOutcome> {
     if (command.kind === "grant" || command.kind === "stake") return invalid("kind");
     const bad = commandFieldError(command);
     if (bad !== null) return invalid(bad);
-    if (!isAuthorityEpoch(epoch)) return invalid("epoch");
+    if (!isLedgerId(playerId)) return invalid("player-id");
+    if (!isCurrencyCode(currency)) return invalid("currency");
+    if (!isAuthorityEpoch(authorityEpoch)) return invalid("epoch");
     const key = keyOf(command);
     const digest = digestOf(command);
     const betId = command.betId;
+    // A settlement's digest does not cover the player and currency (they follow from the bet), so
+    // they are compared with the committed record itself.
+    const isOwn = (tx: LedgerTransaction) => tx.playerId === playerId && tx.currency === currency;
     return this.run<SettleOutcome>(async (scope) => {
+      const account = await scope.lockPlayerAccount(playerId, currency);
       const prior = await scope.findByKey(key);
-      if (prior !== null) return replayOrConflict(prior, digest);
+      if (prior !== null) {
+        return isOwn(prior) ? replayOrConflict(prior, digest) : { status: "conflict", key };
+      }
       const stake = await scope.findByKey(betKey("stake", betId));
       if (stake === null) return { status: "unknown-bet", betId };
+      if (!isOwn(stake)) return { status: "conflict", key: stake.key };
       const terminal = await scope.findTerminal(betId);
       if (terminal !== null && isTerminalKind(terminal.kind)) {
         return { status: "already-settled", betId, settledBy: terminal.kind };
       }
       const s = stake.amountMinor;
-      const { playerId, currency } = stake;
       let amountMinor: bigint;
       let entries: readonly Entry[];
       switch (command.kind) {
@@ -275,9 +284,8 @@ export class InternalLedgerWallet implements WalletPort {
           break;
       }
       const credit = playerDelta(entries, playerId, currency);
-      if (credit > 0n) {
-        const account = await scope.lockPlayerAccount(playerId, currency);
-        if ((account?.balanceMinor ?? 0n) > MAX_MINOR - credit) return NOT_REPRESENTABLE;
+      if (credit > 0n && (account?.balanceMinor ?? 0n) > MAX_MINOR - credit) {
+        return NOT_REPRESENTABLE;
       }
       return append(scope, {
         kind: command.kind,
@@ -287,7 +295,7 @@ export class InternalLedgerWallet implements WalletPort {
         currency,
         betId,
         roundNumber: stake.roundNumber,
-        authorityEpoch: epoch,
+        authorityEpoch,
         amountMinor,
         stakeMinor: s,
         entries,

@@ -170,12 +170,9 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     expect(codeOf(LEDGER_ADAPTER)).toMatch(/class PgLedgerStore implements LedgerStore\b/);
   });
 
-  it("the PostgreSQL adapter imports only the ledger, persistence/db and node:crypto; never settlement", () => {
+  it("the PostgreSQL adapter imports only the ledger and persistence/db; never settlement", () => {
     for (const spec of specifiers(LEDGER_ADAPTER)) {
-      if (!spec.startsWith(".")) {
-        expect(spec, spec).toBe("node:crypto");
-        continue;
-      }
+      expect(spec.startsWith("."), spec).toBe(true);
       const target = resolve(dirname(LEDGER_ADAPTER), spec);
       expect(
         inside(target, LEDGER_DIR) || target === join(SERVER_SRC, "persistence", "db"),
@@ -183,6 +180,14 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       ).toBe(true);
     }
     expect(codeOf(LEDGER_ADAPTER)).not.toMatch(/InternalLedgerWallet|WalletPort|settlement/);
+  });
+
+  it("O-9 Option C: only the migration runner and the administrator's hardening name an advisory-lock function", () => {
+    const users = walk(SERVER_SRC).filter((f) => /pg_(try_)?advisory_/.test(codeOf(f)));
+    expect(users.map((f) => relative(SERVER_SRC, f)).sort()).toEqual([
+      join("persistence", "migrate.ts"),
+      join("persistence", "roles.ts"),
+    ]);
   });
 
   it("P8-9c-1: the reconciliation reader imports only the ledger and persistence/db; nothing imports it", () => {
@@ -595,6 +600,8 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     expect(s.status === "ok" && s.balance.balanceMinor).toBe(18_014_398_509_481_986n);
     const w = await wallet.settleWin({
       betId: B,
+      playerId: P,
+      currency: "AQC",
       kind: "jackpot",
       payoutMinor: odd * 100n + 1n, // 900719925474099301 ≤ MAX_MINOR
       authorityEpoch: 1n,
@@ -626,6 +633,8 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     expect((await place(1, MAX_MINOR)).status).toBe("ok");
     const win = await wallet.settleWin({
       betId: bet(1),
+      playerId: P,
+      currency: "AQC",
       kind: "cashout",
       payoutMinor: MAX_MINOR,
       authorityEpoch: 1n,
@@ -637,14 +646,22 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     expect(
       await wallet.settleWin({
         betId: bet(2),
+        playerId: P,
+        currency: "AQC",
         kind: "jackpot",
         payoutMinor: MAX_MINOR,
         authorityEpoch: 1n,
       }),
     ).toEqual({ status: "not-representable" });
-    expect((await wallet.voidBet({ betId: bet(2), authorityEpoch: 1n })).status).toBe("ok");
+    expect(
+      (await wallet.voidBet({ betId: bet(2), playerId: P, currency: "AQC", authorityEpoch: 1n }))
+        .status,
+    ).toBe("ok");
     expect((await place(3, MAX_MINOR)).status).toBe("ok");
-    expect((await wallet.settleLoss({ betId: bet(3), authorityEpoch: 1n })).status).toBe("ok");
+    expect(
+      (await wallet.settleLoss({ betId: bet(3), playerId: P, currency: "AQC", authorityEpoch: 1n }))
+        .status,
+    ).toBe("ok");
     expect((await place(4, 1n)).status).toBe("insufficient-funds");
 
     const report = reconcile(store.snapshot());

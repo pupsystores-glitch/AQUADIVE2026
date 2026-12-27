@@ -46,8 +46,8 @@ interface Seeded {
   readonly wallet: InternalLedgerWallet;
   readonly players: string[];
   readonly rounds: [bigint, bigint];
-  /** Bet ids that stay open. */
-  readonly open: string[];
+  /** The bets that stay open. */
+  readonly open: { readonly betId: string; readonly playerId: string }[];
 }
 
 /**
@@ -60,7 +60,7 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
   const players = await addPlayers(db.admin, n);
   await setLease(db.admin, 1n);
   const rounds: [bigint, bigint] = [await addRound(db.admin, 1n), await addRound(db.admin, 1n)];
-  const open: string[] = [];
+  const open: { betId: string; playerId: string }[] = [];
   const ok = (r: { status: string }) => {
     if (r.status !== "ok") throw new Error(`seed: ${r.status}`);
   };
@@ -84,6 +84,8 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
         ok(
           await wallet.settleWin({
             betId: a,
+            playerId,
+            currency: AQC,
             kind: "cashout",
             payoutMinor: stakeA * 2n,
             authorityEpoch: 1n,
@@ -91,15 +93,17 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
         );
         break;
       case 1:
-        ok(await wallet.settleLoss({ betId: a, authorityEpoch: 1n }));
+        ok(await wallet.settleLoss({ betId: a, playerId, currency: AQC, authorityEpoch: 1n }));
         break;
       case 2:
-        ok(await wallet.voidBet({ betId: a, authorityEpoch: 1n }));
+        ok(await wallet.voidBet({ betId: a, playerId, currency: AQC, authorityEpoch: 1n }));
         break;
       default:
         ok(
           await wallet.settleWin({
             betId: a,
+            playerId,
+            currency: AQC,
             kind: "jackpot",
             payoutMinor: stakeA,
             authorityEpoch: 1n,
@@ -116,8 +120,8 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
         authorityEpoch: 1n,
       }),
     );
-    if (i % 3 === 0) open.push(b);
-    else ok(await wallet.settleLoss({ betId: b, authorityEpoch: 1n }));
+    if (i % 3 === 0) open.push({ betId: b, playerId });
+    else ok(await wallet.settleLoss({ betId: b, playerId, currency: AQC, authorityEpoch: 1n }));
   };
   for (let i = 0; i < n; i += 8) {
     await Promise.all(players.slice(i, i + 8).map((p, j) => one(p, i + j)));
@@ -377,12 +381,25 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
             })
           ).status,
         ).toBe("ok");
-        expect((await seeded.wallet.settleLoss({ betId: bet, authorityEpoch: 1n })).status).toBe(
-          "ok",
-        );
+        expect(
+          (
+            await seeded.wallet.settleLoss({
+              betId: bet,
+              playerId: p!,
+              currency: AQC,
+              authorityEpoch: 1n,
+            })
+          ).status,
+        ).toBe("ok");
         // A projection of an existing account (already paged or not) moves too.
         expect(
-          (await seeded.wallet.voidBet({ betId: seeded.open.pop()!, authorityEpoch: 1n })).status,
+          (
+            await seeded.wallet.voidBet({
+              ...seeded.open.pop()!,
+              currency: AQC,
+              authorityEpoch: 1n,
+            })
+          ).status,
         ).toBe("ok");
       },
     });

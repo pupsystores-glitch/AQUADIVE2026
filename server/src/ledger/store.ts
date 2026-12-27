@@ -9,9 +9,11 @@
 //   - every append made by `work` commits together, or none does;
 //   - if `work` throws, the unit is rolled back and the error is rethrown unchanged;
 //   - a refusal decided by `work` (it returns without appending) commits nothing.
-// The required order inside a unit (L-4): idempotency lookup → lock the player row (SELECT … FOR
-// UPDATE) → balance check → insert the transaction and its entries → update the projected balance.
-// Only the player row is ever locked, so units cannot deadlock (docs/09 §20.3).
+// The required order inside a unit (L-4; O-9 Option C): lock the player's account → idempotency and
+// bet lookups → balance check → insert the transaction and its entries → update the projected
+// balance. A lookup or an append before lockPlayerAccount(), an append for any other account and a
+// second account are refused ("rejected"): the account is what serializes the units of one bet, so
+// a lookup made without it could miss a unit still in flight. A unit locks one account at most.
 //
 // Obligations of every implementation, which the PostgreSQL adapter must enforce in the database
 // as constraints and triggers (L-7), not only in application code:
@@ -28,7 +30,9 @@
 // wallet can say exactly what is known (docs/09 §36.3, A9):
 //   unavailable    the unit did not run or was rolled back before COMMIT was sent: nothing applied;
 //   rejected       the store refused a write (a constraint or trigger): rolled back, nothing
-//                  applied; this signals a defect in the caller and must be investigated;
+//                  applied; this signals a defect in the caller and must be investigated, except
+//                  when units on two accounts raced for one idempotency key: the loser is
+//                  rejected, and its next attempt finds the committed key (a conflict);
 //   indeterminate  COMMIT was sent and no answer arrived: the unit may or may not have committed.
 
 import type { LedgerTransaction, PlayerAccountState, PostingPlan } from "./types";
@@ -60,7 +64,10 @@ export interface LedgerScope {
   findByKey(key: string): Promise<LedgerTransaction | null>;
   /** The bet's terminal settlement (cashout, loss, jackpot or void), or null. */
   findTerminal(betId: string): Promise<LedgerTransaction | null>;
-  /** Locks the player's account until the unit ends; its state, or null if it has none yet. */
+  /**
+   * Locks the player's account until the unit ends; its state, or null if it has none yet. The
+   * first operation of every unit.
+   */
   lockPlayerAccount(playerId: string, currency: string): Promise<PlayerAccountState | null>;
   /**
    * Appends one transaction, creating the player account on its first credit and projecting the

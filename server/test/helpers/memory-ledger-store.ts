@@ -6,13 +6,16 @@
 // Mirrored rules (the obligations listed in src/ledger/store.ts):
 //   - one unit at a time: transact() is serialized by a FIFO lock (stronger than PostgreSQL's
 //     per-player row lock; it models "the decision runs under the lock", nothing more);
+//   - lock order (store.ts): lockPlayerAccount() comes first; a lookup or an append without it, a
+//     second account, and an append for another account are refused;
 //   - every scope operation yields to the event loop first, so a broken serialization would let
 //     concurrent units interleave between their reads and their writes;
 //   - appends are staged in the unit and applied in one synchronous step at commit: a unit that
 //     throws, is fenced or fails commits nothing;
 //   - append() enforces the database constraints as a backstop (LedgerStoreError "rejected"):
 //     validatePosting(), entries in the plan's currency, a unique key, one terminal settlement per
-//     bet, a terminal only after a committed stake, an epoch on exactly the round-scoped kinds, and
+//     bet, a terminal only after a committed stake of the same player, currency, amount and round
+//     (migration 0006 R-4), an epoch on exactly the round-scoped kinds, and
 //     player balances in [0, MAX_MINOR]; commit re-checks key and terminal uniqueness and applies
 //     balance DELTAS to the committed rows (as `UPDATE … SET balance = balance + $delta` would);
 //   - the fence: a round-scoped append whose epoch is not `currentEpoch` answers `stale-epoch` and
@@ -81,8 +84,15 @@ class Unit {
     { playerId: string; currency: string; delta: bigint; seq: bigint }
   >();
   poisoned = false;
+  /** The one account this unit locked (its playerKey), or null. */
+  private locked: string | null = null;
 
   constructor(private readonly store: MemoryLedgerStore) {}
+
+  private requireLock(): string {
+    if (this.locked === null) throw reject("the player account must be locked first");
+    return this.locked;
+  }
 
   find(key: string): LedgerTransaction | null {
     return this.stagedByKey.get(key) ?? this.store.committedByKey(key);
@@ -108,19 +118,29 @@ class Unit {
   readonly scope: LedgerScope = {
     findByKey: async (key) => {
       await yieldNow();
+      this.requireLock();
       return this.find(key);
     },
     findTerminal: async (betId) => {
       await yieldNow();
+      this.requireLock();
       return this.terminal(betId);
     },
     lockPlayerAccount: async (playerId, currency) => {
       await yieldNow();
+      const key = playerKey(playerId, currency);
+      if (this.locked !== null && this.locked !== key) {
+        throw reject("a ledger unit locks one player account at most");
+      }
+      this.locked = key;
       return this.account(playerId, currency);
     },
     append: async (plan): Promise<AppendResult> => {
       await yieldNow();
       if (this.poisoned) throw reject("the unit was aborted by an earlier statement");
+      if (this.requireLock() !== playerKey(plan.playerId, plan.currency)) {
+        throw reject(`${plan.key}: the locked account is not the transaction's`);
+      }
       const roundScoped = plan.kind !== "grant";
       if (roundScoped !== (plan.authorityEpoch !== null)) {
         throw reject(`${plan.key}: epoch must be set exactly on round-scoped kinds`);
@@ -136,8 +156,17 @@ class Unit {
       }
       if (this.find(plan.key) !== null) throw reject(`${plan.key}: duplicate idempotency key`);
       if (isTerminalKind(plan.kind)) {
-        if (plan.betId === null || this.find(`stake:${plan.betId}`) === null) {
+        const stake = plan.betId === null ? null : this.find(`stake:${plan.betId}`);
+        if (plan.betId === null || stake === null) {
           throw reject(`${plan.key}: terminal settlement without a committed stake`);
+        }
+        if (
+          stake.playerId !== plan.playerId ||
+          stake.currency !== plan.currency ||
+          stake.amountMinor !== plan.stakeMinor ||
+          stake.roundNumber !== plan.roundNumber
+        ) {
+          throw reject(`${plan.key}: settlement differs from its stake`);
         }
         if (this.terminal(plan.betId) !== null) throw reject(`${plan.key}: bet already settled`);
       }

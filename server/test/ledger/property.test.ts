@@ -95,6 +95,9 @@ class Rng {
 // ---------------------------------------------------------------------------------------------
 // Operations and the independent reference model.
 
+/** The bet a settlement names, with the player and currency its caller believes it has. */
+type Settled = { betId: string; playerId: string; currency: string; epoch: bigint };
+
 type Op =
   | { t: "grant"; playerId: string; currency: string; amountMinor: bigint }
   | {
@@ -106,8 +109,8 @@ type Op =
       roundNumber: bigint;
       epoch: bigint;
     }
-  | { t: "win"; betId: string; kind: WinKind; payoutMinor: bigint; epoch: bigint }
-  | { t: "loss" | "void"; betId: string; epoch: bigint }
+  | ({ t: "win"; kind: WinKind; payoutMinor: bigint } & Settled)
+  | ({ t: "loss" | "void" } & Settled)
   | { t: "balance"; playerId: string; currency: string }
   | { t: "bump-epoch" };
 
@@ -247,14 +250,18 @@ class Model {
         if (!UUID_RE.test(op.betId)) return inv("bet-id");
         const payout = op.t === "win" ? op.payoutMinor : 0n;
         if (op.t === "win" && !validAmount(payout)) return inv("amount");
+        if (!UUID_RE.test(op.playerId)) return inv("player-id");
+        if (!CURRENCY_RE.test(op.currency)) return inv("currency");
         if (!validPositive64(op.epoch)) return inv("epoch");
         const key = `${kind}:${op.betId}`;
         const content = op.t === "win" ? `${kind}|${op.betId}|${payout}` : `${kind}|${op.betId}`;
         const prior = this.contents.get(key);
-        if (prior !== undefined)
-          return { status: prior === content ? "replayed" : "conflict", key };
         const bet = this.bets.get(op.betId);
+        const own = bet?.playerId === op.playerId && bet.currency === op.currency;
+        if (prior !== undefined)
+          return { status: own && prior === content ? "replayed" : "conflict", key };
         if (bet === undefined) return { status: "unknown-bet" };
+        if (!own) return { status: "conflict", key: `stake:${op.betId}` };
         if (bet.terminal !== null)
           return { status: "already-settled", settledBy: bet.terminal.kind };
         if (op.t === "win" && payout < bet.stake) return inv("payout-below-stake");
@@ -356,10 +363,23 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
       epoch: epoch(),
     };
   };
-  const settleOp = (betId: string, kind: TerminalKind, payout: bigint, e: bigint): Op =>
-    kind === "cashout" || kind === "jackpot"
-      ? { t: "win", betId, kind, payoutMinor: payout, epoch: e }
-      : { t: kind, betId, epoch: e };
+  /** A settlement naming its bet's own account, or (6%) another player or currency. */
+  const settleOp = (betId: string, kind: TerminalKind, payout: bigint, e: bigint): Op => {
+    const b = m.bets.get(betId);
+    const bet: Settled = {
+      betId,
+      playerId: b?.playerId ?? player(),
+      currency: b?.currency ?? currency(),
+      epoch: e,
+    };
+    if (r.chance(0.06)) {
+      if (r.chance(0.5)) bet.playerId = ctx.players.find((p) => p !== bet.playerId)!;
+      else bet.currency = ctx.currencies.find((c) => c !== bet.currency)!;
+    }
+    return kind === "cashout" || kind === "jackpot"
+      ? { t: "win", ...bet, kind, payoutMinor: payout }
+      : { t: kind, ...bet };
+  };
 
   /** A replay of a committed stake: exact, or with one content field changed (a conflict). */
   const replayStake = (): Op => {
@@ -436,7 +456,8 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
   }
   if (roll < 89) {
     // One malformed field.
-    switch (r.int(10)) {
+    const account = { playerId: player(), currency: "AQC" };
+    switch (r.int(12)) {
       case 0:
         return {
           t: "grant",
@@ -470,15 +491,20 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
       case 7:
         return {
           t: "win",
+          ...account,
           betId: r.pick([...betIds, r.uuid()]),
           kind: "cashout",
           payoutMinor: r.pick([0n, MAX_MINOR + 1n]),
           epoch: m.epoch,
         };
       case 8:
-        return { t: "loss", betId: `${r.uuid()}:x`, epoch: m.epoch };
+        return { t: "loss", ...account, betId: `${r.uuid()}:x`, epoch: m.epoch };
+      case 9:
+        return { t: "loss", ...account, playerId: "p1", betId: r.uuid(), epoch: m.epoch };
+      case 10:
+        return { t: "void", ...account, currency: "aqc", betId: r.uuid(), epoch: m.epoch };
       default:
-        return { t: "void", betId: r.pick([...betIds, r.uuid()]), epoch: 0n };
+        return { t: "void", ...account, betId: r.pick([...betIds, r.uuid()]), epoch: 0n };
     }
   }
   if (!concurrent && roll < 95) {
@@ -500,6 +526,7 @@ type Outcome = {
   reason?: string;
   settledBy?: string;
   applied?: string;
+  key?: string;
   transaction?: LedgerTransaction;
   balance?: PlayerBalance;
 };
@@ -513,9 +540,9 @@ function execute(wallet: WalletPort, op: Op): Promise<Outcome> {
     case "win":
       return wallet.settleWin({ ...op, authorityEpoch: op.epoch });
     case "loss":
-      return wallet.settleLoss({ betId: op.betId, authorityEpoch: op.epoch });
+      return wallet.settleLoss({ ...op, authorityEpoch: op.epoch });
     case "void":
-      return wallet.voidBet({ betId: op.betId, authorityEpoch: op.epoch });
+      return wallet.voidBet({ ...op, authorityEpoch: op.epoch });
     case "balance":
       return wallet.balance(op.playerId, op.currency);
     case "bump-epoch":
@@ -533,6 +560,8 @@ interface Stats {
   zeroHouseLeg: number;
   maxMinorAmounts: number;
   faults: number;
+  /** Settlements refused because they named another player or currency than the stake. */
+  wrongAccount: number;
 }
 const newStats = (): Stats => ({
   ops: 0,
@@ -541,6 +570,7 @@ const newStats = (): Stats => ({
   zeroHouseLeg: 0,
   maxMinorAmounts: 0,
   faults: 0,
+  wrongAccount: 0,
 });
 const tally = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
 
@@ -585,6 +615,10 @@ class Harness {
     }
     if (out.status !== exp.status) fail("status mismatch");
     if (exp.reason !== undefined && out.reason !== exp.reason) fail("reason mismatch");
+    if (out.status === "conflict") {
+      if (out.key !== exp.key) fail("conflict key mismatch");
+      if (op.t !== "stake" && exp.key!.startsWith("stake:")) this.stats.wrongAccount += 1;
+    }
     if (exp.settledBy !== undefined && out.settledBy !== exp.settledBy) fail("settledBy mismatch");
     if (op.t === "balance" && out.status === "ok") {
       if (show(out.balance) !== show(exp.balance)) fail("balance mismatch");
@@ -792,7 +826,7 @@ describe("ledger property test (seeded, 100,000 operations)", () => {
     const ms = Math.round(performance.now() - started);
     console.info(
       `[P8-9a property] master seed ${hex(MASTER_SEED)}: ${stats.ops} operations in ${indices.length} sequences, ${ms} ms; ` +
-        `faults ${stats.faults}; zero-house-leg wins ${stats.zeroHouseLeg}; ±MAX_MINOR legs ${stats.maxMinorAmounts}\n` +
+        `faults ${stats.faults}; wrong-account settlements ${stats.wrongAccount}; zero-house-leg wins ${stats.zeroHouseLeg}; ±MAX_MINOR legs ${stats.maxMinorAmounts}\n` +
         `  ops ${show(Object.fromEntries(stats.byOp))}\n  outcomes ${show(Object.fromEntries(stats.byStatus))}`,
     );
     if (ONLY_SEQUENCE !== null) return;
@@ -815,6 +849,7 @@ describe("ledger property test (seeded, 100,000 operations)", () => {
     expect(stats.zeroHouseLeg).toBeGreaterThanOrEqual(100);
     expect(stats.maxMinorAmounts).toBeGreaterThanOrEqual(10);
     expect(stats.faults).toBeGreaterThanOrEqual(300);
+    expect(stats.wrongAccount).toBeGreaterThanOrEqual(100);
   }, 600_000);
 
   it(`concurrent batches equal the serial model: ${CONCURRENT_SEQUENCES} × ${BATCHES} × ${BATCH_SIZE} operations`, async () => {

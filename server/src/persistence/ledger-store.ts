@@ -10,26 +10,34 @@
 // One unit = one PostgreSQL transaction at READ COMMITTED on one pooled connection:
 //
 //   BEGIN ISOLATION LEVEL READ COMMITTED
-//   1  SELECT pg_advisory_xact_lock(subject)      G-1: its OWN statement, before the first lookup
+//   1  player account: SELECT … FOR UPDATE, or (none) INSERT 0/0 ON CONFLICT DO NOTHING + FOR UPDATE
 //   2  idempotency / stake / terminal lookups     each a new statement: a new snapshot that sees
-//                                                 every unit that held the subject before
-//   3  player row: SELECT … FOR UPDATE, or (none) INSERT 0/0 ON CONFLICT DO NOTHING + FOR UPDATE
-//   4  round-scoped kinds: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows: fenced)
-//   5  INSERT the transaction (fence_epoch trigger, AQ001 → fenced), its legs, the projection
+//                                                 every unit that held the account before
+//   3  round-scoped kinds: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows: fenced)
+//   4  INSERT the transaction (fence_epoch trigger, AQ001 → fenced), its legs, the projection
 //   COMMIT — sent alone, and only if ≥ 1 append succeeded, nothing was fenced and no statement
 //   failed; otherwise ROLLBACK (a refused, replayed or fenced unit leaves nothing, not even an
 //   empty account: G-4; migration 0006 refuses one at COMMIT too).
 //
-// Subject (G-1). The subject of a unit is the fact its key names: the bet (`stake:`, `cashout:`,
-// `loss:`, `jackpot:`, `void:` keys) or, for a grant, the player. Units on one subject serialize,
-// so a lookup can never race the insert of the same key or of the bet's terminal settlement: the
-// unique indexes are backstops, and a unique violation is a defect (`rejected`), never a replay.
-// A unit locks one subject at most.
+// Serialization (O-9 Option C; it replaces the advisory subject lock of G-1). The player account row
+// (player, currency) is the one lock of a unit, taken before its first lookup: a lookup or an append
+// without it is a defect. Every fact of a bet names the same account (migration 0006 R-4, AQ030), so
+// all units of one bet serialize on it, settlements without a player leg (a loss) included: a void
+// waits for a stake still in flight and then sees it committed, or sees nothing. Two units that
+// create the same absent account serialize on its unique index; the second then locks the committed
+// row, or creates it itself if the first rolled back.
 //
-// Lock order (G-3), the same in every unit: subject advisory lock → player row FOR UPDATE → lease
-// row FOR KEY SHARE (then the foreign-key KEY SHARE locks of the inserts). A unit holds one player
-// row at most. Taking the lease first and a player second (LeaseKeeper.fenced() around a ledger
-// unit) would invert it: P8-10 must not do that.
+// Units on DIFFERENT accounts are not serialized. If two of them carry one idempotency key (one bet
+// id for two players or currencies; one player's initial grant in two currencies) and both looked
+// before either committed, the later INSERT waits on the key's unique index: if the first commits,
+// it fails (23505) as `rejected` and is rolled back whole; if the first rolls back, it proceeds. The
+// next attempt of the refused command finds the committed key and is a `conflict` (owner decision
+// D3). On ONE account a unique violation is a defect; it is never reported as a replay.
+//
+// Lock order (G-3), the same in every unit: player account row FOR UPDATE → lease row FOR KEY SHARE
+// (then the inserts: unique keys and foreign-key KEY SHARE locks). A unit holds one player account
+// at most. Taking the lease first and an account second (LeaseKeeper.fenced() around a ledger unit)
+// would invert it: P8-10 must not do that.
 //
 // Failures (store.ts; gate §3.10):
 //   unavailable    the pool or BEGIN failed, a statement failed for an operational reason (lock or
@@ -37,7 +45,8 @@
 //                  COMMIT answered 40001 / 40P01: rolled back, nothing applied;
 //   rejected       a statement broke a rule (class 22 / 23, 42501, AQ0xx), COMMIT was refused by
 //                  a deferred check (class 23, AQ0xx) or answered ROLLBACK, or the unit itself was
-//                  misused: rolled back, nothing applied; a defect to investigate;
+//                  misused: rolled back, nothing applied; a defect to investigate, except the
+//                  cross-account key race above;
 //   indeterminate  COMMIT was sent and no usable answer came back (connection lost, 08xxx, 57P0x,
 //                  no SQLSTATE, anything else): it may or may not have committed. Nothing is
 //                  retried here: the caller retries the SAME command and its key decides.
@@ -47,7 +56,6 @@
 // 64-bit values cross the driver as text both ways and become `bigint` through a strict pattern;
 // no amount is ever a JavaScript number.
 
-import { createHash } from "node:crypto";
 import { isLedgerId } from "../ledger/keys";
 import { isCurrencyCode } from "../ledger/money";
 import { playerDelta, validatePosting } from "../ledger/posting";
@@ -108,21 +116,13 @@ const SELECT_TRANSACTION = `SELECT t.seq::text AS seq, t.idempotency_key AS key,
          WHERE e.tx_seq = t.seq) AS entries
   FROM ledger_transactions t`;
 
-/** The unit's subject named by an idempotency key (`bet:<id>` or `player:<id>`), or null. */
+/** The business subject an idempotency key names (`bet:<id>` or `player:<id>`), or null. */
 export function subjectOfKey(key: string): string | null {
   const grant = GRANT_KEY.exec(key);
   if (grant !== null) return isLedgerId(grant[1]) ? `player:${grant[1]}` : null;
   const bet = BET_KEY.exec(key);
   if (bet !== null) return isLedgerId(bet[1]) ? `bet:${bet[1]}` : null;
   return null;
-}
-
-/** The advisory-lock key of a subject: the first 8 bytes of SHA-256 as a signed bigint. */
-export function subjectLockKey(subject: string): bigint {
-  return createHash("sha256")
-    .update(`aquadive|ledger|${subject}`, "utf8")
-    .digest()
-    .readBigInt64BE(0);
 }
 
 /** How a failed statement inside a unit (before COMMIT) is reported. Nothing was applied. */
@@ -251,7 +251,6 @@ class PgUnit {
   failure: LedgerStoreError | null = null;
   private closed = false;
   private inflight: Promise<unknown> | null = null;
-  private subject: string | null = null;
   private player: { playerId: string; currency: string; accountId: string } | null = null;
 
   constructor(
@@ -305,20 +304,10 @@ class PgUnit {
     }
   }
 
-  /** G-1: the subject lock, as its own statement, before any lookup and any row lock. */
-  private async lockSubject(subject: string): Promise<void> {
-    if (this.subject === subject) return;
-    if (this.subject !== null) throw defect("a ledger unit locks one subject at most");
-    if (this.player !== null) throw defect("the subject lock must precede the player lock");
-    await this.query(
-      "SELECT pg_advisory_xact_lock($1::bigint)",
-      [subjectLockKey(subject).toString()],
-      "subject lock",
-    );
-    this.subject = subject;
-  }
-
-  /** G-4: lock the player's row, creating it at 0/0 (uncommitted) when it does not exist. */
+  /**
+   * The unit's one lock, before any lookup: the player's account row, created at 0/0 (uncommitted,
+   * G-4) when it does not exist.
+   */
   private async lockPlayer(playerId: string, currency: string): Promise<PlayerAccountState | null> {
     if (!isLedgerId(playerId) || !isCurrencyCode(currency)) throw defect("invalid player account");
     const held = this.player;
@@ -346,6 +335,12 @@ class PgUnit {
     const state = toAccount(playerId, currency, row);
     // An account with no transaction yet is "none yet" (store.ts), exactly like the test oracle.
     return state.ledgerSeq === 0n ? null : state;
+  }
+
+  /** Every lookup and append runs under the account lock: without it, it could miss a unit in flight. */
+  private lockedAccount(): { playerId: string; currency: string; accountId: string } {
+    if (this.player === null) throw defect("the player account must be locked first");
+    return this.player;
   }
 
   private async system(currency: string): Promise<SystemAccounts> {
@@ -386,12 +381,10 @@ class PgUnit {
     }
     const subject = plan.kind === "grant" ? `player:${plan.playerId}` : `bet:${plan.betId}`;
     if (subjectOfKey(plan.key) !== subject) throw defect(`${plan.key}: key and plan disagree`);
-
-    await this.lockSubject(subject);
-    const held = this.player;
-    const holdsPlayer =
-      held !== null && held.playerId === plan.playerId && held.currency === plan.currency;
-    if (playerLegs.length > 0 && !holdsPlayer) await this.lockPlayer(plan.playerId, plan.currency);
+    const { playerId, currency, accountId } = this.lockedAccount();
+    if (playerId !== plan.playerId || currency !== plan.currency) {
+      throw defect(`${plan.key}: the locked account is not the transaction's`);
+    }
 
     if (plan.authorityEpoch !== null) {
       // G-2: the P8-7 lease check. KEY SHARE conflicts with a takeover's FOR UPDATE, so a
@@ -445,7 +438,7 @@ class PgUnit {
     }
 
     const accountIds = plan.entries.map((e) =>
-      e.account.owner === "player" ? this.player!.accountId : system[e.account.owner],
+      e.account.owner === "player" ? accountId : system[e.account.owner],
     );
     const legs = await this.query(
       `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
@@ -469,7 +462,7 @@ class PgUnit {
         `UPDATE ledger_accounts SET balance_minor = balance_minor + $1::bigint, ledger_seq = $2::bigint
           WHERE id = $3::bigint
           RETURNING balance_minor::text AS balance_minor, ledger_seq::text AS ledger_seq`,
-        [delta.toString(), seq.toString(), this.player!.accountId],
+        [delta.toString(), seq.toString(), accountId],
         "projection",
       );
       if (u.rows.length !== 1) throw defect(`${plan.key}: projection matched no account`);
@@ -478,20 +471,12 @@ class PgUnit {
       // No player leg (a loss): the player's account is unchanged; report it as it stands.
       const a = await this.query(
         `SELECT balance_minor::text AS balance_minor, ledger_seq::text AS ledger_seq
-           FROM ledger_accounts
-          WHERE owner_kind = 'player' AND player_id = $1::uuid AND currency = $2`,
-        [plan.playerId, plan.currency],
+           FROM ledger_accounts WHERE id = $1::bigint`,
+        [accountId],
         "player account",
       );
-      account =
-        a.rows.length === 1
-          ? toAccount(plan.playerId, plan.currency, a.rows[0]!)
-          : Object.freeze({
-              playerId: plan.playerId,
-              currency: plan.currency,
-              balanceMinor: 0n,
-              ledgerSeq: 0n,
-            });
+      if (a.rows.length !== 1) throw defect(`${plan.key}: the locked account is missing`);
+      account = toAccount(plan.playerId, plan.currency, a.rows[0]!);
     }
     this.appended += 1;
     return { status: "appended", transaction: freezeTransaction(plan, seq), account };
@@ -506,15 +491,14 @@ class PgUnit {
   readonly scope: LedgerScope = Object.freeze({
     findByKey: (key: string) =>
       this.run(async () => {
-        const subject = subjectOfKey(key);
-        if (subject === null) throw defect("malformed idempotency key");
-        await this.lockSubject(subject);
+        if (subjectOfKey(key) === null) throw defect("malformed idempotency key");
+        this.lockedAccount();
         return this.find("t.idempotency_key = $1", key);
       }),
     findTerminal: (betId: string) =>
       this.run(async () => {
         if (!isLedgerId(betId)) throw defect("malformed bet id");
-        await this.lockSubject(`bet:${betId}`);
+        this.lockedAccount();
         return this.find(`t.bet_id = $1::uuid AND t.kind IN ${TERMINAL_SQL}`, betId);
       }),
     lockPlayerAccount: (playerId: string, currency: string) =>

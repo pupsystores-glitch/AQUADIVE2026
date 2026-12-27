@@ -492,7 +492,7 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       signature,
       built_in: true,
       public_execute: false,
-      execute: signature === ADVISORY_ALLOWED.signature,
+      execute: role === ROLES.migrator && signature === ADVISORY_ALLOWED.signature,
       grant_option: false,
       ...patch,
     }));
@@ -604,9 +604,13 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       [...LEAST, ADVISORY[0]!],
     ],
     [
-      "a missing grant, seen on the data pool only",
-      { "aquadive-data advisory": catalog(ROLES.app, { execute: false }) },
-      { stage: "role", detail: "advisory-missing" },
+      "the app grant of the former policy, seen on the data pool only",
+      {
+        "aquadive-data advisory": catalog(ROLES.app).map((r) =>
+          r.signature === ADVISORY_ALLOWED.signature ? { ...r, execute: true } : r,
+        ),
+      },
+      { stage: "role", detail: "advisory-excess" },
       [...LEAST, ...ADVISORY],
     ],
     [
@@ -693,6 +697,11 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       { stage: "role", detail: "advisory-excess" },
     ],
     ["another role", catalog(ROLES.app), { stage: "role", detail: "unexpected-role" }],
+    [
+      "a missing migration-lock grant",
+      catalog(ROLES.migrator, { execute: false }),
+      { stage: "role", detail: "advisory-missing" },
+    ],
     ["a failing check", failing("28P01"), { stage: "database", detail: "28P01" }],
   ])(
     "--migrate 1 refuses %s: migrate() never runs and nothing else is opened",
@@ -996,12 +1005,20 @@ describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
         expect([role, await refusalOf(h)]).toEqual([role, { stage: "role", detail }]);
       }
 
-      await owner.query(UNHARDEN);
-      expect(await refusalOf(start("unhardened", "random", { env: app }))).toEqual({
-        stage: "role",
-        detail: "advisory-excess",
-      });
-      await harden(owner);
+      // PostgreSQL's default, and a database hardened under the former policy (app keeps the lock).
+      const former = `GRANT EXECUTE ON FUNCTION pg_catalog.${ADVISORY_ALLOWED.signature} TO ${ROLES.app}`;
+      for (const [name, ddl] of [
+        ["unhardened", UNHARDEN],
+        ["former-policy", former],
+      ] as const) {
+        await owner.query(ddl);
+        const h = start(name, "random", { env: app });
+        expect([name, await refusalOf(h)]).toEqual([
+          name,
+          { stage: "role", detail: "advisory-excess" },
+        ]);
+        await harden(owner);
+      }
 
       const last = readMigrations(MIGRATIONS).at(-1)!;
       await owner.query("DELETE FROM schema_migrations WHERE version = $1", [last.version]);

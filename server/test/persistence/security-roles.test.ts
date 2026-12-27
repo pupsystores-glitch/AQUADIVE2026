@@ -154,7 +154,7 @@ describe("O-9 advisory-lock hardening (static and scripted administrator, NOT da
     (n) => `pg_try_advisory_${n}`,
   );
 
-  it("the inventory is PostgreSQL 16's 21 signatures; app and migrator keep only xact_lock(bigint)", () => {
+  it("the inventory is PostgreSQL 16's 21 signatures; only the migrator keeps xact_lock(bigint)", () => {
     const expected = [...PAIRED, ...TRY].flatMap((n) => [`${n}(bigint)`, `${n}(integer, integer)`]);
     expected.push("pg_advisory_unlock_all()");
     expect(expected).toHaveLength(21);
@@ -162,7 +162,7 @@ describe("O-9 advisory-lock hardening (static and scripted administrator, NOT da
     expect(Object.isFrozen(ADVISORY_FUNCTIONS)).toBe(true);
     expect(ADVISORY_ALLOWED).toEqual({
       signature: "pg_advisory_xact_lock(bigint)",
-      roles: ["aquadive_app", "aquadive_migrator"],
+      roles: ["aquadive_migrator"],
     });
   });
 
@@ -193,7 +193,7 @@ describe("O-9 advisory-lock hardening (static and scripted administrator, NOT da
     );
     expect(revoke[2]!.split(", ")).toEqual(["PUBLIC", ...Object.values(ROLES)]);
     expect(sql.match(/\bGRANT EXECUTE ON\b[^;]+;/g)).toEqual([
-      "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint)\n    TO aquadive_app, aquadive_migrator;",
+      "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_xact_lock(bigint)\n    TO aquadive_migrator;",
     ]);
     expect(sql).not.toMatch(/\bCASCADE\b|\bON DATABASE\b|\bALL FUNCTIONS\b/);
   });
@@ -212,7 +212,7 @@ describe("verifyAdvisoryPrivileges (D-O9-4; scripted catalog rows, NOT database 
       signature,
       built_in: true,
       public_execute: false,
-      execute: (key === "app" || key === "migrator") && signature === ADVISORY_ALLOWED.signature,
+      execute: key === "migrator" && signature === ADVISORY_ALLOWED.signature,
       grant_option: false,
     }));
   const verdict = async (result: unknown, key: RoleKey = "app") => {
@@ -312,16 +312,16 @@ describe("verifyAdvisoryPrivileges (D-O9-4; scripted catalog rows, NOT database 
     ["PUBLIC on the allowed function", at(ALLOWED, { public_execute: true }), "advisory-excess"],
     ["another function", at(OTHER, { execute: true }), "advisory-excess"],
     ["a grant option on the allowed one", at(ALLOWED, { grant_option: true }), "advisory-excess"],
-    ["the allowed function not granted", at(ALLOWED, { execute: false }), "advisory-missing"],
+    ["the migration lock (the former policy)", at(ALLOWED, { execute: true }), "advisory-excess"],
   ])("app: refuses %s", async (_name, result, detail) => {
     expect(await verdict(result)).toBe(detail);
   });
 
-  it("migrator must keep xact_lock(bigint); identity, reader and auditor must not have it", async () => {
+  it("migrator must keep xact_lock(bigint); app, identity, reader and auditor must not have it", async () => {
     expect(await verdict(at(ALLOWED, { execute: false }, "migrator"), "migrator")).toBe(
       "advisory-missing",
     );
-    for (const key of ["identity", "reader", "auditor"] as const) {
+    for (const key of ["app", "identity", "reader", "auditor"] as const) {
       expect(await verdict(at(ALLOWED, { execute: true }, key), key)).toBe("advisory-excess");
     }
   });
@@ -1692,7 +1692,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     expect(await publicCanRun(admin)).toBe(0);
   });
 
-  it("effective matrix over every reachable role: app and migrator xact_lock(bigint) only; identity, reader, auditor nothing", async () => {
+  it("effective matrix over every reachable role: migrator xact_lock(bigint) only; app, identity, reader, auditor nothing", async () => {
     const r = await admin.query(
       `SELECT login.rolname AS role,
               p.proname || '(' || oidvectortypes(p.proargtypes) || ')' AS s
@@ -1710,10 +1710,10 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     );
   });
 
-  it("live: only app and migrator run xact_lock(bigint); every other call by any of the five roles is 42501", async () => {
+  it("live: only the migrator runs xact_lock(bigint); every other call by any of the five roles is 42501", async () => {
     for (const key of Object.keys(ROLES) as RoleKey[]) {
       const pool = db.rolePool(key, { max: 1 });
-      const keeps = key === "app" || key === "migrator";
+      const keeps = key === "migrator";
       for (const f of ADVISORY_FUNCTIONS) {
         const want = keeps && f === ADVISORY_ALLOWED.signature ? "ok" : "42501";
         expect([key, f, await txCode(pool, advisoryCall(f))]).toEqual([key, f, want]);
@@ -1770,7 +1770,7 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
       ),
     ).toBe("ok");
     for (const [ddl, sqlstate] of [
-      ["GRANT aquadive_app TO aquadive_identity", "AQ062"],
+      ["GRANT aquadive_migrator TO aquadive_identity", "AQ062"],
       ["GRANT aquadive_migrator TO aquadive_reader", "AQ062"],
       [
         "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO pg_monitor; GRANT pg_monitor TO aquadive_auditor",
@@ -1894,6 +1894,33 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
     }
   }, 60_000);
 
+  it("former policy (app keeps xact_lock): refused at startup; prepareSchema removes it, repeatably", async () => {
+    const own = await freshDatabase({ migrate: false });
+    try {
+      const owner = own.pool({ max: 1 });
+      const app = own.rolePool("app", { max: 1 });
+      const verdict = () => detailOf(verifyAdvisoryPrivileges(app, "app"));
+      const lock = () => txCode(app, advisoryCall(ADVISORY_ALLOWED.signature));
+      await owner.query(
+        `GRANT EXECUTE ON FUNCTION pg_catalog.${ADVISORY_ALLOWED.signature} TO ${ROLES.app}`,
+      );
+      expect([await verdict(), await lock()]).toEqual(["advisory-excess", "ok"]);
+      for (let run = 0; run < 2; run += 1) {
+        const c = await owner.connect();
+        try {
+          await prepareSchema(c);
+        } finally {
+          c.release();
+        }
+        expect([await verdict(), await lock()]).toEqual(["ok", "42501"]);
+      }
+      const migrator = own.rolePool("migrator", { max: 1 });
+      expect(await detailOf(verifyAdvisoryPrivileges(migrator, "migrator"))).toBe("ok");
+    } finally {
+      await own.drop();
+    }
+  }, 60_000);
+
   it("startup check: every widened, narrowed or linked variant is refused (rolled back)", async () => {
     const grant = (f: string, to: string) => `GRANT EXECUTE ON FUNCTION pg_catalog.${f} TO ${to}`;
     const kept = ADVISORY_ALLOWED.signature;
@@ -1914,12 +1941,11 @@ describePg("O-9 advisory-lock hardening on PostgreSQL (prepareSchema, per databa
         [`ALTER ROLE ${role} INHERIT`, "inherits"],
         [`ALTER ROLE ${role} CREATEDB`, "elevated"],
       ];
-      if (key !== "identity") {
-        cases.push([
-          `REVOKE EXECUTE ON FUNCTION pg_catalog.${kept} FROM ${role}`,
-          "advisory-missing",
-        ]);
-      }
+      cases.push(
+        key === "migrator"
+          ? [`REVOKE EXECUTE ON FUNCTION pg_catalog.${kept} FROM ${role}`, "advisory-missing"]
+          : [grant(kept, role), "advisory-excess"],
+      );
       // The migrator owns the database, so it is implicitly a member of pg_database_owner.
       cases.push([
         grant("pg_advisory_lock(bigint)", "pg_database_owner"),

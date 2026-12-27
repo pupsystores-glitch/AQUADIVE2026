@@ -773,6 +773,9 @@ Owner authorization "P8-9a — Play-Money Double-Entry Ledger Core" (2026-12-08)
 - **Posting rules (L-3, L-6, L-9).** With stake s, payout p, grant a, each in the bet's (or grant's) one currency: grant `issuance −a, player +a`; stake `player −s, escrow +s`; cashout and jackpot `escrow −s, house −(p − s), player +p` (requires p ≥ s: a payout below the stake is a multiplier below 1.00 and never credits, M1-D14); loss `escrow −s, house +s`; void `escrow −s, player +s`. Zero legs are omitted (the house leg when p = s). Every transaction is checked by `validatePosting()`: at least two legs, at most one per account, non-zero representable amounts, each leg in its account's currency, zero sum per currency. Every terminal kind removes exactly the stake from escrow.
 - **Idempotency (L-5).** Keys `grant:{playerId}:initial`, `stake:{betId}`, `cashout:{betId}`, `jackpot:{betId}`, `loss:{betId}`, `void:{betId}` (ids are canonical lowercase UUIDs, so no id contains `:`). Each transaction stores a SHA-256 content digest (`aquadive.ledger.v1`, canonical JSON field list). Same key and digest → `replayed` with the original transaction, no effect; same key, other digest → `conflict`, no effect. The authority epoch is recorded but is not content, so a settlement retried by a newer authority replays. A bet has at most one terminal settlement (`already-settled`), and only after a committed stake (`unknown-bet`).
 - **WalletPort (L-9).** `grant`, `reserveStake`, `settleWin` (cashout or jackpot, integer payout), `settleLoss`, `voidBet`, `balance → {balanceMinor, currency, ledgerSeq}`. Typed outcomes, never thrown: `ok`, `replayed`, `conflict`, `insufficient-funds`, `unknown-bet`, `already-settled`, `not-representable`, `stale-epoch`, `invalid`, `unavailable`. **`unavailable` is indeterminate for the caller** (A9): `applied: "no"` (did not run, rolled back, or refused by a store constraint) or `"unknown"` (COMMIT unanswered, or an unexpected error); the caller resolves it by retrying the same command. `grant` has no default amount and nothing calls it.
+
+> **Superseded in part (2026-12-27, §34.18).** The unit now locks the player's account first, before the idempotency lookup, and settlements also name their player and currency.
+
 - **Store contract (L-4, L-7).** `LedgerStore.transact(work)` is one atomic unit: idempotency lookup → lock the player row → balance check → append → project. The memory oracle serializes units with one FIFO lock, stages writes and applies them in one synchronous step, fences round-scoped writes by epoch (a fenced unit commits nothing), and re-checks the database constraints as a backstop. **It proves the rules in a test model only; it is no evidence for PostgreSQL isolation, row locks or constraints.**
 - **Reconciliation.** `reconcile(snapshot)` is a pure check: per-transaction seq order, key derivation, digest, structure and posting rule; terminal/stake consistency; historic player balance range; per-bet escrow; escrow = open stakes; zero total per currency; projected balance and `ledgerSeq` = derived. No job, metric or alert (P8-9c).
 - **Tests (2026-12-08, Node 24.21.0).** 124 passed, 0 failed, 0 skipped: posting 19, keys 11, reconcile 23, wallet 54, property 4, boundaries 13. The property test runs 1,000 seeded sequences × 100 operations (100,000) against an independent reference model, with ~1 % injected store faults, plus 40 × 5 concurrent batches × 50 operations; master seed `0x89a5eed1`; a failure prints its seed. Reproduce: `LEDGER_PROPERTY_SEED=0x… [LEDGER_PROPERTY_SEQUENCE=n] npx vitest run test/ledger/property.test.ts`. Focused mutation check: 18 / 18 mutants killed.
@@ -787,6 +790,9 @@ Owner authorization "P8-9b Stage A — PostgreSQL LedgerStore and Migration 0006
 - **Schema (0006).** `ledger_currencies` (code, `minor_exponent` 0–18 as display metadata, `is_play_money` CHECK true; immutable); `ledger_accounts` (one player account per player and currency with its projected `balance_minor` ∈ [0, `MAX_MINOR`] and `ledger_seq`; one house, escrow and issuance account per currency, created by a trigger with the currency, with **no stored balance**; partial unique indexes); `ledger_transactions` (identity `seq`; unique idempotency key with a CHECK that it is the key derived from the recorded fact; digest; kind-shape CHECKs; win payout ≥ stake; `entry_count`; foreign keys to `players` and `rounds`); `ledger_entries` (one leg per account per transaction, `leg` = posting order, non-zero amounts within ±`MAX_MINOR`, composite foreign keys that put every leg in both its transaction's and its account's currency). A partial unique index allows one terminal settlement per bet.
 - **Database-enforced rules.** R-1 – R-8 in the migration header: guards (AQ030) for a settlement without its matching stake, projection updates that do not apply exactly the entry at the new `ledger_seq` or skip one, entries below the projected `ledger_seq`, a player leg of another player, system-account updates; commit-time checks (AQ031, deferred constraint triggers) for exact leg count and numbering, zero sum per currency (as `numeric`), unprojected player entries and empty player accounts; `append_only()` (AQ002) on currencies, transactions and entries, and against deleting accounts; `fence_epoch('authority_epoch')` (AQ001) on round-scoped kinds. Every new function is `SECURITY INVOKER` with a fixed `search_path`.
 - **Privileges.** `aquadive_app`: SELECT on the four tables; INSERT only `ledger_accounts(player_id, currency)`, the eleven supplied `ledger_transactions` columns and `ledger_entries(tx_seq, leg, account_id, currency, amount_minor)`; UPDATE only `ledger_accounts(balance_minor, ledger_seq)` (which also makes `SELECT … FOR UPDATE` legal). Currencies are read-only to it. No DELETE, TRUNCATE, REFERENCES, TRIGGER or DDL. `aquadive_reader` and PUBLIC get nothing; PUBLIC has no EXECUTE on the new functions.
+
+> **Superseded in part (2026-12-27, §34.18).** The subject advisory lock (G-1) in the next point is replaced by the player account row lock, taken before any lookup. A unique violation can now also come from a race between two accounts.
+
 - **`PgLedgerStore` (one unit = one READ COMMITTED transaction).** Order: subject advisory lock (G-1: the bet, or the player for a grant; its own statement, before any lookup) → lookups → player row `FOR UPDATE` (created 0/0 first if missing, G-4) → for round-scoped kinds the P8-7 lease check `… epoch … FOR KEY SHARE` (G-2; 0 rows or AQ001 → `stale-epoch`) → insert transaction, legs, projection. One subject and one player account per unit; the same lock order everywhere (G-3: P8-10 must not run a ledger unit inside `LeaseKeeper.fenced()`). **COMMIT is sent alone and only after ≥ 1 successful append, no fence and no failed statement; otherwise ROLLBACK** (a refused, replayed or fenced unit leaves nothing). A unit that ended refuses every further statement, so an operation left running cannot reach autocommit. 64-bit values cross the driver as text; no amount is a JavaScript number.
 - **Failures.** Before COMMIT: class 22 / 23, AQ0xx, 42501 → `rejected`; anything else, including connection loss → `unavailable` (applied no). COMMIT: class 23 / AQ0xx or a `ROLLBACK` answer → `rejected`; 40001 / 40P01 → `unavailable`; connection lost, no answer, 08xxx, 57P0x, 57014 or anything else → **`indeterminate`** (applied unknown). Nothing is retried by the store; the caller retries the same command and its key decides. Connections in doubt are destroyed, never pooled. A unique violation is a defect (`rejected`), never a replay: README §26's "map 23505 to replay" plan is superseded by G-1.
 - **Deviations from the gate contract (recorded).** `ledger_entries.leg` (posting order, so a replay returns exactly the original entries); two additional guards (entries only above the projected `ledger_seq`, with the account row locked; no committed empty player account); `lockPlayerAccount` returns null for an account with no transaction yet (the interface's "none yet", identical to the test oracle) instead of 0/0.
@@ -1045,6 +1051,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 > **Update (2026-12-27): D-O9-3 database isolation is implemented and conditionally accepted for local development (§34.16).** Its regression run had one failure, recorded there as an open issue. Statements in §34.2 – §34.15 that CONNECT is not restricted, or that D-O9-3 is not started or not authorized, are superseded; `pg_hba.conf` stays deferred.
 >
 > **Update (2026-12-27): the regression has since passed with no failure, the 53 ledger PostgreSQL tests passed (the five fence races from an external copy), and the five commits up to `5b0aafb` are published (§34.17).** O-9 stays OPEN.
+>
+> **Update (2026-12-27): Option C is reviewed, implemented and qualified on Windows (§34.18).** `aquadive_app` holds no advisory-lock function any more. Statements in §34.1 – §34.17 that the app keeps `pg_advisory_xact_lock(bigint)`, that the ledger uses a subject lock, or that Option C is not reviewed or not authorized, are superseded. O-9 stays OPEN.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1494,6 +1502,8 @@ The focused files ran again inside the regression, so the totals must not be add
 
 ### 34.17 Final Windows regression, ledger qualification and publication (2026-12-27)
 
+> Kept as recorded. The outdated cluster-ID pin and the Option C review, listed as open below, are done (§34.18).
+
 **Status: Windows qualification of `5b0aafb` PASSED, with the limitation on the fence races described below; accepted by the owner.** Windows PostgreSQL 16.16 and Node 24.21.0 on a private, isolated development cluster. This is not Linux qualification and not production readiness. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 **Regression history.** The first result stays on record and is not replaced by the later one.
@@ -1564,3 +1574,113 @@ The takeover race test made 200 takeover attempts with 794 ledger units: 204 wer
 | `p89-ledger-pg`       | 36               | `83f79da626d0476b3927a55552cd1b6f50007ddae0204c0d64515c14e961dfff` |
 
 **Next proposed task:** the read-only Option C feasibility and correctness review, which prepares the D-O9-5 decision on the remaining privileges. It needs its own authorization.
+
+### 34.18 Option C: ledger serialization by account row, app advisory locks removed (2026-12-27)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Stage B alone had one failed test; it stays on record below. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `55ccc06`; not pushed at the time of writing.
+
+**What changed.** A ledger unit used to take an advisory lock on its bet (or player). It now locks the player's account row instead, so `aquadive_app` no longer needs any advisory-lock function. There is no migration, no schema change and no change to existing data, posting rules or digests. This differs from the forecast in §34.3, which expected a new table and migration.
+
+**Order inside a unit** (one READ COMMITTED transaction):
+
+1. Lock the account row (player, currency) with `SELECT … FOR UPDATE`. If it does not exist, insert it at 0/0 with `ON CONFLICT DO NOTHING`, then lock it.
+2. Look up the idempotency key, the stake and any terminal settlement.
+3. For round-scoped kinds, take the lease fence (`FOR KEY SHARE`).
+4. Insert the transaction and its entries, then update the balance.
+5. `COMMIT` alone, or `ROLLBACK` if nothing was applied.
+
+- **Account before lease, always.** Do not run a ledger unit inside `LeaseKeeper.fenced()`: that would reverse the order (P8-10 must respect this).
+- **One account per unit.** A lookup or append before the account lock, a second account, or an append for another account is refused.
+- All facts of one bet name the same account, so all commands of one bet serialize, a loss included.
+
+**Settlement commands.** `settleWin`, `settleLoss` and `voidBet` now require `playerId` and `currency`. Both must come from the server's own record of the bet, never from a client. They are compared with the committed stake; a mismatch is a `conflict` with no effect.
+
+**Privileges** (replaces the policy table of §34.13):
+
+| Grantee                                | EXECUTE on the 21 advisory functions                                      |
+| -------------------------------------- | ------------------------------------------------------------------------- |
+| PUBLIC, app, identity, reader, auditor | none                                                                      |
+| `aquadive_migrator`                    | `pg_advisory_xact_lock(bigint)` only, provisional until D-O9-5 is decided |
+
+The startup check follows the same policy: it refuses a database where the app still holds the former grant (`advisory-excess`).
+
+**Guarantees and outcomes.**
+
+| Situation                                                         | Result                                                                                                                               |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Same command retried after a commit                               | `replayed`, no second effect                                                                                                         |
+| Same command retried while the first is in flight                 | It waits. First commits: `replayed`. First rolls back: applied once                                                                  |
+| Same key, different content                                       | `conflict`, no effect                                                                                                                |
+| Void while its stake is in flight                                 | It waits. Stake commits: refunded once. Stake rolls back: `unknown-bet`                                                              |
+| Stake with an unknown COMMIT outcome, then a void                 | Refunds the stake if it was committed, otherwise `unknown-bet`                                                                       |
+| Loss and cashout in flight on one bet                             | Exactly one settles                                                                                                                  |
+| Two units create the same absent account                          | One account row; none if nothing was applied                                                                                         |
+| **D3:** one key used at the same moment on two different accounts | If the first commits, the loser gets `store-rejected` (applied "no") and a `conflict` on retry. If it rolls back, the loser proceeds |
+
+D3 (owner decision) covers one bet id used by two players or currencies, and one player's initial grant in two currencies. Units on different accounts do not serialize; only the unique key index stops the second one.
+
+**Limits of the outcomes.**
+
+- **`unknown-bet` speaks only for the account named, at that moment.** With a wrong player or currency it does not prove that no stake exists. It also records nothing, so a stake command that arrives later can still be accepted.
+- **`store-rejected` is not always a defect.** It is normal for the loser of a D3 race. A settlement naming a player or currency that does not exist also gets it; before this change the answer was `unknown-bet`.
+- **Takeover delay.** The loser of a D3 race on a bet already holds its lease fence while it waits, so it can delay a takeover until the first unit ends or the lock timeout (default 2 s) expires.
+- **Batches.** A future unit with several bets (P8-10) could deadlock on crossed bet ids. PostgreSQL would then abort one, with nothing applied.
+
+**Rollout and rollback are coupled.** The old and new startup checks refuse each other's database state, so code and privileges must change together.
+
+- **Never run the old and the new ledger implementation at the same time, not even briefly.** They take different locks, so they do not exclude each other. The old code also fails without its advisory privilege.
+- **Rollout:** stop every runtime → deploy the new build → run `prepareSchema` as a superuser on each database (`dev/pg-roles-dev.cjs`, §34.15) → start.
+- **Rollback:** stop every runtime → restore the old build → run its `prepareSchema`, which restores the app grant → start. No data is touched. Rollback reopens the exposure of §34.1 for the app credential.
+
+**Qualification record.** Each Stage B and FIX1 run was made once, without a retry.
+
+| Run                                                               | Passed | Failed | Not run                             |
+| ----------------------------------------------------------------- | ------ | ------ | ----------------------------------- |
+| Stage A, no database: ledger suites                               | 297    | 0      | 72 (PostgreSQL)                     |
+| Stage A: ledger property tests                                    | 4      | 0      | 0                                   |
+| Stage A: security roles and identity runtime                      | 240    | 0      | 33                                  |
+| Stage A: Authority harness                                        | 27     | 0      | 4                                   |
+| **Original Stage B**, the focused suites                          | 375    | **1**  | The regression, by the owner's rule |
+| **FIX1:** `security-roles` alone                                  | 136    | 0      | 3 (the isolation tests)             |
+| FIX1: those 3 isolation tests, run separately                     | 3      | 0      | 0                                   |
+| FIX1: remaining regression, 75 files                              | 1754   | 0      | 6 (below)                           |
+| **Consolidated, Stage B and FIX1 together, repeats counted once** | 2130   | 0      | 6 (below)                           |
+
+- **The consolidated figure is combined evidence, not one run.** It covers 82 of 82 server test files. The 72 ledger, 31 Authority harness and 134 identity runtime cases come from the original Stage B. They were not repeated in FIX1, because FIX1 changed only one test file.
+- **Stage A figures** come from the Stage A report; they are not in an evidence folder. Stage A also passed type checks, ESLint, Prettier, the build and the engine integrity check.
+- **Never run (6):** 5 process-restart placeholders (`todo`) in `memory-chain-store.test.ts` and 1 check that needs a Linux host.
+- **Ledger PostgreSQL, 72/72:** `pg-store` 23, `pg-schema` 10, `pg-reconciler` 34, `pg-fence-race` 5. The concurrent cases above were observed waiting on real locks (`pg_blocking_pids`), and no ledger unit held an advisory lock.
+
+**The original failure.** `security-roles.test.ts`, table row at line 1773, expected `AQ062` for `GRANT aquadive_app TO aquadive_identity`. That worked only because the app held an advisory function. Now it holds none, so the membership carries no advisory privilege and `prepareSchema` accepts it. The expectation was outdated; the product code was not at fault. **FIX1** changed that one row to grant `aquadive_migrator` instead. `AQ062` and all other assertions are the same.
+
+**Takeover and fencing.** The five fence races passed, this time from the repository file: its cluster-ID pin now names the current development cluster, which closes the maintenance item of §34.17. In the race test, all 200 seeded takeovers refused the old authority's write after the takeover. Of 794 ledger units, 455 were accepted and 339 refused as `stale-epoch`; none was reported as accepted after a takeover. The reconciler found nothing wrong afterwards.
+
+**Not a performance result.** The lock waits and takeover timings seen in these runs establish no performance target. The ledger target of docs/09 §29 is still unmeasured.
+
+**Open findings: role memberships.**
+
+- **`AQ062` is an advisory-privilege refusal,** not a general membership check.
+- **`prepareSchema` does not reject every membership.** It used to refuse a membership in `aquadive_app`, as a side effect of the app's advisory grant; it now accepts one. The Authority startup check still refuses it. Membership in `aquadive_migrator` still gives `AQ062`.
+- **The reader has no startup check of its own.** If the reader is made a member of a role outside AQUADIVE that has no advisory access, no preparation or startup check refuses it. Only the login check of `isolateCluster` counts it. This was already so before Option C.
+- The owner decided not to extend `prepareSchema` now. **Membership coverage needs a final decision before O-9 can close.**
+
+**Still open.**
+
+- **O-6:** detection of privilege drift after startup.
+- **D-O9-5:** the closure evidence, and the decision on the migrator's remaining advisory lock. That credential can still block a computable key and fill the lock table.
+- **Large objects and the remaining lock-table risks:** other ways to fill the cluster-wide lock table are neither prevented nor inventoried, for the app credential too.
+- **Holder-Binding.**
+- **A10:** concurrent schema changes.
+- **Dump and restore** qualification (§34.6).
+- **`pg_hba.conf`:** deferred, as a separate deployment layer.
+- **Linux qualification.**
+- **Deferred maintenance:** the comment at `src/ledger/reconciliation.ts:20` still says "subject lock". The ordering it describes still holds, now through the account lock.
+
+**Evidence**, outside the repository. Every entry of both manifests was verified again before this record was written, and the committed source and test files match the qualified hashes.
+
+| Folder                         | Manifest entries | SHA-256 of `SHA256SUMS`                                            |
+| ------------------------------ | ---------------- | ------------------------------------------------------------------ |
+| `p89-account-row-stage-b`      | 58               | `4307078bff5bd5e4e08a6cf029c195d73ce03aef2be39e52fce0ca4c34531a50` |
+| `p89-account-row-stage-b-fix1` | 92               | `dd4bca5f35899072c0473b6b65e208395e39fab12aec1a638531560e6ccd67ef` |
+
+**Next proposed task:** a read-only Holder-Binding architecture review. It needs its own authorization.

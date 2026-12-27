@@ -2900,7 +2900,7 @@ The failure records are kept.
 
 ## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
 
-**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8).** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8). Option C, ledger serialization by account row, is implemented and qualified on Windows (§57.9); earlier statements that `aquadive_app` keeps an advisory lock, or that Option C is not reviewed or not authorized, are superseded.** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 57.1 Decision register
 
@@ -2989,6 +2989,8 @@ The failure records are kept.
 
 ### 57.8 Final Windows regression, ledger qualification and publication (2026-12-27)
 
+> Kept as recorded. The outdated cluster-ID pin and the Option C review, listed as open below, are done (§57.9).
+
 - **Status: Windows qualification of `5b0aafb` PASSED, accepted by the owner with the fence-race limitation below.** Not Linux qualification and not production readiness.
 - **Regression history:** the original D-O9-3 regression stays recorded as 593 passed, 1 failed, 5 skipped (§57.7). The later run of the same 22 files on `5b0aafb` gave **594 passed, 0 failed, 5 skipped**. The five skipped isolation-sensitive tests then passed separately (5/5), and the remaining server tests, without a database, gave 1461 passed, 0 failed. **2060 distinct tests passed before the push.**
 - **Drain FIX1 (`5b0aafb`, test only):** the test now waits for the drain call instead of a fixed 300 ms. Delaying the call reproduced the recorded failure in the original test, which confirms the timing weakness. What caused the delay in the original run is **not confirmed**. The corrected hardening file passed 19/19.
@@ -2998,5 +3000,24 @@ The failure records are kept.
 - **Published to `origin/develop`** on 2026-12-27, one fast-forward from `582068f`: `232a5c5` (Option B), `4474cb4` (migration 0010 status), `9c9f16f` (D-O9-4), `abc6486` (D-O9-3) and `5b0aafb` (Drain FIX1). This record is a later, documentation-only change.
 - **Still open:** dump and restore qualification; the Option C review; D-O9-5 (closure evidence and remaining privileges); O-6 drift detection; `pg_hba.conf` protection (deferred); A10 concurrent schema changes; Holder-Binding; Linux qualification; final P8-9 closure. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 - **Next proposed task:** the read-only Option C feasibility and correctness review, which prepares the D-O9-5 decision; it needs its own authorization. Details and evidence: `server/README.md` §34.17.
+
+### 57.9 Option C: ledger serialization by account row (2026-12-27)
+
+- **Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner.** Committed locally on top of `55ccc06`, not pushed at the time of writing. Not Linux qualification and not production readiness; the ledger is still not wired.
+- **Architecture:** the player account row (player, currency), locked `FOR UPDATE`, replaces the advisory subject lock (G-1). It is taken before any lookup, so all commands of one bet serialize, losses included. An absent account is created at 0/0 and then locked. No migration or schema change.
+- **Lock order (G-3):** account row → lease row (`FOR KEY SHARE`) → inserts. One account per unit. A ledger unit must not run inside `LeaseKeeper.fenced()`.
+- **Settlement identity:** `settleWin`, `settleLoss` and `voidBet` require `playerId` and `currency` from the server's own record of the bet. A mismatch with the committed stake is a `conflict` with no effect.
+- **Privileges:** `aquadive_app` holds no advisory-lock function any more. Only `aquadive_migrator` keeps `pg_advisory_xact_lock(bigint)`, provisionally until D-O9-5 is decided. Startup refuses the former app grant.
+- **Idempotency:** a retried command is `replayed`, or applied once if the first attempt rolled back. A void waits for a stake in flight, then refunds it once or answers `unknown-bet`. Two units that create one account leave one row.
+- **D3, one key on two accounts at once:** the loser gets `store-rejected` with nothing applied, then `conflict` on retry. If the first unit rolls back, the loser proceeds.
+- **Limits:** `unknown-bet` speaks only for the account named and does not block a later stake. `store-rejected` is normal in a D3 race and for a player or currency that does not exist. The loser of a D3 race on a bet can delay a takeover until the first unit ends or the lock timeout expires.
+- **Coupled rollout and rollback:** stop every runtime → change the build → run that build's `prepareSchema` on each database → start. **The old and new ledger implementations must never run at the same time:** they take different locks and do not exclude each other.
+- **Qualification history:** Stage A, without a database, passed. The original Stage B gave **375 passed, 1 failed**: an outdated test expectation, since a membership in `aquadive_app` no longer carries an advisory privilege. FIX1 corrected that one test row only. Then `security-roles` gave 136 passed plus 3 run separately, and the remaining regression 1754 passed, 0 failed.
+- **Consolidated (Stage B and FIX1 combined, not one run):** 2130 distinct tests passed, 0 failed, 82 of 82 server test files. Six never ran: 5 process-restart placeholders and 1 Linux host check.
+- **Ledger and fencing:** all 72 ledger PostgreSQL cases passed, the five fence races from the repository file, whose cluster-ID pin is now current. All 200 seeded takeover races refused the old authority's write after the takeover.
+- **No performance claim:** the observed lock waits and takeover timings establish no performance target; the §29 target is still unmeasured.
+- **Open findings, memberships:** `AQ062` is an advisory-privilege refusal, not a membership check. `prepareSchema` does not reject every membership, and the reader has no startup check of its own. Coverage needs a final decision before O-9 can close.
+- **Still open:** O-6 drift detection; D-O9-5 (closure evidence and the migrator's remaining advisory lock); large objects and the remaining lock-table risks; Holder-Binding; A10; dump and restore qualification; `pg_hba.conf` (deferred layer); Linux qualification. Deferred maintenance: the outdated "subject lock" comment in `server/src/ledger/reconciliation.ts`. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+- **Next proposed task:** a read-only Holder-Binding architecture review; it needs its own authorization. Details and evidence: `server/README.md` §34.18.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*
