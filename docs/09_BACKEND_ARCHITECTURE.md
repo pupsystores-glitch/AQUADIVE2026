@@ -2900,7 +2900,7 @@ The failure records are kept.
 
 ## 57. P8-9 O-9 advisory-lock security decision record (documentation only, 2026-12-27)
 
-**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8). Option C, ledger serialization by account row, is implemented and qualified on Windows (§57.9); earlier statements that `aquadive_app` keeps an advisory lock, or that Option C is not reviewed or not authorized, are superseded. Holder-Binding is implemented and qualified on Windows (§58); there are now six roles.** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status (updated 2026-12-27): Option B Stage A implemented (§57.4); Stage B Windows PostgreSQL qualification PASSED (§57.5). D-O9-4 startup enforcement implemented; Windows qualification PASSED (§57.6). D-O9-3 database isolation implemented and conditionally accepted for local development, with one regression failure at that time (§57.7). The test was corrected, the final Windows regression and the ledger qualification passed, and the commits are published (§57.8). Option C, ledger serialization by account row, is implemented and qualified on Windows (§57.9); earlier statements that `aquadive_app` keeps an advisory lock, or that Option C is not reviewed or not authorized, are superseded. Holder-Binding is implemented and qualified on Windows (§58); there are now six roles. D-O9-5 is decided (§60): `pg_hba.conf` is a deployment gate, not a separate O-9 closure condition.** §57.1 – §57.3 are kept as recorded at decision time. Owner decisions after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. They refine D-O9 (§55.3). No source, test, migration, SQL, grant or configuration changed. Details, including the function inventory, stages and acceptance criteria: `server/README.md` §34. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 57.1 Decision register
 
@@ -3067,7 +3067,7 @@ D-HB (§55.3) required Holder-Binding to be decided before P8-10 wiring, a multi
 - **HB-7 — DEFERRED:** further authorization controls (per-lease secrets, restricted database functions).
 - **HB-8 — DEFERRED:** a cap on the lease expiry and a mandatory release audit row.
 - **O-6 — OPEN:** privilege drift detection after startup. _(2026-12-28: implemented and qualified on Windows; §59.)_
-- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks, including the migrator's advisory lock.
+- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks, including the migrator's advisory lock. _(2026-12-28: decided; §60.)_
 - **Role membership coverage — OPEN:** needs a final decision before O-9 can close (§57.9). _(2026-12-28: accepted for the Windows development scope; §59.4.)_
 - **Also open:** A10; dump and restore qualification, on which the rollback depends; `pg_hba.conf` deployment protection; Linux qualification; final P8-9 closure.
 - **Next proposed task:** a read-only O-6 architecture review; it needs its own authorization. _(Done; §59.)_
@@ -3128,7 +3128,59 @@ D-O6 (§55.3) required a periodic, fail-closed drift detection before any networ
 - **O-6 on a restored database — OPEN,** with the dump and restore qualification.
 - **HB-6, HB-7, HB-8 — OPEN or DEFERRED,** as in §58.5.
 - **Pre-0011 compatibility — OPEN:** targeted verification before deployment or network activation.
-- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks.
+- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks. _(2026-12-28: decided; §60.)_
 - **Also open:** A10; dump and restore qualification; `pg_hba.conf` deployment protection; final Linux qualification; final P8-9 closure.
+
+## 60. P8-9 D-O9-5 residual-risk decisions and O-9 closure evidence (2026-12-28)
+
+**Status: owner decisions J-1 – J-7 recorded; one test corrected, NOT yet run on PostgreSQL.** No production source, migration, privilege, O-6 policy or cluster setting changed. Local on top of `eab8c3e`; uncommitted at the time of writing. Risk paths, safeguards, the corrected test and the qualification sequence: `server/README.md` §37. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 60.1 Decision register
+
+- **J-1 — APPROVED.** Of the six roles, only `aquadive_migrator` keeps `pg_advisory_xact_lock(bigint)`. The migration lock and the O-6 policy are unchanged. Custody of the migrator credential and deployment restrictions are required.
+- **J-2 — APPROVED FOR LOCAL DEVELOPMENT.** Large-object functions are not revoked at this stage. A separate decision is required before network activation. Large-object protection is not complete.
+- **J-3 — APPROVED FOR LOCAL DEVELOPMENT ONLY.** The residual lock-table availability risk is accepted in the isolated offline environment. Exhaustion must not be induced. Monitoring, credential protection and administrative recovery are deployment requirements and do not exist yet.
+- **J-4 — APPROVED FOR LOCAL DEVELOPMENT ONLY.** The fail-closed O-6 STOP stays. A separate decision on its availability risk is required before network activation.
+- **J-5 — APPROVED.** `pg_hba.conf` protection is a mandatory deployment and network-activation gate, not a separate condition for closing O-9 in development. This supersedes earlier lists in §57 on that point only; the requirement remains.
+- **J-6 — APPROVED.** O-9 stays OPEN until Linux qualification and all remaining applicable O-9 requirements are satisfied.
+- **J-7 — APPROVED IN PRINCIPLE.** Remaining Windows qualification is consolidated where technically sound; Linux qualification runs once, on the final accepted state. Each run needs its own authorization.
+
+### 60.2 O-9 closure evidence against D-O9-5 (§57.1)
+
+| Requirement                                           | State                                                                                                                     |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Demonstrated effective privilege restrictions         | Verified on Windows (§57.5, §57.9)                                                                                        |
+| Database isolation                                    | Verified on Windows through CONNECT privileges (§57.7)                                                                    |
+| Bootstrap and migration compatibility                 | Verified on Windows for one migration runner at a time. **Concurrent runners as the migrator: GAP** (§60.4)               |
+| Dump and restore; O-6 on a restored database          | **OPEN,** not run                                                                                                         |
+| Regression coverage                                   | Verified on Windows (§57.8, §57.9, §58.4, §59.4)                                                                          |
+| Decision on the remaining app and migrator privileges | Decided: the app holds no advisory function (§57.9); migrator J-1; large objects and the lock table J-2, J-3 (local only) |
+| Startup enforcement and drift detection               | Verified on Windows (§57.6, §59)                                                                                          |
+| Linux qualification                                   | **OPEN,** not started                                                                                                     |
+
+### 60.3 Residual risks
+
+- **Lock table (static analysis, not run, not claimed complete).** Besides the migrator's advisory lock, large objects, nested writing savepoints and locks on many tables can use up the cluster-wide lock table. The effect is loss of availability, not of integrity.
+- **O-6 forced shutdown.** Any critical finding stops all runtimes and blocks their restart until an administrator corrects the database.
+  - **Verified:** a setting stored by an **administrator** on any of the six roles is found and leads to STOP (§59.4).
+  - **Unverified:** that a compromised **role** can cause the same by storing a setting on its own login, or by creating a large object. Static analysis expects both. If so, one stolen credential, even the reader's, can keep the service down.
+
+### 60.4 Concurrent migration evidence
+
+The existing concurrent-migration test used **superuser** runners, so it never proved the behaviour under the migrator's real privileges. It now runs four `aquadive_migrator` sessions that are first seen waiting for the migration lock together. It checks that one runner applies everything once, with the expected inventory, checksums and final catalog state. **Static checks pass; PostgreSQL qualification is pending.**
+
+### 60.5 Open obligations
+
+- **For O-9:** concurrent migration qualification; dump and restore; O-6 on a restored database; Linux qualification.
+- **For final P8-9 closure as well:**
+  - A10: its test strategy and residual-risk decision (D-A10);
+  - OD-15a and OD-15b;
+  - the property-sequence interpretation (§54.3);
+  - the unmeasured ledger performance target (§29);
+  - scheduled reconciliation, PostgreSQL mutation testing and final financial-integrity acceptance (§54.4);
+  - the D-CLOSE gate.
+- **Before deployment or network activation:** `pg_hba.conf` (J-5); the decisions required by J-2, J-3, J-4 and HB-6; pre-0011 compatibility; the safeguards of `server/README.md` §37.5. HB-7 and HB-8 stay deferred.
+- **For P8-10:** synchronous ledger admission and separate DRAIN rules (§59.5).
+- **Next proposed task:** the read-only A10 test-strategy design; it needs its own authorization.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

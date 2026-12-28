@@ -1059,6 +1059,8 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 > **Update (2026-12-27): Option C is reviewed, implemented and qualified on Windows (§34.18).** `aquadive_app` holds no advisory-lock function any more. Statements in §34.1 – §34.17 that the app keeps `pg_advisory_xact_lock(bigint)`, that the ledger uses a subject lock, or that Option C is not reviewed or not authorized, are superseded. O-9 stays OPEN.
 >
 > **Update (2026-12-28): Holder-Binding is implemented and qualified on Windows (§35).** There are now six roles: statements in §34 about "the five roles" and their passwords also apply to `aquadive_app_b`. Holder-Binding is no longer an unstarted item; HB-6 – HB-8 stay open. O-9 stays OPEN.
+>
+> **Update (2026-12-28): D-O9-5 is decided (§37).** The migrator's advisory lock is no longer provisional. `pg_hba.conf` is now a deployment and network-activation gate, not a separate condition for closing O-9. The current closure evidence is in §37.2. O-9 stays OPEN.
 
 This section records the owner decisions taken after the read-only O-9 architecture review on `582068f`, accepted as the planning basis. It refines D-O9 (§32). **Only this documentation is authorized:** no source, test, migration, SQL, grant, configuration or credential changed, and PostgreSQL was not started. **O-9 stays OPEN. P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
@@ -1847,7 +1849,7 @@ Outside the repository. Every entry of both manifests was verified again before 
 - **HB-7, further authorization controls (deferred):** per-lease secrets and restricted database functions.
 - **HB-8 (deferred):** a cap on the lease expiry, and a mandatory audit row for a release.
 - **O-6:** detection of privilege drift after startup. `verifyAuthoritySlots` runs at startup only. _(2026-12-28: implemented and qualified on Windows; §36.)_
-- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the other ways to fill the lock table.
+- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the other ways to fill the lock table. _(2026-12-28: decided, J-1 – J-7; §37.)_
 - **Role membership coverage** (§34.18): needs a final decision before O-9 can close. _(2026-12-28: accepted for the Windows development scope; §36.8.)_
 - **A10:** concurrent schema changes.
 - **Dump and restore** qualification. The rollback in §35.6 depends on a working restore.
@@ -1880,6 +1882,10 @@ Outside the repository. Every entry of both manifests was verified again before 
 
 - A missing, additional or repeated entry is a finding, and so is a malformed or unexpectedly empty answer.
 - **Not compared:** passwords, `pg_hba.conf`, connection limits, password expiry, most of the server configuration, PUBLIC grants on system objects other than the advisory-lock functions, other databases' objects, default privileges, types, languages, foreign data, large objects, and other columns, indexes and constraints.
+- **Correction (2026-12-28, from reading the code; not run).** The line above is too broad about ownership and too short about large objects:
+  - **Ownership is covered more widely.** For the five roles other than the migrator, the policy expects that they own nothing in the whole cluster. An object of theirs of any kind, a large object or one in another database included, is therefore a critical `ownership` finding.
+  - **Not seen:** large objects owned by the migrator or an administrator, grants on large objects, their content, and PUBLIC's right to execute the large-object functions.
+  - **A finding does not say who made the change.** A role may be able to cause a critical finding on its own login and so stop every runtime (§37.4).
 - **A new migration needs a matching policy change.** Stop every runtime before changing roles, grants or migrations; a running one reports the change as drift.
 
 ### 36.2 Two classes of finding
@@ -2027,9 +2033,155 @@ Outside the repository. Every entry of both manifests was verified again before 
 - **Restored database:** O-6 was not qualified on one.
 - **HB-6, HB-7, HB-8** (§35.9).
 - **Pre-0011 compatibility:** the finding on old Authority code (§35.6) needs targeted verification before deployment or network activation.
-- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the residual lock-table risks.
+- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the residual lock-table risks. _(2026-12-28: decided, J-1 – J-7; §37.)_
 - **A10:** concurrent schema changes.
 - **Dump and restore** qualification.
 - **`pg_hba.conf`** deployment protection.
 - **Final Linux qualification.**
 - **Final P8-9 closure.**
+
+## 37. D-O9-5: residual-risk decisions and O-9 closure evidence (owner decisions 2026-12-28)
+
+**Status: decisions recorded; one test corrected, NOT yet run on PostgreSQL.** This step changes two documents and `test/persistence/lease.test.ts`. No production source, migration, privilege, O-6 policy or cluster setting changed, and no database was used. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Local on top of `eab8c3e`; uncommitted at the time of writing.
+
+**How to read the claims below.**
+
+| Label                 | Meaning                                                                                |
+| --------------------- | -------------------------------------------------------------------------------------- |
+| **Verified**          | Observed on Windows PostgreSQL 16.16, with a recorded evidence folder                  |
+| **Static analysis**   | Read from the code or known from PostgreSQL's documented behaviour; not run here       |
+| **Unverified**        | An assumption or scenario that nothing has tested                                      |
+| **Local-only accept** | Accepted by the owner for isolated, offline development; not for any network operation |
+
+### 37.1 Owner decisions
+
+- **J-1 — Migrator advisory lock: APPROVED.** Of the six roles, only `aquadive_migrator` keeps `pg_advisory_xact_lock(bigint)`. The migration lock and the O-6 policy stay as they are. The condition is custody of the migrator credential (§37.5). This replaces "provisional until D-O9-5 is decided" (§34.18).
+- **J-2 — Large objects: APPROVED FOR LOCAL DEVELOPMENT.** The large-object functions are not revoked now. The risk stays (§37.3), and a separate decision is required before network activation. **Large-object protection is not complete.**
+- **J-3 — Lock-table availability: APPROVED FOR LOCAL DEVELOPMENT ONLY.** The residual risk in §37.3 is accepted in the isolated offline environment. Exhaustion must not be induced. Monitoring, credential protection and administrative recovery remain deployment requirements.
+- **J-4 — O-6 forced shutdown: APPROVED FOR LOCAL DEVELOPMENT ONLY.** The fail-closed STOP stays. Its availability risk is recorded in §37.4. A separate decision is required before network activation.
+- **J-5 — `pg_hba.conf`: APPROVED.** It is a **mandatory deployment and network-activation gate**, not a separate condition for closing O-9 in development. It is still required. Earlier records that list it as open before O-9 can close (§34.14, §34.16) are superseded on that point only.
+- **J-6 — O-9 stays OPEN: APPROVED,** until Linux qualification and every remaining applicable O-9 requirement are satisfied.
+- **J-7 — Consolidated qualification: APPROVED IN PRINCIPLE.** The remaining Windows work is combined where that is technically sound; Linux qualification runs once, on the final accepted state. Each run needs its own authorization (§37.8).
+
+### 37.2 O-9 closure evidence
+
+The criteria are those of §34.9.
+
+| #   | Criterion                                                   | State                          | Evidence or gap                                                                                                                            |
+| --- | ----------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | PUBLIC executes no advisory function in a prepared database | **Verified** (Windows)         | §34.14. An unprepared database stays open; the roles cannot connect to one after isolation (§34.16)                                        |
+| 2   | Identity, auditor and reader are refused (`42501`)          | **Verified** (Windows)         | §34.14, live calls                                                                                                                         |
+| 3   | Only the needed function remains                            | **Verified** (Windows)         | §34.18: both Authority logins hold none (slot b since §35); only the migrator keeps `pg_advisory_xact_lock(bigint)`                        |
+| 4a  | Bootstrap, fresh and upgrade migrations, regression, races  | **Verified** (Windows)         | §34.17, §34.18, §35.7, §36.7, §36.8. Migrations ran as the migrator, one runner at a time                                                  |
+| 4b  | **Concurrent** migrations                                   | **GAP, not qualified**         | §37.6: the earlier passes used superuser runners. Test corrected, not run                                                                  |
+| 5   | Roles cannot connect to other databases                     | **Verified** (Windows)         | §34.16, by CONNECT privileges on a dedicated cluster. `pg_hba.conf` is a deployment gate (J-5)                                             |
+| 6a  | A new database is closed; privilege rollback                | **Verified** (Windows)         | §34.14, §34.16                                                                                                                             |
+| 6b  | Dump and restore, and O-6 on a restored database            | **OPEN, not run**              | §34.6, §36.10                                                                                                                              |
+| 7   | Remaining app and migrator capabilities decided             | **Decided** (2026-12-28)       | App: none (§34.18). Migrator: J-1. Large objects and the lock table: accepted for local development only (J-2, J-3)                        |
+| 8   | Qualified on Windows, then on Linux                         | **OPEN**                       | Windows: 4b and 6b are missing. Linux: not started                                                                                         |
+| –   | Startup enforcement (D-O9-4)                                | **Verified** (Windows)         | §34.15, with the limits listed there                                                                                                       |
+| –   | Drift detection (O-6) and role membership (O6-7)            | **Verified** (Windows)         | §36.7, §36.8. O6-7 rests on the original Stage B. Periodic, not continuous                                                                 |
+| –   | Lock-table exhaustion (harm 2, §34.1)                       | **Not prevented, not induced** | Advisory path closed for five of six roles. The other paths are static analysis (§37.3); no closing measurement will be made by exhaustion |
+
+### 37.3 Residual lock-table and large-object risk
+
+PostgreSQL's shared lock table is one fixed-size table for the whole cluster. If it is full, statements of **every** session can fail with "out of shared memory". That is an availability problem, not a loss of integrity.
+
+**Static analysis; none of this was run, and the list is not claimed to be complete.**
+
+| Path                                                                                                       | Which credential        |
+| ---------------------------------------------------------------------------------------------------------- | ----------------------- |
+| Many advisory locks in one transaction (also allows blocking the computable migration key)                 | Migrator only (J-1)     |
+| Many large objects created and then removed in one transaction: each removal locks one object until COMMIT | Any of the six roles    |
+| Many nested savepoints that each write: each open one holds a lock on its own transaction ID               | Any role that can write |
+| Many different tables and indexes locked in many sessions; bounded by their number and by the connections  | Any role                |
+| Many tables created or locked in one transaction                                                           | Migrator, as the owner  |
+
+- **Large objects** also allow data to be stored outside the AQUADIVE tables, and so disk use. PUBLIC may execute most large-object functions by default, and `prepareSchema` does not change that. `default_transaction_read_only` on the reader and the auditor is a default that a session can switch off, not a protection.
+- **What limits the damage today:** separate credentials, connection limits per role, isolation from other databases, loopback only. Role timeouts are defaults that a session can change; they are not a security boundary.
+- **What does not exist:** no monitoring of lock-table use, no alert, no cap per role. Do not describe these as operational.
+
+### 37.4 O-6 as an availability risk: forced shutdown
+
+O-6 stops on a critical finding, for **every** runtime of the database: both Authority slots and the identity runtime compare all six roles (§36.1). Startup then refuses until an administrator has corrected the database. So whoever can cause a critical finding can keep the service down.
+
+| Scenario                                                                                                                                                                  | Label                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| An **administrator** stores an unsafe setting on any one of the six roles (`ALTER ROLE … SET synchronous_commit = off`): found from all three runtime logins, as STOP     | **Verified** (§36.7)                                   |
+| A **role itself** stores such a setting on its own login. PostgreSQL lets an ordinary role change its own session defaults, and the policy does not ask who made a change | **Unverified**: expected by static analysis, never run |
+| A role other than the migrator **creates a large object**. It then owns an object, which the policy reports as `ownership`, also STOP                                     | **Unverified**: expected by static analysis, never run |
+
+- If the unverified cases hold, one compromised credential, even the reader's, is enough to stop both slots and the identity runtime and to block their restart.
+- This is the intended direction of failure: it costs availability, not integrity.
+- **Recovery:** §36.6. Also stop using the credential first and replace it; otherwise the change can simply be repeated. For a stored setting, the administrator's correction is `ALTER ROLE … RESET …`.
+- **Before network activation:** test the unverified cases, and decide whether STOP is the right response to them.
+
+### 37.5 Required operational safeguards
+
+**These are requirements for any deployment. None is claimed to be implemented or operating.**
+
+1. **Migrator credential.** Keep it out of every runtime's configuration. Supply it only for a migration, in a maintenance window with all runtimes stopped, then remove it. Rotate it after suspected exposure. It owns the schema, so it is far more powerful than its advisory lock.
+2. **All six credentials:** separate, stored as secrets, and rotated with `dev/pg-roles-dev.cjs` or its successor (§35.6).
+3. **`pg_hba.conf`** (J-5): allow only the expected role, database and source address.
+4. **Monitoring and alerts** for lock-table use, long transactions, long lock waits, unusual connection counts, large objects, and exits 3 and 8.
+5. **Administrative recovery:** a reserved superuser path, and a tested procedure to end sessions, disable a compromised login and restore the policy.
+6. **Separate owner decisions before network activation:** J-2, J-3, J-4 and HB-6.
+
+### 37.6 Concurrent migration: the gap and the corrected test
+
+**The gap.** `lease.test.ts`, "are recorded once, are idempotent, serialize concurrent runners and refuse changed files", started its four concurrent runners with the **superuser** connection. A superuser bypasses privilege checks, so its earlier passes say nothing about four concurrent `aquadive_migrator` runners. Other suites do migrate as the migrator, but one runner at a time.
+
+**The correction (test only; `src/persistence/migrate.ts` unchanged).**
+
+| Guarantee            | How the test now checks it                                                                                                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Role                 | Each of the four sessions logs in as `aquadive_migrator`. `verifyAdvisoryPrivileges` passes, as before `--migrate 1`; `session_user`, `current_user` and "not a superuser" are asserted |
+| Real competition     | An administrator session holds the migration lock until all four runner sessions are seen waiting for it. Nothing has been created at that point                                        |
+| No duplicates        | Exactly one runner applies all 11 migrations, the other three none. All 11 records were written by one transaction                                                                      |
+| Inventory, checksums | Version and SHA-256 of all 11 equal the files; a repeated run applies nothing                                                                                                           |
+| Final state          | Owners, grants, triggers, functions and constraints equal the O-6 policy, read by the administrator; no advisory lock is left                                                           |
+| Changed file         | Still refused with `migration-changed`                                                                                                                                                  |
+
+- The earlier assertions are all kept. There is no retry.
+- **Limits used:** the runners use the migrator's stored limits (statement 60 s, lock 10 s). `--migrate 1` uses the shorter pool defaults (5 s and 2 s). So a second real migration that waits longer than 2 s is expected to fail with a lock timeout and apply nothing (static analysis). It can then be started again by hand.
+- **Status: type checks, ESLint and Prettier pass. NOT run on PostgreSQL.** Until it passes there, row 4b of §37.2 stays a gap.
+
+### 37.7 Still open
+
+**Needed for O-9:**
+
+- Concurrent migration qualification (§37.6).
+- Dump and restore qualification, and O-6 on a restored database.
+- Linux qualification of the final accepted state.
+
+**Needed for final P8-9 closure as well:**
+
+- **A10:** concurrent schema changes. It needs a test strategy on a disposable database and a separately approved residual-risk decision (§32, D-A10).
+- **OD-15a** (permanent currency and its seed migration) and **OD-15b** (grant amount, top-up).
+- **Property tests:** whether 1,000 sequences × 100 operations meets "10^5 random operation sequences" (docs/09 §29, §54.3).
+- **Ledger performance:** p99 < 20 ms at 500 tx/s, not measured.
+- Also recorded as open in docs/09 §54.4: scheduled reconciliation with alerts and stop-new-rounds, PostgreSQL mutation testing, and final financial-integrity acceptance.
+- The final closure gate itself (D-CLOSE).
+
+**Needed before deployment, network activation or P8-10:**
+
+- Pre-0011 compatibility (§35.6): before deployment or network activation.
+- HB-6: a decision before network activation. HB-7 and HB-8 stay deferred (§35.9).
+- `pg_hba.conf` (J-5) and the safeguards of §37.5.
+- For P8-10: synchronous `fresh()` admission of every protected ledger unit, and separate DRAIN rules for new bets and for settling accepted ones (§36.10).
+
+### 37.8 Proposed consolidated qualification (NOT authorized)
+
+One private, isolated Windows cluster and disposable databases. Each step needs the one before it, unless stated otherwise.
+
+1. **Concurrent migration:** the corrected test alone, then the rest of `lease.test.ts`.
+2. **Dump:** from a database migrated to 0011 that holds test data. Record its privileges first.
+3. **Restore:** for each supported method, check which privileges survive. Then prepare the database again, isolate the cluster, and compare data, checksums and privileges with step 2.
+4. **O-6 on the restored database:** the policy check from all three runtime logins, and both runtimes start.
+5. **Pre-0011 compatibility:** an old build against a 0011 database, and the documented rollback, which uses the restore method of step 3.
+6. **A10:** independent of steps 2 to 5, but only after its strategy is approved. It should run last, on its own database.
+7. **Clean full regression** on the resulting state, then **Linux qualification** once, separately authorized.
+
+If a step changes production source, a migration or the policy, the steps that depend on it must be repeated.
+
+**Next proposed task:** the read-only A10 test-strategy design. It needs its own authorization.

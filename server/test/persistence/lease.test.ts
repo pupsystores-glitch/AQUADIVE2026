@@ -2,6 +2,7 @@
 // Skipped (not passed) without AQUADIVE_PG_TEST_URL. Keepers connect as the least-privilege runtime
 // role aquadive_app (migration 0003). Since OD-18.9 a lease that was not released is taken over
 // only after the standby has SEEN it unchanged for a full TTL on its own monotonic clock.
+import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +15,15 @@ import {
   type LeaseOptions,
   type LostReason,
 } from "../../src/persistence/lease";
-import { migrate, readMigrations } from "../../src/persistence/migrate";
+import { migrate, type MigrateResult, readMigrations } from "../../src/persistence/migrate";
 import { describePg, freshDatabase, MIGRATIONS, sleep, type TestDatabase } from "../helpers/pg";
-import { ROLES } from "../../src/persistence/roles";
+import {
+  compareEntries,
+  expectedEntries,
+  POLICY_BEGIN,
+  POLICY_SQL,
+} from "../../src/persistence/privilege-policy";
+import { ROLES, verifyAdvisoryPrivileges } from "../../src/persistence/roles";
 import { releaseLease, sqlCode, takeLease } from "../helpers/pg-ledger";
 
 // Short timings so expiry tests stay fast; the ratios match the defaults (1 : 3 : 5).
@@ -118,12 +125,79 @@ const auditSql = (actor: string, writeEpoch: number, subject = "aquadive") =>
   `INSERT INTO audit_log (actor, write_epoch, action, subject)
    VALUES ('${actor}', ${writeEpoch}, 'authority.acquired', '${subject}')`;
 
+/**
+ * migrate.ts's advisory lock key, written down a second time on purpose: runners of two builds
+ * exclude each other only while the key stays the same.
+ */
+const MIGRATION_LOCK = createHash("sha256")
+  .update("aquadive|migrations")
+  .digest()
+  .readBigInt64BE(0)
+  .toString();
+/** The migrator's own stored limits (roles.ts ROLE_SETTINGS), instead of the pool's 5 s / 2 s. */
+const MIGRATOR_LIMITS = { max: 1, statementTimeoutMs: 60_000, lockTimeoutMs: 10_000 } as const;
+
 describePg("P8-7 migrations", () => {
   it("are recorded once, are idempotent, serialize concurrent runners and refuse changed files", async () => {
     const other = await freshDatabase({ migrate: false });
     try {
-      const pools = [1, 2, 3, 4].map(() => other.pool({ max: 1 }));
-      const results = await Promise.all(pools.map((p) => migrate(p, MIGRATIONS)));
+      // The runners log in as aquadive_migrator. The superuser only holds the gate and verifies.
+      const pools = [1, 2, 3, 4].map(() => other.rolePool("migrator", MIGRATOR_LIMITS));
+      const admin = other.pool({ max: 2, idleInTransactionMs: 30_000 });
+      const pids: number[] = [];
+      for (const p of pools) {
+        // As --migrate 1 does: this login, unelevated, no membership, exactly its one lock function.
+        await verifyAdvisoryPrivileges(p, "migrator");
+        const who = await p.query(
+          `SELECT session_user::text AS login, current_user::text AS role, r.rolsuper AS superuser,
+                  pg_backend_pid() AS pid FROM pg_roles r WHERE r.rolname = current_user`,
+        );
+        expect(who.rows).toEqual([
+          {
+            login: ROLES.migrator,
+            role: ROLES.migrator,
+            superuser: false,
+            pid: expect.any(Number),
+          },
+        ]);
+        pids.push(who.rows[0].pid);
+      }
+      expect(new Set(pids).size).toBe(4);
+
+      // The gate holds the migration lock until all four runners are SEEN waiting for it, so they
+      // really compete. Without the lock in migrate(), or with another key, nobody would wait.
+      let results: MigrateResult[];
+      const gate = await admin.connect();
+      try {
+        await gate.query("BEGIN");
+        await gate.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK]);
+        const running = Promise.all(pools.map((p) => migrate(p, MIGRATIONS)));
+        running.catch(() => undefined); // awaited below, unless an assertion fails first
+        const waiting = async () =>
+          (
+            await admin.query(
+              `SELECT a.pid, a.usename::text AS login FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()
+                ORDER BY a.pid`,
+            )
+          ).rows;
+        const deadline = performance.now() + 5_000;
+        while ((await waiting()).length < 4 && performance.now() < deadline) await sleep(20);
+        expect(await waiting()).toEqual(
+          [...pids].sort((a, b) => a - b).map((pid) => ({ pid, login: ROLES.migrator })),
+        );
+        expect(
+          (await admin.query("SELECT to_regclass('public.schema_migrations') IS NULL AS none"))
+            .rows,
+        ).toEqual([{ none: true }]);
+        await gate.query("COMMIT");
+        results = await running;
+      } finally {
+        await gate.query("ROLLBACK").catch(() => undefined);
+        gate.release();
+      }
+      // One runner applied everything; the other three found nothing left to do.
+      expect(results.map((r) => r.applied.length).sort((a, b) => a - b)).toEqual([0, 0, 0, 11]);
       expect(results.flatMap((r) => r.applied)).toEqual([
         "0001_p8_7_rounds_lease",
         "0002_p8_7_lease_observation",
@@ -143,6 +217,40 @@ describePg("P8-7 migrations", () => {
       const row = (await pools[0]!.query("SELECT sha256 FROM schema_migrations ORDER BY version"))
         .rows;
       expect(row).toEqual(files.map((f) => ({ sha256: f.sha256 })));
+      for (const r of results) expect(r.current).toEqual(files.map((f) => f.version));
+      // Verified independently, by the superuser: the exact inventory, written by one transaction …
+      expect(
+        (await admin.query("SELECT version, sha256 FROM schema_migrations ORDER BY version")).rows,
+      ).toEqual(files.map((f) => ({ version: f.version, sha256: f.sha256 })));
+      expect(
+        (
+          await admin.query(
+            "SELECT count(DISTINCT xmin::text)::int AS transactions FROM schema_migrations",
+          )
+        ).rows,
+      ).toEqual([{ transactions: 1 }]);
+      // … no migration lock left behind …
+      expect(
+        (
+          await admin.query(
+            `SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+              WHERE l.locktype = 'advisory' AND a.datname = current_database()`,
+          )
+        ).rows,
+      ).toEqual([]);
+      // … and exactly the owners, grants, triggers, functions and constraints of the O-6 policy.
+      const catalog = await admin.connect();
+      try {
+        await catalog.query(POLICY_BEGIN(5_000));
+        const expected = expectedEntries({ role: "app", migrations: files });
+        for (const part of ["access", "triggers", "functions", "constraints"] as const) {
+          const found = compareEntries(await catalog.query(POLICY_SQL[part]), expected[part]);
+          expect([part, found]).toEqual([part, []]);
+        }
+      } finally {
+        await catalog.query("ROLLBACK").catch(() => undefined);
+        catalog.release();
+      }
       // A tampered record (= a changed file) is refused, never re-run.
       await pools[0]!.query("UPDATE schema_migrations SET sha256 = repeat('0', 64)");
       await expect(migrate(pools[0]!, MIGRATIONS)).rejects.toMatchObject({
