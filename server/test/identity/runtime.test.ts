@@ -9,8 +9,11 @@
 // the executable itself (src/main.ts under tsx): the default stays unchanged and every identity
 // failure exits 1 without listening and without printing a secret. The PostgreSQL block at the end
 // is skipped without AQUADIVE_PG_TEST_URL (reported as skipped, never as passed).
+//
+// P8-9 O-6: the runtime then checks the whole privilege policy and keeps checking it. Its answers are
+// scripted here (POLICY_ANSWERS); for the executable a stand-in for `pg` is preloaded.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { IDENTITY_ENV, parseConfig, parseIdentityConfig } from "../../src/config";
 import {
   buildAppWithIdentity,
+  guardedStore,
   IDENTITY_POOL,
   IdentityStartupError,
   identityRuntime,
@@ -27,7 +31,16 @@ import {
   startIdentityRuntime,
   verifyIdentityDatabase,
 } from "../../src/identity-runtime";
+import type { IdentityStore } from "../../src/identity/store";
 import { readMigrations } from "../../src/persistence/migrate";
+import type { PrivilegeEvent, PrivilegeMonitor } from "../../src/persistence/privilege-monitor";
+import {
+  expectedEntries,
+  POLICY_ISOLATION_SQL,
+  POLICY_MIGRATIONS_SQL,
+  POLICY_SQL,
+  type PolicyQuery,
+} from "../../src/persistence/privilege-policy";
 import {
   ADVISORY_CHECK_SQL,
   ADVISORY_FUNCTIONS,
@@ -37,6 +50,7 @@ import {
   IDENTITY_ROLE_SQL,
   ISOLATION_CHECK_SQL,
   prepareSchema,
+  ROLES,
   verifyIdentityPrivileges,
   type IdentityRoleFailure,
 } from "../../src/persistence/roles";
@@ -203,6 +217,30 @@ const TEMPLATE0_ROW = Object.freeze({
 const ISOLATION_ROWS = [HOME_ROW, FOREIGN_ROW, TEMPLATE0_ROW];
 const OPEN_ROW = { ...FOREIGN_ROW, public_connect: true, reachable: true };
 
+/** P8-9 O-6: what a database that matches the policy answers to each of its queries. */
+const POLICY_ENTRIES = expectedEntries({ role: "identity", migrations: EXPECTED });
+const entryRows = (entries: readonly string[]) => entries.map((entry) => ({ entry }));
+const POLICY_ANSWERS: Record<string, readonly object[]> = {
+  ...Object.fromEntries(
+    (Object.keys(POLICY_SQL) as PolicyQuery[]).map((k) => [
+      POLICY_SQL[k],
+      entryRows(POLICY_ENTRIES[k]),
+    ]),
+  ),
+  [POLICY_ISOLATION_SQL]: Object.values(ROLES).flatMap((name) =>
+    [HOME_ROW, FOREIGN_ROW].map((r) => ({ role: name, ...r })),
+  ),
+  [ADVISORY_CHECK_SQL]: ADVISORY_ROWS,
+  [POLICY_MIGRATIONS_SQL]: entryRows(EXPECTED.map((m) => `migration ${m.version} ${m.sha256}`)),
+};
+/** The same with one grant too many: PUBLIC may write sessions. */
+const POLICY_DRIFT = {
+  [POLICY_SQL.access]: entryRows([
+    ...POLICY_ENTRIES.access,
+    "grant PUBLIC UPDATE table public.sessions",
+  ]),
+};
+
 type Answer = () => unknown; // the whole result (or a throw), so malformed results can be tested
 /** A FAKE pool answering the startup queries (decision logic only; NOT database evidence). */
 function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
@@ -216,8 +254,21 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
     isolation: () => ({ rows: ISOLATION_ROWS }),
   };
   const calls: Query[] = [];
+  const policy = { runs: 0, released: [] as boolean[], patch: {} as Record<string, unknown> };
   return {
     calls,
+    policy,
+    connect: vi.fn(async () => ({
+      on: () => undefined,
+      off: () => undefined,
+      release: (destroy: boolean) => void policy.released.push(destroy),
+      query: async (sql: string) => {
+        if (sql.startsWith("BEGIN")) policy.runs += 1;
+        const answer = policy.patch[sql] ?? POLICY_ANSWERS[sql] ?? [];
+        if (answer instanceof Error) throw answer;
+        return { rows: answer };
+      },
+    })),
     query: vi.fn(async (sql: string, values?: unknown) => {
       const name = QUERY_OF.get(sql);
       if (name === undefined || values !== undefined) throw new Error("unexpected query");
@@ -826,9 +877,34 @@ describe("startIdentityRuntime on a FAKE pool (decision logic and pool ownership
     nextPool.fake = pool;
     const runtime = await startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS);
     expect(pool.calls).toEqual(ALL);
+    expect(pool.policy).toMatchObject({ runs: 1, released: [false] }); // O-6: after all of them
+    expect(runtime.privileges!.fresh()).toBe(true);
     expect(pool.end).not.toHaveBeenCalled();
     await runtime.close();
     expect(pool.end).toHaveBeenCalledTimes(1);
+    expect(runtime.privileges!.stats().state).toBe("stopped");
+  });
+
+  it("O-6: a refused role check never reaches the policy; drift and a failing policy query end the pool", async () => {
+    const refused = fakePool(role({ inherits: true }));
+    nextPool.fake = refused;
+    await expect(startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS)).rejects.toThrow();
+    expect(refused.connect).not.toHaveBeenCalled();
+    for (const [patch, expected, runs] of [
+      [POLICY_DRIFT, { stage: "privileges", detail: "privilege-excess" }, 1],
+      [{ [POLICY_SQL.triggers]: sqlError("57014") }, { stage: "database", detail: "57014" }, 1],
+    ] as const) {
+      const pool = fakePool();
+      pool.policy.patch = patch;
+      nextPool.fake = pool;
+      const error = await startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS).catch(
+        (e: unknown) => e,
+      );
+      expect(error).toMatchObject({ name: "IdentityStartupError", ...expected });
+      expect(String((error as Error).message)).not.toContain(SECRET);
+      expect(pool.policy.runs).toBe(runs); // a stop finding is not read again
+      expect(pool.end).toHaveBeenCalledTimes(1);
+    }
   });
 });
 
@@ -883,6 +959,137 @@ describe("startIdentityRuntime without a database", () => {
 
   it("uses a bounded pool named aquadive-identity", () => {
     expect(IDENTITY_POOL).toEqual({ max: 4, applicationName: "aquadive-identity" });
+  });
+});
+
+describe("O-6: identity behind the privilege evidence (scripted monitor and store)", () => {
+  function scripted() {
+    const state = { fresh: true, response: null as "stop" | "drain" | null };
+    const listeners: ((e: PrivilegeEvent) => void)[] = [];
+    const monitor = {
+      fresh: () => state.fresh,
+      stats: () => ({ response: state.response }),
+      subscribe: (l: (e: PrivilegeEvent) => void) => void listeners.push(l),
+      stop: vi.fn(),
+    };
+    return { state, monitor, emit: (e: PrivilegeEvent) => listeners.forEach((l) => l(e)) };
+  }
+  const digest = Buffer.alloc(32);
+  const ISSUING: [keyof IdentityStore, unknown[]][] = [
+    ["createGuest", [{}]],
+    ["authenticate", [digest, 60]],
+    ["issueTicket", ["s", digest, 30, 60]],
+    ["redeemTicket", [digest, 60]],
+  ];
+  const REVOKING: [keyof IdentityStore, unknown[]][] = [
+    ["revoke", ["s", "logout"]],
+    ["revokeByToken", [digest, "logout"]],
+  ];
+  const SWEEP: [keyof IdentityStore, unknown[]][] = [["liveSessions", [["s"], 60]]];
+
+  it.each([
+    ["current evidence", true, null, [true, true]],
+    ["expired evidence", false, null, [false, true]],
+    ["drain drift", false, "drain", [false, true]],
+    ["stop drift", false, "stop", [false, false]],
+  ] as const)(
+    "%s: the store is reached only where it may be",
+    async (_n, fresh, response, [issue, revoke]) => {
+      const { state, monitor } = scripted();
+      Object.assign(state, { fresh, response });
+      const all = [...ISSUING, ...REVOKING, ...SWEEP];
+      const store = Object.fromEntries(all.map(([name]) => [name, vi.fn(async () => name)]));
+      const guarded = guardedStore(store as never, monitor as never) as unknown as Record<
+        string,
+        (...a: unknown[]) => Promise<unknown>
+      >;
+      for (const [names, allowed] of [
+        [ISSUING, issue],
+        [REVOKING, revoke],
+        [SWEEP, true],
+      ] as const) {
+        for (const [name, args] of names) {
+          const result = guarded[name]!(...args);
+          if (allowed) {
+            expect(await result).toBe(name);
+            expect(store[name]).toHaveBeenCalledWith(...args);
+          } else {
+            await expect(result).rejects.toMatchObject({
+              name: "IdentityUnavailableError",
+              statusCode: 503,
+            });
+            expect(store[name]).not.toHaveBeenCalled();
+          }
+        }
+      }
+    },
+  );
+
+  it("over HTTP: 503 and not-ready without evidence, logout still works, recovery restores both; logs are value-free", async () => {
+    const { state, monitor, emit } = scripted();
+    const pool = {
+      query: vi.fn(async (_sql: string) => ({ rows: [] as object[], rowCount: 0 })),
+      end: vi.fn(async () => undefined),
+    };
+    const runtime = identityRuntime(pool as never, monitor as unknown as PrivilegeMonitor);
+    const config = testConfig();
+    const logs: string[] = [];
+    const { app } = await buildAppWithIdentity(config, runtime, {
+      logStream: { write: (l: string) => logs.push(l) },
+    });
+    await app.listen({ host: config.host, port: 0 });
+    const { port } = app.server.address() as AddressInfo;
+    const token = "A".repeat(43);
+    try {
+      const get = async (path: string) => (await req(port, "GET", path)).status;
+      const session = async () =>
+        (await req(port, "GET", "/auth/session", withCookie(token))).status;
+      expect([await get("/health/ready"), await session()]).toEqual([200, 401]);
+      const asked = pool.query.mock.calls.length;
+      expect(asked).toBeGreaterThan(0); // the token reached the store
+
+      state.fresh = false;
+      expect([await get("/health/ready"), await get("/health/live")]).toEqual([503, 200]);
+      expect(await session()).toBe(503);
+      const guest = await req(port, "POST", "/auth/guest", ORIGIN);
+      expect([guest.status, guest.json()]).toEqual([503, { error: "unavailable" }]);
+      expect((await req(port, "POST", "/ws-ticket", withCookie(token))).status).toBe(503);
+      expect(pool.query.mock.calls.length).toBe(asked); // no statement was sent
+      const logout = await req(port, "POST", "/auth/logout", withCookie(token));
+      expect(logout.status).toBeLessThan(300);
+      expect(pool.query.mock.calls.length).toBe(asked + 1);
+      state.response = "stop";
+      expect((await req(port, "POST", "/auth/logout", withCookie(token))).status).toBe(503);
+      expect(pool.query.mock.calls.length).toBe(asked + 1);
+
+      Object.assign(state, { fresh: true, response: null });
+      expect([await get("/health/ready"), await session()]).toEqual([200, 401]);
+
+      const findings = [{ reason: "privilege-excess", role: "app" }] as const;
+      logs.length = 0;
+      emit({ type: "unavailable", detail: "57014" });
+      emit({ type: "suspect", findings });
+      emit({ type: "cleared" });
+      emit({ type: "stale" });
+      emit({ type: "recovered" });
+      emit({ type: "drift", drift: { response: "stop", findings, confirmation: "refused" } });
+      const lines = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines.map((l) => [l.level, l.msg])).toEqual([
+        [40, "privilege check unavailable"],
+        [40, "privilege drift suspected"],
+        [30, "privilege check cleared"],
+        [50, "privilege evidence expired: identity refused"],
+        [30, "privilege check recovered"],
+        [50, "privilege drift confirmed"],
+      ]);
+      expect(lines[5]).toMatchObject({ response: "stop", findings });
+    } finally {
+      await app.close();
+    }
+    expect(monitor.stop).toHaveBeenCalled();
+    expect(monitor.stop.mock.invocationCallOrder[0]!).toBeLessThan(
+      pool.end.mock.invocationCallOrder[0]!,
+    );
   });
 });
 
@@ -954,7 +1161,7 @@ interface Run {
   readonly stderr: string;
 }
 
-function runMain(env: Record<string, string>) {
+function runMain(env: Record<string, string>, guardMs = 15_000) {
   const child = spawn(process.execPath, [TSX_CLI, "src/main.ts"], {
     cwd: SERVER_DIR,
     env: { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", ...env },
@@ -964,7 +1171,7 @@ function runMain(env: Record<string, string>) {
   child.stdout.on("data", (d) => (out.stdout += d));
   child.stderr.on("data", (d) => (out.stderr += d));
   // A start that should have been refused but keeps running is killed (no orphaned server).
-  const guard = setTimeout(() => child.kill(), 15_000);
+  const guard = setTimeout(() => child.kill(), guardMs);
   const exited = new Promise<Run>((resolve) =>
     child.on("exit", (code) => {
       clearTimeout(guard);
@@ -984,6 +1191,95 @@ function fatal(run: Run) {
   expect(lines).toHaveLength(1);
   return JSON.parse(lines[0]!) as Record<string, unknown>;
 }
+
+/** Preloaded into main.ts (NODE_OPTIONS): stands in for `pg`. From policy run `driftFrom` on: drift. */
+const FAKE_PG = `"use strict";
+const Module = require("node:module");
+const plan = JSON.parse(require("node:fs").readFileSync(process.env.AQD_FAKE_PG, "utf8"));
+let runs = 0;
+const answer = async (sql) => {
+  if (sql.startsWith("BEGIN ISOLATION")) runs += 1;
+  const rows = (runs >= plan.driftFrom && plan.drift[sql]) || plan.good[sql] || [];
+  return { rows, rowCount: rows.length };
+};
+class Pool {
+  on() {}
+  query(sql) {
+    return answer(sql);
+  }
+  async connect() {
+    return { query: answer, on() {}, off() {}, release() {} };
+  }
+  async end() {}
+}
+const load = Module._load;
+Module._load = function (request, ...rest) {
+  return request === "pg" ? { Pool } : load.call(this, request, ...rest);
+};
+`;
+
+describe("O-6: entrypoint (src/main.ts) on a FAKE pg driver (NOT database evidence)", () => {
+  let dir = "";
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "aqd-o6-"));
+    writeFileSync(join(dir, "fake-pg.cjs"), FAKE_PG);
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  function runFake(name: string, driftFrom: number) {
+    const plan = join(dir, `${name}.json`);
+    const good = {
+      ...POLICY_ANSWERS,
+      [IDENTITY_ROLE_SQL.role]: [ROLE_ROW],
+      [IDENTITY_ROLE_SQL.grants]: GRANT_ROWS,
+      [IDENTITY_ROLE_SQL.effective]: EFFECTIVE_ROWS,
+      [IDENTITY_ROLE_SQL.functions]: FUNCTION_ROWS,
+      [MIGRATIONS_SQL]: appliedRows(),
+      [ISOLATION_CHECK_SQL]: ISOLATION_ROWS,
+    };
+    writeFileSync(plan, JSON.stringify({ good, drift: POLICY_DRIFT, driftFrom }));
+    const port = randomPort();
+    const run = runMain(
+      {
+        ...ENABLED,
+        NODE_OPTIONS: `--require "${join(dir, "fake-pg.cjs").replaceAll("\\", "/")}"`,
+        AQD_FAKE_PG: plan,
+        AQUADIVE_SERVER_PORT: String(port),
+        [IDENTITY_ENV.databaseUrl]: `postgres://aquadive_identity:${SECRET}@127.0.0.1:1/aquadive`,
+      },
+      35_000,
+    );
+    return { ...run, port };
+  }
+
+  it("refuses to start on drift (exit 1, fixed reason); drift while running ends it with exit 8", async () => {
+    const refused = runFake("refused", 1);
+    const running = runFake("running", 2); // the first periodic check, 10 s after the start
+    expect(fatal(await refused.exited)).toMatchObject({
+      msg: "identity startup failed",
+      stage: "privileges",
+      detail: "privilege-excess",
+    });
+    await waitFor(() => running.out.stdout.includes("Server listening"), 15_000);
+    expect((await fetch(`http://127.0.0.1:${running.port}/health/ready`)).status).toBe(200);
+    const { code, stdout, stderr } = await running.exited;
+    expect(code).toBe(8);
+    const messages = stdout
+      .trim()
+      .split("\n")
+      .map((l) => (JSON.parse(l) as { msg: string }).msg);
+    const from = messages.indexOf("privilege drift confirmed"); // at once, without a suspicion
+    expect(from).toBeGreaterThan(0);
+    expect(messages).not.toContain("privilege drift suspected");
+    expect(messages.slice(from)).toEqual([
+      "privilege drift confirmed",
+      "shutdown started",
+      "shutdown complete",
+    ]);
+    expect(stdout + stderr).not.toMatch(/public\.sessions|SELECT |postgres:/);
+    expect(stdout + stderr).not.toContain(SECRET);
+  }, 40_000);
+});
 
 describe("entrypoint (src/main.ts) with runtime identity", () => {
   it("default (no identity variable): listens as before and serves no identity route", async () => {

@@ -82,7 +82,9 @@ export type LostReason =
    */
   | "clock-discontinuity"
   /** OD-18.10: the publication gate could not prove ownership (`revoke`). */
-  | "publication-unconfirmed";
+  | "publication-unconfirmed"
+  /** P8-9 O-6: confirmed privilege drift that must not be drained (`revoke`). */
+  | "privilege-drift";
 
 export class LeaseLostError extends PersistenceError {
   constructor(readonly reason: LostReason | "not-held") {
@@ -144,6 +146,13 @@ export interface LeaseOptions {
   readonly discontinuityMs?: number;
   /** Renew on a timer (default true). Tests may drive `renewOnce()` themselves. */
   readonly autoRenew?: boolean;
+  /**
+   * P8-9 O-6: asked synchronously right before the statement that takes the lease, while its row is
+   * locked, and again right before the COMMIT: it must not query. Anything but `true` (or a throw)
+   * leaves the lease untouched (rolled back); the next attempt asks again. Without it no acquisition
+   * is refused.
+   */
+  readonly mayAcquire?: () => boolean;
   /** Called once, synchronously, when the lease is lost. */
   readonly onLost?: (reason: LostReason) => void;
 }
@@ -227,6 +236,7 @@ export class LeaseKeeper {
   readonly #now: () => number;
   readonly #wallNow: () => number;
   readonly #autoRenew: boolean;
+  readonly #mayAcquire: (() => boolean) | undefined;
   readonly #onLost: ((reason: LostReason) => void) | undefined;
   #state: LeaseState = "idle";
   #epoch: bigint | null = null;
@@ -278,6 +288,7 @@ export class LeaseKeeper {
     this.#now = options.now ?? (() => performance.now());
     this.#wallNow = options.wallNow ?? (() => Date.now());
     this.#autoRenew = options.autoRenew ?? true;
+    this.#mayAcquire = options.mayAcquire;
     this.#onLost = options.onLost;
   }
 
@@ -360,6 +371,10 @@ export class LeaseKeeper {
         await client.query("ROLLBACK");
         return false;
       }
+      if (!this.#acquisitionAllowed()) {
+        await client.query("ROLLBACK");
+        return false;
+      }
       const upd = await client.query(
         `UPDATE authority_lease
             SET holder = $2, epoch = epoch + 1, renewals = renewals + 1,
@@ -385,6 +400,11 @@ export class LeaseKeeper {
           }),
         ],
       );
+      // Asked again: drift found since the first answer must not end in an acquisition.
+      if (!this.#acquisitionAllowed()) {
+        await client.query("ROLLBACK");
+        return false;
+      }
       await client.query("COMMIT");
       this.#epoch = epoch;
       this.#validUntil = sentAt + this.fenceAfterMs;
@@ -405,6 +425,15 @@ export class LeaseKeeper {
     } finally {
       unguard();
       client.release(broken || unguard.failed());
+    }
+  }
+
+  #acquisitionAllowed(): boolean {
+    if (this.#mayAcquire === undefined) return true;
+    try {
+      return this.#mayAcquire() === true;
+    } catch {
+      return false; // fail closed
     }
   }
 

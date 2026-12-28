@@ -62,7 +62,7 @@ const AUTHORITY_SETTINGS = [
   "idle_in_transaction_session_timeout = '2s'",
 ] as const;
 /** Session limits stored on the roles themselves (defence in depth behind db.ts's pool limits). */
-const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freeze({
+export const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freeze({
   migrator: ["statement_timeout = '60s'", "lock_timeout = '10s'"],
   app: AUTHORITY_SETTINGS,
   appB: AUTHORITY_SETTINGS,
@@ -749,17 +749,17 @@ export async function verifyAdvisoryPrivileges(db: CatalogQueryable, key: RoleKe
 
 const DATABASE_ACL =
   "pg_catalog.aclexplode(coalesce(d.datacl, pg_catalog.acldefault('d'::\"char\", d.datdba)))";
-const PUBLIC_CONNECT = `EXISTS (SELECT 1 FROM ${DATABASE_ACL} a
+export const PUBLIC_CONNECT = `EXISTS (SELECT 1 FROM ${DATABASE_ACL} a
          WHERE a.privilege_type = 'CONNECT' AND a.grantee = 0::oid)`;
 /**
  * Role `r` can connect to database `d`, or can give itself the privilege: PUBLIC, itself, any role
  * it can reach (SET ROLE included), or ownership. Read from the row's own ACL rather than with
  * has_database_privilege, which answers NULL for a database dropped during the query.
  */
-const REACHES_DATABASE = `(pg_catalog.pg_has_role(r.oid, d.datdba, 'MEMBER')
+export const REACHES_DATABASE = `(pg_catalog.pg_has_role(r.oid, d.datdba, 'MEMBER')
          OR EXISTS (SELECT 1 FROM ${DATABASE_ACL} a WHERE a.privilege_type = 'CONNECT'
               AND (a.grantee = 0::oid OR pg_catalog.pg_has_role(r.oid, a.grantee, 'MEMBER'))))`;
-const MIGRATOR_OWNS = `EXISTS (SELECT 1 FROM pg_catalog.pg_roles o
+export const MIGRATOR_OWNS = `EXISTS (SELECT 1 FROM pg_catalog.pg_roles o
          WHERE o.oid = d.datdba AND o.rolname = '${ROLES.migrator}')`;
 
 /** One row per database of the cluster, for the connected role. No database name is returned. */
@@ -892,7 +892,7 @@ export interface IsolationResult {
 }
 
 const BUILT_IN_DATABASES: readonly string[] = ["postgres", "template0", "template1"];
-const ROLE_LIST = sqlList(LOGIN_ROLES);
+export const ROLE_LIST = sqlList(LOGIN_ROLES);
 
 /** isolateCluster's queries. $1, where used, is the designated database's name. */
 export const CLUSTER_ISOLATION_SQL = Object.freeze({

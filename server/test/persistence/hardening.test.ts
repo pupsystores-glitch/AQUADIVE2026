@@ -1,6 +1,6 @@
 // P8-7 hardening (OD-18.9) against a REAL PostgreSQL: database-clock discontinuities, holder clock
 // discontinuities, least-privilege roles, readiness / metrics and the planned drain. Skipped (not
-// passed) without AQUADIVE_PG_TEST_URL.
+// passed) without AQUADIVE_PG_TEST_URL. The first block (P8-9 O-6) runs on scripted pools instead.
 //
 // DATABASE CLOCK SIMULATION. The test cluster's system clock cannot be stepped without root, so
 // each clock test gives its own database a step-able clock: `clockjump.now()` = pg_catalog.now()
@@ -21,6 +21,7 @@ import { PgLedgerStore } from "../../src/persistence/ledger-store";
 import { LeaseKeeper, type LeaseOptions, type LostReason } from "../../src/persistence/lease";
 import { renderMetrics } from "../../src/persistence/metrics";
 import { readMigrations } from "../../src/persistence/migrate";
+import { PRIVILEGE_STATES, type PrivilegeStats } from "../../src/persistence/privilege-monitor";
 import { PersistenceReadiness } from "../../src/persistence/readiness";
 import { assertLeastPrivilege, ROLES } from "../../src/persistence/roles";
 import { RoundStore } from "../../src/persistence/round-store";
@@ -46,6 +47,167 @@ const keepers: LeaseKeeper[] = [];
 afterAll(async () => {
   for (const k of keepers) k.close();
   await Promise.all(dbs.map((d) => d.drop()));
+});
+
+describe("P8-9 O-6 privilege evidence (scripted pools: NOT database evidence)", () => {
+  /** Pools of slot a on a lease that was released; every statement of the lease client is logged. */
+  function scripted() {
+    const log: string[] = [];
+    const pool = {
+      query: async () => ({ rows: [{ login: ROLES.app }], rowCount: 1 }),
+      connect: async () => ({
+        on: () => undefined,
+        off: () => undefined,
+        release: () => void log.push("release"),
+        query: async (text: string) => {
+          log.push(/^\s*(\w+( INTO \w+| authority_lease)?)/.exec(text)![1]!);
+          const row = text.includes("FOR UPDATE")
+            ? { holder: null, epoch: "4", renewals: "9", released: true }
+            : { epoch: "5", db_ms: "0" };
+          return { rows: [row], rowCount: 1 };
+        },
+      }),
+    };
+    return { log, pool: pool as unknown as Pool };
+  }
+  const guarded = (pool: Pool, options: Partial<LeaseOptions>) => {
+    const k = new LeaseKeeper(pool, pool, { holder: "guarded", autoRenew: false, ...options });
+    keepers.push(k);
+    return k;
+  };
+
+  it("acquires only on `true`, asked right before the UPDATE, and asks again at the next attempt", async () => {
+    const { log, pool } = scripted();
+    let allowed: unknown = false;
+    const asked: number[] = [];
+    const k = guarded(pool, {
+      mayAcquire: () => {
+        asked.push(log.length);
+        return allowed as boolean;
+      },
+    });
+    expect(await k.tryAcquire()).toBe(false);
+    expect([k.state, k.epoch]).toEqual(["idle", null]);
+    expect(log).toEqual(["BEGIN", "SELECT", "ROLLBACK", "release"]); // nothing was written
+    expect(asked).toEqual([2]); // after the row lock, before anything else is sent
+    allowed = "yes"; // not `true`
+    expect(await k.tryAcquire()).toBe(false);
+    allowed = true;
+    log.length = 0;
+    expect(await k.tryAcquire()).toBe(true);
+    expect(log).toEqual([
+      "BEGIN",
+      "SELECT",
+      "UPDATE authority_lease",
+      "INSERT INTO audit_log",
+      "COMMIT",
+      "release",
+    ]);
+    expect(k.epoch).toBe(5n);
+  });
+
+  it("O-6 FIX1: a guard that turns before the COMMIT rolls the acquisition back", async () => {
+    const { log, pool } = scripted();
+    const answers = [true, false];
+    const k = guarded(pool, { mayAcquire: () => answers.shift()! });
+    expect(await k.tryAcquire()).toBe(false);
+    expect([k.state, k.epoch]).toEqual(["idle", null]);
+    expect(log).toEqual([
+      "BEGIN",
+      "SELECT",
+      "UPDATE authority_lease",
+      "INSERT INTO audit_log",
+      "ROLLBACK",
+      "release",
+    ]);
+  });
+
+  it("a guard that throws refuses; without a guard acquisition is unchanged", async () => {
+    const refused = scripted();
+    const k = guarded(refused.pool, {
+      mayAcquire: () => {
+        throw new Error("guard");
+      },
+    });
+    expect(await k.tryAcquire()).toBe(false);
+    expect(refused.log).toEqual(["BEGIN", "SELECT", "ROLLBACK", "release"]);
+    expect(await guarded(scripted().pool, {}).tryAcquire()).toBe(true);
+  });
+
+  it("stopping for drift ends the lease at once, terminally, and tells onLost once", async () => {
+    const lost: LostReason[] = [];
+    const { log, pool } = scripted();
+    const k = guarded(pool, { onLost: (why) => lost.push(why) });
+    k.revoke("privilege-drift"); // not held yet: nothing to end
+    expect(k.state).toBe("idle");
+    await k.tryAcquire();
+    log.length = 0;
+    k.revoke("privilege-drift");
+    k.revoke("privilege-drift");
+    expect([k.state, k.canPublish(), lost]).toEqual(["lost", false, ["privilege-drift"]]);
+    await k.release({ planned: true });
+    await expect(k.fenced(async () => undefined)).rejects.toMatchObject({
+      reason: "privilege-drift",
+    });
+    expect(log).toEqual([]); // no release, no write: the lease expires
+  });
+
+  it("readiness: without current evidence neither ready nor standby; the detail says why", async () => {
+    let fresh = true;
+    const expected = readMigrations(MIGRATIONS);
+    const pool = { query: async () => ({ rows: expected }) } as unknown as Pool;
+    const lease = { state: "idle", canPublish: () => true };
+    const probe = new PersistenceReadiness(pool, lease as unknown as LeaseKeeper, expected, {
+      privileges: { fresh: () => fresh },
+    });
+    await probe.check();
+    expect(probe.detail()).toMatchObject({ status: "standby", privileges: true });
+    lease.state = "held";
+    expect(probe.gate()).toBe("ready");
+    fresh = false;
+    expect(probe.detail()).toMatchObject({
+      status: "not-ready",
+      database: "ok",
+      migrations: "current",
+      privileges: false,
+    });
+    lease.state = "idle";
+    expect(probe.gate()).toBe("not-ready");
+    const plain = new PersistenceReadiness(pool, lease as unknown as LeaseKeeper, expected);
+    await plain.check();
+    expect(plain.detail()).toMatchObject({ status: "standby", privileges: null });
+  });
+
+  it("metrics: closed label sets and numbers only", async () => {
+    const k = guarded(scripted().pool, {});
+    await k.tryAcquire();
+    k.revoke("privilege-drift");
+    const stats: PrivilegeStats = {
+      state: "drift",
+      ageMs: null,
+      passes: 3,
+      unavailable: 2,
+      suspected: 1,
+      cleared: 0,
+      response: "stop",
+      reason: "privilege-excess",
+    };
+    const text = renderMetrics({ lease: k.stats(), privileges: stats });
+    expect(text).toContain('aquadive_lease_lost{reason="privilege-drift"} 1');
+    for (const s of PRIVILEGE_STATES) {
+      expect(text).toContain(`aquadive_privilege_state{state="${s}"} ${s === "drift" ? 1 : 0}`);
+    }
+    expect(text).toContain("aquadive_privilege_evidence_age_ms NaN");
+    expect(text).toContain('aquadive_privilege_checks_total{result="ok"} 3');
+    expect(text).toContain('aquadive_privilege_checks_total{result="unavailable"} 2');
+    expect(text).toContain('aquadive_privilege_drift{response="stop"} 1');
+    expect(text).toContain('aquadive_privilege_drift{response="drain"} 0');
+    expect(text).not.toMatch(/guarded|aquadive_app/);
+    for (const line of text.split("\n").filter((l) => l && !l.startsWith("#"))) {
+      expect(line).toMatch(/^aquadive_[a-z_]+(\{[a-z]+="[a-z0-9.-]+"\})? (-?[0-9.]+|NaN)$/);
+    }
+    expect(renderMetrics({ lease: k.stats() })).not.toContain("aquadive_privilege_");
+  });
 });
 
 async function database(clock = false): Promise<TestDatabase> {

@@ -57,6 +57,48 @@ describe("graceful shutdown", () => {
     await done;
   });
 
+  /** createShutdown over a fake app whose close() is `close`; the exit codes, in order. */
+  function scripted(close: () => Promise<void>, graceMs = 5000) {
+    const exits: number[] = [];
+    const shutdown = createShutdown({
+      app: { close } as never,
+      readiness: { markDraining: () => undefined } as never,
+      graceMs,
+      log: { info: () => undefined, error: () => undefined } as never,
+      exit: (code) => exits.push(code),
+    });
+    return { exits, shutdown };
+  }
+
+  it("exits with the given code (P8-9 O-6: 8), also if closing fails or takes too long", async () => {
+    const clean = scripted(async () => undefined);
+    await clean.shutdown("privilege-drift", 8);
+    expect(clean.exits).toEqual([8]);
+    const failing = scripted(async () => {
+      throw new Error("close failed");
+    });
+    await failing.shutdown("privilege-drift", 8);
+    expect(failing.exits).toEqual([8]);
+    let release!: () => void;
+    const stuck = scripted(() => new Promise<void>((r) => (release = r)), 50);
+    const done = stuck.shutdown("privilege-drift", 8);
+    await waitFor(() => stuck.exits.length > 0);
+    expect(stuck.exits).toEqual([8]);
+    release();
+    await done;
+  });
+
+  it("a code given during a running shutdown counts; a later plain call does not lower it", async () => {
+    let release!: () => void;
+    const { exits, shutdown } = scripted(() => new Promise<void>((r) => (release = r)));
+    const first = shutdown("SIGTERM");
+    expect(shutdown("privilege-drift", 8)).toBe(first);
+    expect(shutdown("SIGINT")).toBe(first);
+    release();
+    await first;
+    expect(exits).toEqual([8]);
+  });
+
   it("an upgrade during draining is refused with 503", async () => {
     const server = await startServer();
     server.readiness.markDraining();

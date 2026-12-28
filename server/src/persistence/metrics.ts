@@ -2,13 +2,14 @@
 //
 // Prometheus text exposition (format 0.0.4) of numbers only: lease state, epoch and remaining
 // self-fence time, renewal / fenced-transaction counters and latencies, database-clock jumps,
-// readiness, persistence progress and the drain state. Label values come from closed sets; there
+// readiness, persistence progress, the drain state and the privilege checks (P8-9 O-6). Label values come from closed sets; there
 // is no holder id, host name, connection string, password, query text, seed or round secret.
 // Served only by the loopback development harness (dev/authority-pg-dev.cjs, /dev/metrics).
 
 import type { DrainState } from "./drain";
 import type { FencedSourceStats } from "./fenced-source";
 import type { LeaseState, LeaseStats, LostReason } from "./lease";
+import { PRIVILEGE_STATES, type PrivilegeStats } from "./privilege-monitor";
 import type { ReadinessDetail } from "./readiness";
 
 export interface MetricsInput {
@@ -16,6 +17,7 @@ export interface MetricsInput {
   readonly readiness?: ReadinessDetail;
   readonly source?: FencedSourceStats;
   readonly drain?: DrainState;
+  readonly privileges?: PrivilegeStats;
 }
 
 const LEASE_STATES: readonly LeaseState[] = ["idle", "held", "lost", "released"];
@@ -26,6 +28,7 @@ const LOST: readonly LostReason[] = [
   "deadline-passed",
   "clock-discontinuity",
   "publication-unconfirmed",
+  "privilege-drift",
 ];
 const READY = ["ready", "standby", "not-ready"] as const;
 const DRAIN: readonly DrainState[] = ["idle", "waiting", "stopping", "done"];
@@ -113,6 +116,21 @@ export function renderMetrics(input: MetricsInput): string {
     metric("aquadive_drain_state", "gauge", "Planned drain state (one-hot).");
     for (const s of DRAIN)
       out.push(`aquadive_drain_state{state="${s}"} ${input.drain === s ? 1 : 0}`);
+  }
+  if (input.privileges !== undefined) {
+    const p = input.privileges;
+    metric("aquadive_privilege_state", "gauge", "Privilege drift monitor state (one-hot).");
+    for (const s of PRIVILEGE_STATES)
+      out.push(`aquadive_privilege_state{state="${s}"} ${p.state === s ? 1 : 0}`);
+    metric("aquadive_privilege_evidence_age_ms", "gauge", "Age of the last passing check.");
+    out.push(`aquadive_privilege_evidence_age_ms ${v(p.ageMs)}`);
+    metric("aquadive_privilege_checks_total", "counter", "Privilege checks by result.");
+    out.push(`aquadive_privilege_checks_total{result="ok"} ${p.passes}`);
+    out.push(`aquadive_privilege_checks_total{result="unavailable"} ${p.unavailable}`);
+    out.push(`aquadive_privilege_checks_total{result="suspect"} ${p.suspected}`);
+    metric("aquadive_privilege_drift", "gauge", "Confirmed privilege drift by response (one-hot).");
+    for (const r of ["stop", "drain"] as const)
+      out.push(`aquadive_privilege_drift{response="${r}"} ${p.response === r ? 1 : 0}`);
   }
   return `${out.join("\n")}\n`;
 }

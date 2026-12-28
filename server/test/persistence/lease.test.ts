@@ -1063,6 +1063,20 @@ describePg("P8-7 authority lease and fencing (real PostgreSQL)", () => {
     expect(a.canPublish()).toBe(false);
   });
 
+  it("P8-9 O-6: a guard that refuses leaves the lease row untouched and unlocked", async () => {
+    await freeLease();
+    const row = () => probe.query("SELECT * FROM authority_lease WHERE game = 'aquadive'");
+    const before = (await row()).rows;
+    let allowed = false;
+    const a = keeper("guard-a", { mayAcquire: () => allowed });
+    expect(await a.tryAcquire()).toBe(false);
+    expect((await row()).rows).toEqual(before);
+    await probe.query("SELECT 1 FROM authority_lease FOR UPDATE NOWAIT"); // no lock is left behind
+    allowed = true;
+    expect(await a.tryAcquire()).toBe(true);
+    await a.release();
+  });
+
   it("refuses inconsistent timings", () => {
     const p = db.pool({ max: 1 });
     expect(

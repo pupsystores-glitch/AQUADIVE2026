@@ -20,13 +20,17 @@
 //      migrates), a cluster where the role can connect to a database that is not AQUADIVE's
 //      (D-O9-3, `verifyDatabaseIsolation`, again for both roles; isolate it with
 //      dev/pg-roles-dev.cjs --isolate 1), migrations that are not current, and login slots a and b that
-//      are not configured alike (P8-9 HB-2, `verifyAuthoritySlots`). A refusal prints a fixed stage
-//      and detail;
+//      are not configured alike (P8-9 HB-2, `verifyAuthoritySlots`), or a database that differs
+//      from the exact privilege policy of all six roles (P8-9 O-6, persistence/privilege-policy.ts).
+//      A refusal prints a fixed stage and detail;
 //   2. STANDBY: listen (GET /health/ready → 200 {"status":"standby"}), poll the lease every
 //      --poll-ms until acquired (prints {"standby":true,…} once). A lease that was not released is
-//      taken only after it was seen unchanged for a full TTL (persistence/lease.ts);
-//   3. recovery: rounds of earlier epochs that are not terminal → `interrupted`; missing reveals of
-//      ended rounds → `lost`; earlier chains retired (persistence/round-store.ts; OD-11 stays open);
+//      taken only after it was seen unchanged for a full TTL (persistence/lease.ts), and only while
+//      the last passing privilege check is recent enough (O-6, persistence/privilege-monitor.ts);
+//   3. a fresh privilege check, begun after the acquisition, BEFORE anything is written; if it does
+//      not pass, the process ends and the lease expires. Then recovery: rounds of earlier epochs that
+//      are not terminal → `interrupted`; missing reveals of ended rounds → `lost`; earlier chains
+//      retired (persistence/round-store.ts; OD-11 stays open);
 //   4. launch THE isolated Authority (src/authority/launcher.ts, unchanged), start its scheduler,
 //      record its public chain commitment durably;
 //   5. publish through the fenced source: each event batch is written in a fenced transaction
@@ -46,6 +50,15 @@
 //      RELEASED (the standby takes over at once). Bounded by --drain-max-ms: past it the drain
 //      fails closed (immediate stop, exit 6). Repeated drain requests are idempotent; the debug
 //      command `stop` is the explicit immediate stop (no release: the lease expires; exit 7).
+//
+//   8. privilege drift (O-6), checked every 10 s: drift ends the process with exit 8. The FIRST
+//      finding that puts ownership, fencing or persistence in doubt ends it at once (as 6, without
+//      release), a drain in progress included; it is not read a second time. Any other finding is read
+//      once more and, if confirmed, goes through the planned drain of 7. No check has passed for 30 s →
+//      drain, exit 3. Every planned hand-over (7) ends with a fresh check right before the release:
+//      if it finds such drift (exit 8) or cannot be completed (exit 3 instead of 0), the lease is not
+//      released and expires. Between checks drift is not seen. Nothing is repaired; do not restart
+//      after exit 8 before the database is corrected.
 //
 //   http://127.0.0.1:<port>/dev/spectate        spectator HUD (as spectate-dev.cjs)
 //   ws://127.0.0.1:<port>/dev/spectate/ws       send-only public frames
@@ -72,6 +85,8 @@
 const { join, resolve } = require("node:path");
 
 const HOST = "127.0.0.1";
+/** Set once the harness ends itself: its exit code then stands. */
+let ending = false;
 
 function fail(msg) {
   process.stderr.write(`${JSON.stringify({ level: "fatal", msg })}\n`);
@@ -168,6 +183,9 @@ async function main() {
     verifyAuthoritySlots,
     verifyDatabaseIsolation,
   } = p("persistence/roles.js");
+  const { authorityAction, PRIVILEGE_DRIFT_EXIT_CODE, PrivilegeMonitor } = p(
+    "persistence/privilege-monitor.js",
+  );
   const { PersistenceReadiness } = p("persistence/readiness.js");
   const { renderMetrics } = p("persistence/metrics.js");
   const { DrainController } = p("persistence/drain.js");
@@ -232,6 +250,15 @@ async function main() {
   }
   // Only a current schema has the second slot's grants (migration 0011).
   await checked(pools, () => verifyAuthoritySlots(dataPool));
+  // O-6: the whole policy, on the data pool (the lease pool stays free for renewals).
+  const monitor = new PrivilegeMonitor(dataPool, { role: slotRole, migrations: expected });
+  const initial = await monitor.start();
+  if (initial.status !== "pass") {
+    monitor.stop();
+    await Promise.allSettled(pools.map((pool) => pool.end()));
+    if (initial.status === "drift") refuse("privileges", initial.drift.findings[0].reason);
+    refuse("database", initial.detail);
+  }
 
   let relay = null;
   let app = null;
@@ -242,8 +269,8 @@ async function main() {
   let gate = null;
   let drain = null;
   let chain = null;
-  let ending = false;
   let draining = false;
+  let staleDrain = false; // the drain began because no privilege check passed any more
   // OD-18.10: destroys every spectator socket at once (no close frame; bytes still buffered in
   // this process are discarded, never sent).
   const terminateSockets = () => {
@@ -261,18 +288,27 @@ async function main() {
   const end = async (code, reason, release = null) => {
     if (ending) return;
     ending = true;
-    if (reason)
+    if (code === 0 && staleDrain) code = 3;
+    // Confirmed drift is final, whatever ends the process and whenever it is found.
+    const exitCode = () => (monitor.stats().state === "drift" ? PRIVILEGE_DRIFT_EXIT_CODE : code);
+    const say = (msg) =>
       process.stderr.write(
-        `${JSON.stringify({ level: code === 0 ? "info" : "error", msg: reason })}\n`,
+        `${JSON.stringify({ level: exitCode() === 0 ? "info" : "error", msg })}\n`,
       );
+    // While the lease is still to be handed over the checks go on (the subscriber below).
+    const handover = release !== null && lease.state === "held";
+    if (!handover) monitor.stop();
+    if (reason) say(reason);
     // Synchronous part first: nothing more is broadcast from here on.
     readiness?.markDraining();
     broadcaster?.stop();
     if (release === null) {
       gate?.revoke("caller");
       terminateSockets();
+      // Killed now, not after the gateway has closed: it admits no further round meanwhile.
+      void relay?.terminate().catch(() => undefined);
     }
-    const hardStop = setTimeout(() => process.exit(code === 0 ? 4 : code), 10_000);
+    const hardStop = setTimeout(() => process.exit(exitCode() || 4), 10_000);
     if (release !== null) {
       await gate?.close();
       spectate?.closeAll();
@@ -291,13 +327,21 @@ async function main() {
     }
     // Planned stop: hand over at once (§21.5), after publishing has stopped. After a loss or an
     // immediate stop there is nothing to release (the lease expires).
-    if (release !== null) {
-      await lease.release({ planned: true, ...release }).catch(() => undefined);
+    // O-6: only on a check begun now, after the durable halt: drift may have appeared since the last
+    // periodic one. A `stop` finding also ends the lease locally, which `release` respects.
+    if (handover) {
+      if (await monitor.verifyHandover()) {
+        await lease.release({ planned: true, ...release }).catch(() => undefined);
+      } else {
+        code ||= 3;
+        say("privilege check before the release did not pass: lease not released");
+      }
+      monitor.stop();
     }
     lease.close();
     await Promise.all([leasePool.end(), dataPool.end()]).catch(() => undefined);
     clearTimeout(hardStop);
-    process.exit(code);
+    process.exit(exitCode());
   };
 
   const lease = new LeaseKeeper(leasePool, dataPool, {
@@ -305,12 +349,13 @@ async function main() {
     ttlMs: args.ttlMs,
     renewEveryMs: args.renewMs,
     fenceAfterMs: args.fenceMs,
+    mayAcquire: () => monitor.fresh(),
     onLost: (why) => {
       gate?.revoke("lease-lost"); // queued frames dropped, sockets destroyed
       void end(5, `self-fenced: ${why}`);
     },
   });
-  const probe = new PersistenceReadiness(dataPool, lease, expected);
+  const probe = new PersistenceReadiness(dataPool, lease, expected, { privileges: monitor });
 
   // Planned stop: drain when this process is the publishing authority, else stop at once.
   // Idempotent: a repeated request during a drain changes nothing (OD-18.10).
@@ -350,6 +395,31 @@ async function main() {
       lastOpened: report.lastOpened,
     });
   };
+
+  // O-6: fixed words and role categories only (privilege-monitor.ts).
+  // Acts first, synchronously, and reports afterwards.
+  monitor.subscribe((event) => {
+    const { type, drift, ...detail } = event;
+    const action = authorityAction(event, {
+      held: lease.state === "held",
+      publishing: broadcaster?.state === "running",
+    });
+    if (ending) {
+      // A planned end that still holds the lease: nothing is written or released any more.
+      if (drift?.response === "stop") lease.revoke("privilege-drift");
+    } else if (action === "drain") {
+      if (type === "stale" && !draining) staleDrain = true;
+      void planned();
+    } else if (action === "stop") {
+      if (type === "drift") lease.revoke("privilege-drift"); // ends it at once through onLost
+      void end(3, type === "drift" ? "privilege drift" : "no current privilege evidence");
+    }
+    out({
+      privileges: type,
+      ...detail,
+      ...(drift ? { response: drift.response, findings: drift.findings } : {}),
+    });
+  });
 
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => void planned());
   if (args.stdinStop) {
@@ -415,6 +485,7 @@ async function main() {
     epoch: lease.epoch === null ? null : lease.epoch.toString(),
     readiness: probe.detail(),
     lease: lease.stats(),
+    privileges: monitor.stats(),
     stats: source ? source.stats : null,
     gate: gate ? gate.stats() : null,
     drain: drain ? (drain.report ?? drain.state) : null,
@@ -426,6 +497,7 @@ async function main() {
         readiness: probe.detail(),
         ...(source ? { source: source.stats } : {}),
         drain: drain ? drain.state : "idle",
+        privileges: monitor.stats(),
       }),
     ),
   );
@@ -437,13 +509,23 @@ async function main() {
   // 2. Standby until this process holds the lease.
   out({ standby: true, holder, pid: process.pid, port });
   const epoch = await lease.acquire({ pollMs: args.pollMs });
+  if (ending) return void lease.close(); // no renewal: it expires
+  // 3. O-6: a check begun after the acquisition, before the first protected write. Renewals go on
+  // meanwhile (their own pool). Not passed: nothing is written, the lease expires.
+  const verified = await monitor.verifyNow();
   if (ending) return;
+  if (verified.status !== "pass" || !monitor.fresh()) {
+    return end(3, "privilege check after acquisition did not pass");
+  }
+  // Recovery before anything new is opened.
   const store = new RoundStore(lease);
-  // 3. Recovery before anything new is opened.
   const recovery = await store.recover();
+  if (ending) return;
 
   // 4. The Authority and its durable chain commitment.
-  relay = await AuthorityRelay.launch();
+  const launched = await AuthorityRelay.launch();
+  if (ending) return void launched.terminate().catch(() => undefined);
+  relay = launched;
   relay
     .exited()
     .then(() => void end(3, "authority exited"))
@@ -488,6 +570,7 @@ async function main() {
 }
 
 main().catch((error) => {
+  if (ending) return; // e.g. a query of an ended pool: `end` finishes with its own code
   process.stderr.write(
     `${JSON.stringify({ level: "fatal", msg: "startup failed", error: error?.code ?? error?.name ?? "unknown" })}\n`,
   );

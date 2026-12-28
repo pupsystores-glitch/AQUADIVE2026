@@ -21,7 +21,9 @@
 //
 // Startup refusals (P8-9 O-9, D-O9-4 and D-O9-3; Holder-Binding HB-2), twice: with a FAKE `pg` driver under the REAL compiled
 // harness (runs without PostgreSQL: order and cleanup only, NOT database evidence), and on
-// PostgreSQL (lease row and migrations unchanged).
+// PostgreSQL (lease row and migrations unchanged). P8-9 O-6 (privilege drift) likewise with the FAKE
+// driver: when the policy is checked, what it prevents, and the exit codes; the PostgreSQL cases are in
+// privilege-drift.test.ts.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   copyFileSync,
@@ -37,6 +39,13 @@ import { delimiter, join } from "node:path";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
+import {
+  expectedEntries,
+  POLICY_ISOLATION_SQL,
+  POLICY_MIGRATIONS_SQL,
+  POLICY_SQL,
+  type PolicyQuery,
+} from "../../src/persistence/privilege-policy";
 import {
   ADVISORY_ALLOWED,
   ADVISORY_CHECK_SQL,
@@ -431,6 +440,182 @@ describePg(
   },
 );
 
+describePg("P8-9 O-6: privilege drift under a running Authority (its own database)", () => {
+  let own: TestDatabase;
+  let admin: Pool;
+  beforeAll(async () => {
+    own = await freshDatabase();
+    admin = own.pool({ max: 2 });
+  }, 60_000);
+  afterAll(async () => {
+    await own?.drop();
+  });
+  const a = () => ({ env: { AQUADIVE_DATABASE_URL: own.roleUrl("app") } });
+  const b = () => ({
+    args: ["--slot", "b"],
+    env: { AQUADIVE_DATABASE_URL: own.roleUrl("appB") },
+  });
+  const openRound = (chainId: string) =>
+    until(async () => {
+      const r = await admin.query(
+        "SELECT 1 FROM rounds WHERE chain_id = $1 AND state IN ('betting', 'diving')",
+        [chainId],
+      );
+      return r.rows.length > 0;
+    }, 60_000);
+  const actions = async (epoch: string, action: string) =>
+    (
+      await admin.query("SELECT detail FROM audit_log WHERE write_epoch = $1 AND action = $2", [
+        epoch,
+        action,
+      ])
+    ).rows;
+
+  /** The lease row and how much is on record: unchanged by a refused start. */
+  const ownership = async (): Promise<Line[]> =>
+    (
+      await admin.query(
+        `SELECT (SELECT to_jsonb(l) FROM authority_lease l) AS lease,
+                (SELECT count(*)::int FROM audit_log) AS audited,
+                (SELECT count(*)::int FROM rounds WHERE state = 'interrupted') AS interrupted`,
+      )
+    ).rows;
+
+  it("stop: the holder ends at once without release, the standby refuses too; a restart is refused until the grant is gone, then takes over", async () => {
+    const holder = start("stop-a", "random", a());
+    const ready = await holder.next((l) => l.ready, 90_000);
+    const standby = start("stop-b", "random", b());
+    const { holder: standbyId } = await standby.next((l) => l.standby);
+    await openRound(ready.chainId);
+    await admin.query("GRANT DELETE ON rounds TO aquadive_app, aquadive_app_b"); // both slots alike
+    let before: Line[];
+    try {
+      expect(await Promise.all([holder.exited, standby.exited])).toEqual([8, 8]);
+      for (const h of [holder, standby]) {
+        // Final at the first finding: never suspected first, never cleared.
+        expect(h.lines.filter((l) => l.privileges).map((l) => l.privileges)).toEqual(["drift"]);
+      }
+      expect(standby.lines.some((l) => l.ready)).toBe(false);
+      await waitFor(() => !alive(ready.authorityPid), 10_000);
+      before = await ownership();
+      const refused = start("stop-refused", "random", a());
+      // By the check that runs first, assertLeastPrivilege: no DELETE for the runtime role. (Drift
+      // that only the policy sees is refused as `privileges`: the disabled trigger below.)
+      expect(await refusalOf(refused)).toEqual({ stage: "role", detail: "privileged-role" });
+      expect(await ownership()).toEqual(before); // refused before the lease or any recovery
+    } finally {
+      await admin.query("REVOKE DELETE ON rounds FROM aquadive_app, aquadive_app_b");
+    }
+    await admin.query("ALTER TABLE rounds DISABLE TRIGGER rounds_fence");
+    try {
+      const refused = start("stop-refused-policy", "random", a());
+      expect(await refusalOf(refused)).toEqual({
+        stage: "privileges",
+        detail: "trigger-integrity",
+      });
+      expect(await ownership()).toEqual(before);
+    } finally {
+      await admin.query("ALTER TABLE rounds ENABLE TRIGGER rounds_fence");
+    }
+    const next = start("stop-next", "random", b());
+    const taken = await next.next((l) => l.ready, 90_000); // through the check after acquisition
+
+    // Who owned the lease since, from the audit log. The standby may legitimately have taken the
+    // expired lease before its own next check found the drift; its check after the acquisition then
+    // ended it. Nobody else, and no epoch without an owner.
+    const acquired = (
+      await admin.query(
+        `SELECT write_epoch::text AS epoch, actor, db_login, detail FROM audit_log
+          WHERE action = 'authority.acquired' AND write_epoch >= $1 ORDER BY write_epoch, id`,
+        [ready.epoch],
+      )
+    ).rows;
+    const between = acquired.some((r) => r.actor === standbyId);
+    const owners = [
+      [ready.holder, ROLES.app],
+      ...(between ? [[standbyId, ROLES.appB]] : []),
+      [taken.holder, ROLES.appB],
+    ];
+    expect(acquired.map((r) => [r.actor, r.db_login])).toEqual(owners);
+    expect(acquired.map((r) => r.epoch)).toEqual(
+      owners.map((_, i) => String(BigInt(ready.epoch) + BigInt(i))),
+    );
+    expect(taken.epoch).toBe(acquired.at(-1)!.epoch);
+    for (let i = 1; i < acquired.length; i += 1) {
+      expect(acquired[i]!.detail).toMatchObject({
+        previousHolder: acquired[i - 1]!.actor,
+        previousEpoch: acquired[i - 1]!.epoch,
+        takeover: "observed-stale", // never released: each waited for a full TTL
+      });
+      expect(await actions(acquired[i - 1]!.epoch, "authority.released")).toEqual([]);
+    }
+    if (between) {
+      // It wrote its acquisition and nothing else: no recovery, no chain, no round, no reveal.
+      const written = await admin.query(
+        `SELECT (SELECT array_agg(action) FROM audit_log WHERE write_epoch = $1) AS audited,
+                (SELECT count(*)::int FROM seed_chains WHERE write_epoch = $1) AS chains,
+                (SELECT count(*)::int FROM rounds WHERE write_epoch = $1) AS rounds,
+                (SELECT count(*)::int FROM round_reveals WHERE write_epoch = $1) AS reveals`,
+        [acquired[1]!.epoch],
+      );
+      expect(written.rows[0]).toEqual({
+        audited: ["authority.acquired"],
+        chains: 0,
+        rounds: 0,
+        reveals: 0,
+      });
+    }
+    expect((await ownership())[0].lease).toMatchObject({
+      holder: taken.holder,
+      holder_login: ROLES.appB,
+    });
+    next.proc.stdin!.write("stop\n");
+    expect(await next.exited).toBe(7);
+  }, 240_000);
+
+  it("drain: the open round completes and is revealed, the lease is released, exit 8", async () => {
+    const holder = start("drain-a", "random", a());
+    const ready = await holder.next((l) => l.ready, 90_000);
+    await openRound(ready.chainId);
+    await admin.query("GRANT SELECT ON players TO aquadive_reader");
+    try {
+      const { drained } = await holder.next((l) => l.drained, 120_000);
+      expect(drained).toMatchObject({ outcome: "completed", haltDurable: true, interrupted: [] });
+      expect(await holder.exited).toBe(8);
+      expect((await actions(ready.epoch, "authority.released"))[0].detail).toMatchObject({
+        planned: true,
+        drain: "completed",
+      });
+    } finally {
+      await admin.query("REVOKE SELECT ON players FROM aquadive_reader");
+    }
+  }, 240_000);
+
+  it("O-6 FIX1: stop drift that appears during a drain is never followed by a release", async () => {
+    const holder = start("drain-stop", "random", a());
+    const ready = await holder.next((l) => l.ready, 90_000);
+    await openRound(ready.chainId);
+    holder.proc.stdin!.write("drain\n");
+    await holder.next((l) => l.draining);
+    await admin.query("ALTER TABLE rounds DISABLE TRIGGER rounds_fence");
+    try {
+      // Found by a periodic check during the drain, or by the one before the release.
+      expect(await holder.exited).toBe(8);
+      expect(holder.lines.filter((l) => l.privileges)).toMatchObject([
+        { privileges: "drift", response: "stop" },
+      ]);
+      expect(await actions(ready.epoch, "authority.released")).toEqual([]);
+      const lease = await admin.query(
+        "SELECT holder, expires_at = '-infinity' AS released FROM authority_lease",
+      );
+      expect(lease.rows).toEqual([{ holder: ready.holder, released: false }]);
+      await waitFor(() => !alive(ready.authorityPid), 10_000);
+    } finally {
+      await admin.query("ALTER TABLE rounds ENABLE TRIGGER rounds_fence");
+    }
+  }, 240_000);
+});
+
 async function until(
   predicate: () => Promise<boolean>,
   timeoutMs: number,
@@ -454,7 +639,11 @@ async function refusalOf(h: Harness): Promise<Line> {
   return rest;
 }
 
-/** Stands in for `pg`: scripted answers; records every query, listen() and pool end, in order. */
+/**
+ * Stands in for `pg`: scripted answers; records every query, listen() and pool end, in order. A
+ * privilege check (O-6) is recorded as one "policy" line; `plan.runs` scripts them in order (the last
+ * entry repeats): "ok", an entry of `plan.drifts`, "error", or "hang" (its queries never answer).
+ */
 const FAKE_PG = `"use strict";
 const { appendFileSync } = require("node:fs");
 const net = require("node:net");
@@ -472,7 +661,21 @@ const nameOf = (text) =>
   : text.includes("AS schema_create") ? "role"
   : text.includes("has_table_privilege") ? "tables"
   : text.startsWith("SELECT version, sha256 FROM schema_migrations") ? "migrations"
+  : text === "SELECT session_user::text AS login" ? "login"
+  : text.includes("FOR UPDATE") ? "lease-read"
+  : text.includes("SET holder = $2") ? "lease-acquire"
+  : text.includes("SET expires_at = now()") ? "lease-renew"
+  : text.includes("FOR KEY SHARE") ? "fenced"
   : "other";
+let policyRuns = 0;
+const policy = (mode, text) => {
+  if (mode === "error" && text.startsWith("SELECT")) {
+    throw Object.assign(new Error("driver text"), { code: "57014" });
+  }
+  if (mode === "hang") return new Promise(() => {});
+  const rows = plan.drifts[mode]?.[text] ?? plan.policy[text] ?? [];
+  return { rows, rowCount: rows.length };
+};
 class Pool {
   constructor(config) {
     this.app = config.application_name;
@@ -488,7 +691,18 @@ class Pool {
   }
   async connect() {
     log(this.app + " connect");
-    return { query: (text) => this.query(text), release() {}, on() {}, removeListener() {} };
+    let mode = null; // the privilege check in progress on this connection
+    const query = async (text) => {
+      if (text.startsWith("BEGIN ISOLATION")) {
+        mode = plan.runs[Math.min(policyRuns++, plan.runs.length - 1)];
+        log(this.app + " policy");
+      }
+      if (mode === null) return this.query(text);
+      const answer = policy(mode, text);
+      if (text === "ROLLBACK") mode = null;
+      return answer;
+    };
+    return { query, release() {}, on() {}, off() {}, removeListener() {} };
   }
   async end() {
     log(this.app + " end");
@@ -554,10 +768,43 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     migrations: files,
     slots: [slotRow(ROLES.app), slotRow(ROLES.appB)],
   };
+  // O-6: the answers of a database that matches the policy, and of two that do not.
+  const entries = expectedEntries({ role: "app", migrations: files });
+  const entryRows = (list: readonly string[]) => list.map((entry) => ({ entry }));
+  const policyOf = (role: string) => ({
+    ...Object.fromEntries(
+      (Object.keys(POLICY_SQL) as PolicyQuery[]).map((k) => [POLICY_SQL[k], entryRows(entries[k])]),
+    ),
+    [POLICY_SQL.session]: entryRows([`session ${role} ${role}`, "replication origin"]),
+    [POLICY_ISOLATION_SQL]: Object.values(ROLES).flatMap((name) =>
+      [HOME, CLOSED].map((d) => ({ ...d, role: name })),
+    ),
+    [ADVISORY_CHECK_SQL]: catalog(role),
+    [POLICY_MIGRATIONS_SQL]: entryRows(files.map((m) => `migration ${m.version} ${m.sha256}`)),
+  });
+  const drifts = {
+    stop: {
+      [POLICY_SQL.access]: entryRows([
+        ...entries.access,
+        ...[ROLES.app, ROLES.appB].map((r) => `grant ${r} DELETE table public.rounds`),
+      ]),
+    },
+    drain: {
+      [POLICY_SQL.access]: entryRows([
+        ...entries.access,
+        `grant ${ROLES.reader} SELECT table public.players`,
+      ]),
+    },
+  };
   const failing = (code?: string) => ({ error: { message: `driver ${SECRET}`, code } });
   let runs = 0;
 
-  function run(answers: Record<string, unknown>, args: string[] = [], login: string = ROLES.app) {
+  function run(
+    answers: Record<string, unknown>,
+    args: string[] = [],
+    login: string = ROLES.app,
+    policyRuns: string[] = ["ok"],
+  ) {
     const modules = join(tmp, "fake-modules");
     mkdirSync(join(modules, "pg"), { recursive: true });
     writeFileSync(join(modules, "pg", "index.js"), FAKE_PG);
@@ -573,6 +820,9 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
           advisorySql: ADVISORY_CHECK_SQL,
           isolationSql: ISOLATION_CHECK_SQL,
           slotsSql: AUTHORITY_SLOTS_SQL,
+          policy: policyOf(login),
+          drifts,
+          runs: policyRuns,
           answers: { ...GOOD, ...answers },
         }),
       },
@@ -586,20 +836,21 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
   const ISOLATION = ["aquadive-lease isolation", "aquadive-data isolation"];
   const TO_MIGRATIONS = [...LEAST, ...ADVISORY, ...ISOLATION, "aquadive-data migrations"];
   const CHECKS = [...TO_MIGRATIONS, "aquadive-data slots"];
+  const POLICY = ["aquadive-data connect", "aquadive-data policy"];
   const ENDED = ["aquadive-lease end", "aquadive-data end"];
 
-  it("checks the role, both pools' advisory privileges and database isolation, the migrations and both login slots; only then listens, probes and asks for the lease", async () => {
+  it("checks the role, both pools' advisory privileges and database isolation, the migrations, both login slots and the privilege policy; only then listens, probes and asks for the lease", async () => {
     const { harness, events } = run({});
     await harness.next((l) => l.standby, 15_000);
     await waitFor(
-      () => events().includes("aquadive-lease connect") || events().length > 10,
+      () => events().includes("aquadive-lease connect") || events().length > 12,
       10_000,
     );
     harness.proc.kill();
     await harness.exited;
     const seen = events();
-    expect(seen.slice(0, 10)).toEqual([...CHECKS, "listen", "aquadive-data migrations"]);
-    expect(seen.slice(10).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
+    expect(seen.slice(0, 12)).toEqual([...CHECKS, ...POLICY, "listen", "aquadive-data migrations"]);
+    expect(seen.slice(12).some((e) => e.startsWith("aquadive-lease "))).toBe(true);
   }, 40_000);
 
   it("--migrate 1: the migrator is verified on the migration pool before migrate() opens a transaction", async () => {
@@ -808,6 +1059,123 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     },
     30_000,
   );
+
+  // ── O-6: privilege drift ──────────────────────────────────────────────────────────────────────
+
+  const RELEASED = {
+    login: [{ login: ROLES.app }],
+    "lease-read": [{ holder: null, epoch: "0", renewals: "0", released: true }],
+    "lease-acquire": [{ epoch: "1", db_ms: "0" }],
+    "lease-renew": [{ db_ms: "0" }],
+  };
+  /** Held by another process and never renewed: it could be taken after a full TTL. */
+  const HELD = {
+    ...RELEASED,
+    "lease-read": [{ holder: "another", epoch: "4", renewals: "7", released: false }],
+  };
+  const count = (events: string[], line: string) => events.filter((e) => e === line).length;
+  const privileges = (h: Harness) => h.lines.filter((l) => l.privileges).map((l) => l.privileges);
+
+  it("O-6: drift or a failing check at startup refuses the start: no listen, no lease query", async () => {
+    const cases: [string, Line, number][] = [
+      ["stop", { stage: "privileges", detail: "privilege-excess" }, 1], // final at once
+      ["drain", { stage: "privileges", detail: "read-excess" }, 2], // read once more
+      ["error", { stage: "database", detail: "57014" }, 1],
+    ];
+    await Promise.all(
+      cases.map(async ([mode, want, checks]) => {
+        const { harness, events } = run(RELEASED, [], ROLES.app, [mode]);
+        expect(await refusalOf(harness)).toEqual(want);
+        const reads = Array.from({ length: checks }, () => POLICY).flat();
+        expect(events()).toEqual([...CHECKS, ...reads, ...ENDED]);
+        expect(harness.stderr()).not.toContain(SECRET);
+      }),
+    );
+  }, 60_000);
+
+  it("O-6: after the acquisition a fresh check precedes every protected write; if it does not pass, none is sent and the lease is not released", async () => {
+    const cases: [string[], number][] = [
+      [["ok", "stop"], 8],
+      [["ok", "drain"], 8], // nothing is published yet: there is nothing to drain
+      [["ok", "drain", "error"], 8], // the confirmation fails: the finding stands
+      [["ok", "error"], 3],
+      [["ok", "stop", "ok"], 8], // never read again: a later pass cannot clear it
+      [["ok", "drain", "ok"], 1], // cleared: recovery starts (and fails on this fake database)
+      [["ok"], 1],
+    ];
+    await Promise.all(
+      cases.map(async ([runs, code]) => {
+        const { harness, events } = run(RELEASED, [], ROLES.app, runs);
+        expect([runs, await harness.exited]).toEqual([runs, code]);
+        const seen = events();
+        const acquired = seen.indexOf("aquadive-lease lease-acquire");
+        const check = seen.indexOf("aquadive-data policy", acquired);
+        const write = seen.indexOf("aquadive-data fenced");
+        expect(acquired).toBeGreaterThan(0);
+        expect(check).toBeGreaterThan(acquired);
+        if (code === 1) expect(write).toBeGreaterThan(seen.lastIndexOf("aquadive-data policy"));
+        else expect(write).toBe(-1); // neither recovery nor release
+        expect(harness.lines.some((l) => l.ready)).toBe(false);
+        expect(JSON.stringify(harness.lines) + harness.stderr()).not.toMatch(
+          /public\.rounds|SELECT |postgres:|driver text/,
+        );
+      }),
+    );
+  }, 90_000);
+
+  it("O-6 FIX1: a planned end releases the lease only after a fresh check; stop drift or no answer: no release", async () => {
+    // The check after the acquisition hangs, so the process holds the lease and has published nothing.
+    const cases: [string[], number, number][] = [
+      [["ok", "hang", "ok"], 0, 1],
+      [["ok", "hang", "stop"], 8, 0],
+      [["ok", "hang", "error"], 3, 0],
+      [["ok", "hang", "drain"], 8, 1], // confirmed, but the hand-over stays safe
+    ];
+    await Promise.all(
+      cases.map(async ([runs, code, releases]) => {
+        const { harness, events } = run(RELEASED, [], ROLES.app, runs);
+        await waitFor(() => count(events(), "aquadive-data policy") === 2, 20_000);
+        harness.proc.stdin!.write("drain\n");
+        expect([runs, await harness.exited]).toEqual([runs, code]);
+        const seen = events();
+        // The only fenced transaction is the release (which this fake database cannot complete).
+        expect([runs, count(seen, "aquadive-data fenced")]).toEqual([runs, releases]);
+        if (releases > 0) {
+          expect(seen.indexOf("aquadive-data fenced")).toBeGreaterThan(
+            seen.lastIndexOf("aquadive-data policy"),
+          );
+        }
+        expect(harness.lines.some((l) => l.ready)).toBe(false);
+      }),
+    );
+  }, 60_000);
+
+  it("O-6: a standby exits with 8 on confirmed drift, keeps standing by through a failed check, and never takes the lease on the way", async () => {
+    // A TTL of 60 s: the other holder's lease cannot be taken during this test.
+    const patient = ["--ttl-ms", "60000"];
+    const drifted = run(HELD, patient, ROLES.app, ["ok", "drain"]);
+    const unavailable = run(HELD, patient, ROLES.app, ["ok", "error", "ok"]);
+    const { port } = await unavailable.harness.next((l) => l.standby, 20_000);
+    await until(async () => (await getJson(port, "/health/ready"))[0] === 200, 5_000);
+    expect(await drifted.harness.exited).toBe(8);
+    expect(privileges(drifted.harness)).toEqual(["suspect", "drift"]);
+    expect(drifted.harness.lines.at(-1)).toMatchObject({
+      response: "drain",
+      findings: [{ reason: "read-excess", role: "reader" }],
+    });
+    await unavailable.harness.next((l) => l.privileges === "unavailable", 20_000);
+    expect((await getJson(port, "/health/ready"))[0]).toBe(200); // the evidence still counts
+    const [, lease] = await getJson(port, "/dev/lease");
+    expect(lease.privileges).toMatchObject({ state: "verified", unavailable: 1 });
+    const metrics = await (await fetch(`http://127.0.0.1:${port}/dev/metrics`)).text();
+    expect(metrics).toContain('aquadive_privilege_state{state="verified"} 1');
+    unavailable.harness.proc.kill();
+    await unavailable.harness.exited;
+    for (const { events } of [drifted, unavailable]) {
+      expect(count(events(), "aquadive-lease lease-read")).toBeGreaterThan(1);
+      expect(count(events(), "aquadive-lease lease-acquire")).toBe(0);
+    }
+  }, 60_000);
 });
 
 /** Stands in for `pg` under dev/pg-roles-dev.cjs: a scripted administrator that logs every query. */

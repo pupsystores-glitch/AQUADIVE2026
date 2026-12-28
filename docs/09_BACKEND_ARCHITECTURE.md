@@ -2792,7 +2792,7 @@ The failure records are kept.
 - **D-O6 — APPROVED CONDITIONALLY.**
   - Strict R1 → M → R2 checks at startup are kept for the isolated local-development environment.
   - Before any network or public operational activation, a mandatory privilege-drift detection mechanism must be designed and qualified. It must be periodic, or an equivalent fail-closed mechanism.
-  - Ongoing privilege integrity is NOT currently enforced.
+  - Ongoing privilege integrity is NOT currently enforced. _(2026-12-28: periodic detection now exists, qualified on Windows for local development only; see §59.)_
 - **D-O9 — HARDENING DIRECTION SELECTED.**
   - PUBLIC advisory-lock interference is not accepted as permanently resolved.
   - A separate read-only feasibility and design gate must come before implementation. It must cover:
@@ -3022,7 +3022,7 @@ The failure records are kept.
 
 ## 58. P8-9 Holder-Binding and epoch-fenced grants (migration 0011, 2026-12-28)
 
-**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Committed locally on top of `b26ebfe`, not pushed at the time of writing. Not Linux qualification and not production readiness; the ledger is still not wired. Procedures, full results and evidence: `server/README.md` §35. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Committed locally on top of `b26ebfe`, not pushed at the time of writing _(commit `18b5bbd`, published 2026-12-28)_. Not Linux qualification and not production readiness; the ledger is still not wired. Procedures, full results and evidence: `server/README.md` §35. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 58.1 Architecture
 
@@ -3066,10 +3066,69 @@ D-HB (§55.3) required Holder-Binding to be decided before P8-10 wiring, a multi
 - **HB-6 — OPEN:** a compromised standby credential can still force a takeover of a live lease. Accepted for offline local development only; a decision is required before network activation.
 - **HB-7 — DEFERRED:** further authorization controls (per-lease secrets, restricted database functions).
 - **HB-8 — DEFERRED:** a cap on the lease expiry and a mandatory release audit row.
-- **O-6 — OPEN:** privilege drift detection after startup.
+- **O-6 — OPEN:** privilege drift detection after startup. _(2026-12-28: implemented and qualified on Windows; §59.)_
 - **D-O9-5 — OPEN:** closure evidence and residual lock-table risks, including the migrator's advisory lock.
-- **Role membership coverage — OPEN:** needs a final decision before O-9 can close (§57.9).
+- **Role membership coverage — OPEN:** needs a final decision before O-9 can close (§57.9). _(2026-12-28: accepted for the Windows development scope; §59.4.)_
 - **Also open:** A10; dump and restore qualification, on which the rollback depends; `pg_hba.conf` deployment protection; Linux qualification; final P8-9 closure.
-- **Next proposed task:** a read-only O-6 architecture review; it needs its own authorization.
+- **Next proposed task:** a read-only O-6 architecture review; it needs its own authorization. _(Done; §59.)_
+
+## 59. P8-9 O-6 privilege drift detection (2026-12-28)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Committed locally on top of `18b5bbd`, not pushed at the time of writing. Not Linux qualification and not production readiness; the ledger is still not wired. Policy content, response tables, recovery procedure and evidence: `server/README.md` §36. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 59.1 Architecture
+
+- **Independent policy:** `server/src/persistence/privilege-policy.ts` states the exact privileges of the six roles and PUBLIC, plus ownership, role membership, settings, isolation, migrations and the fence's triggers, functions and constraints. It is never read from a database. The reader is covered, and so is the same change made to both slots.
+- **Monitor:** `server/src/persistence/privilege-monitor.ts` compares the database with it in a read-only transaction that is always rolled back.
+- **Startup:** the Authority harness and the identity runtime both refuse to start on any deviation, after their existing checks.
+- **While running:** both repeat the check periodically.
+- **Lease acquisition:** current evidence is required before the lease is taken and again right before COMMIT. A **fresh** check must then pass before the new holder writes anything.
+- **Planned release:** a **final** check, begun after the durable halt, must be completed without a critical finding. Otherwise the lease is left to expire.
+- **No automatic repair,** ever.
+
+### 59.2 Response
+
+| Finding                                                                                             | Response                                                                                                                       |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Critical** (ownership, fencing, transactions or durability in doubt; anything not known harmless) | **Immediate STOP on the first finding,** without confirmation, also during a drain. The lease is not released. Exit 8          |
+| **Noncritical**                                                                                     | Read once more. If not cleared: planned **DRAIN**, final check, exit 8. With nothing being published, the process ends at once |
+| **No passing check within the evidence limit**                                                      | A publishing holder drains, exit 3. A standby cannot acquire. Identity answers 503, logout excepted. Readiness is `not-ready`  |
+
+Startup refusals exit with 2 (Authority harness) or 1 (identity). After exit 8 the database must be corrected by its administrator before a restart; startup refuses until then.
+
+**Approved provisional timing:** interval 10 s, statement timeout 2 s, deadline of a whole check 5 s, maximum evidence age 30 s, counted from the start of the passing check. A check that fails or is late has its connection destroyed and renews nothing.
+
+### 59.3 Detection and response are separate
+
+- **Detection latency** (drift → finding) is governed by the interval: 4–10 s observed. In this time the holder works on.
+- **Response latency** (finding → effect): spectators cut off in 3–6 ms, Authority process gone in 5–10 ms.
+- Between the completed final check and the COMMIT of the release: 6–9 ms.
+
+These are Windows observations through a tracing proxy, not performance guarantees. **Periodic detection is not continuous protection.**
+
+### 59.4 Qualification (Windows development evidence only)
+
+- **Original Stage B: conditional pass.** Focused 254 passed, 1 failed; 11 cluster-exclusive cases passed; regression not started. The Authority E2E stop case had two wrong expectations: which startup check refuses first, and that the next epoch is always +1.
+- **Stage B findings:** a critical finding was still confirmed by a second read, and with a blocked catalog query the holder kept writing and publishing for 2.2 s. The ledger store, called directly, accepted a new grant after STOP until the lease expired.
+- **FIX1:** immediate STOP, corrected E2E assertions, final check before release. The ledger-store limitation was not changed.
+- **Nine publishing Authorities with a blocked catalog query:** after the finding reached the process, no newly initiated protected statement, COMMIT, round, betting phase or frame. One COMMIT already sent completed afterwards.
+- **Regression: 86 files, 2398 passed, 0 failed, 11 not run:** 5 six-role drift cases, 5 `todo` placeholders, 1 Linux host check.
+- **O6-7, membership and reader coverage: ACCEPTED by the owner for the Windows development scope.** Limitation: those 5 cases passed in the original Stage B and were not repeated on FIX1.
+- **Two external diagnostic probe checks failed** on wrong expectations of the probes. They are recorded separately and are not repository tests (`server/README.md` §36.8).
+
+### 59.5 Effect on D-O6 and open obligations
+
+D-O6 (§55.3) required a periodic, fail-closed drift detection before any network or public activation. It now exists and is qualified on Windows for local development. That authorizes no activation.
+
+- **Conditions for P8-10 — OPEN:**
+  - direct ledger-store admission after STOP lasts until the lease expires;
+  - every protected ledger unit must pass a mandatory synchronous monitor admission, proven on PostgreSQL;
+  - during a DRAIN, new-bet admission and the settlement of accepted bets need separate rules.
+- **Limits of the design — OPEN:** the blind window between checks, and the interval between the final check and the release.
+- **O-6 on a restored database — OPEN,** with the dump and restore qualification.
+- **HB-6, HB-7, HB-8 — OPEN or DEFERRED,** as in §58.5.
+- **Pre-0011 compatibility — OPEN:** targeted verification before deployment or network activation.
+- **D-O9-5 — OPEN:** closure evidence and residual lock-table risks.
+- **Also open:** A10; dump and restore qualification; `pg_hba.conf` deployment protection; final Linux qualification; final P8-9 closure.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

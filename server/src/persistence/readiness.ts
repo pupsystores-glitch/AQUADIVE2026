@@ -10,7 +10,8 @@
 //   ready     database ok, migrations current, lease held and publishable;
 //   standby   database ok, migrations current, lease not yet acquired (idle);
 //   not-ready anything else (unreachable, migrations behind / ahead / changed, lease lost or
-//             released, check stale).
+//             released, check stale, or no current privilege evidence: P8-9 O-6, only where a
+//             privilege monitor is given; also cached, no query).
 //
 // Nothing here exposes a connection string, password, holder id or query text.
 
@@ -26,6 +27,8 @@ export interface ReadinessDetail {
   readonly database: DbStatus;
   readonly migrations: MigrationStatus;
   readonly lease: string;
+  /** P8-9 O-6: privilege evidence is current (null: no privilege monitor). */
+  readonly privileges: boolean | null;
   readonly checkAgeMs: number | null;
   readonly checks: number;
   readonly failures: number;
@@ -35,6 +38,8 @@ export interface PersistenceReadinessOptions {
   readonly intervalMs?: number;
   readonly staleMs?: number;
   readonly now?: () => number;
+  /** P8-9 O-6: the privilege monitor; without current evidence the gate is `not-ready`. */
+  readonly privileges?: { fresh(): boolean };
 }
 
 export class PersistenceReadiness {
@@ -44,6 +49,7 @@ export class PersistenceReadiness {
   readonly #intervalMs: number;
   readonly #staleMs: number;
   readonly #now: () => number;
+  readonly #privileges: { fresh(): boolean } | null;
   #db: DbStatus = "unknown";
   #migrations: MigrationStatus = "unknown";
   #checkedAt: number | null = null;
@@ -64,6 +70,7 @@ export class PersistenceReadiness {
     this.#intervalMs = options.intervalMs ?? 1_000;
     this.#staleMs = options.staleMs ?? 3_000;
     this.#now = options.now ?? (() => performance.now());
+    this.#privileges = options.privileges ?? null;
     if (!(this.#intervalMs > 0 && this.#staleMs > this.#intervalMs)) throw new RangeError("timing");
   }
 
@@ -108,6 +115,7 @@ export class PersistenceReadiness {
       return "not-ready";
     }
     if (this.#db !== "ok" || this.#migrations !== "current") return "not-ready";
+    if (this.#privileges !== null && !this.#privileges.fresh()) return "not-ready";
     const s = this.#lease.state;
     if (s === "held") return this.#lease.canPublish() ? "ready" : "not-ready";
     if (s === "idle") return "standby";
@@ -120,6 +128,7 @@ export class PersistenceReadiness {
       database: this.#db,
       migrations: this.#migrations,
       lease: this.#lease.state,
+      privileges: this.#privileges === null ? null : this.#privileges.fresh(),
       checkAgeMs: this.#checkedAt === null ? null : Math.round(this.#now() - this.#checkedAt),
       checks: this.#checks,
       failures: this.#failures,

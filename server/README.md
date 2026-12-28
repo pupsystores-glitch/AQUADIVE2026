@@ -923,7 +923,7 @@ This section records the owner decisions taken after the read-only gate "P8-9 �
 - **D-O6 — APPROVED CONDITIONALLY.**
   - Strict R1 → M → R2 checks at startup are kept for the current isolated local-development environment.
   - Before any network or public operational activation, a mandatory privilege-drift detection mechanism must be designed and qualified. It must be periodic, or an equivalent fail-closed mechanism.
-  - **Ongoing privilege integrity is NOT currently enforced.** Privileges are checked at startup only.
+  - **Ongoing privilege integrity is NOT currently enforced.** Privileges are checked at startup only. _(2026-12-28: periodic detection now exists, qualified on Windows for local development only; see §36.)_
 - **D-O9 — HARDENING DIRECTION SELECTED.**
   - PUBLIC advisory-lock interference is not accepted as permanently resolved.
   - A separate read-only feasibility and design gate must come before any implementation. It must investigate:
@@ -1668,7 +1668,7 @@ D3 (owner decision) covers one bet id used by two players or currencies, and one
 - **`AQ062` is an advisory-privilege refusal,** not a general membership check.
 - **`prepareSchema` does not reject every membership.** It used to refuse a membership in `aquadive_app`, as a side effect of the app's advisory grant; it now accepts one. The Authority startup check still refuses it. Membership in `aquadive_migrator` still gives `AQ062`.
 - **The reader has no startup check of its own.** If the reader is made a member of a role outside AQUADIVE that has no advisory access, no preparation or startup check refuses it. Only the login check of `isolateCluster` counts it. This was already so before Option C.
-- The owner decided not to extend `prepareSchema` now. **Membership coverage needs a final decision before O-9 can close.**
+- The owner decided not to extend `prepareSchema` now. **Membership coverage needs a final decision before O-9 can close.** _(2026-12-28: covered by O-6 for all six roles and accepted by the owner for the Windows development scope; §36.8.)_
 
 **Still open.**
 
@@ -1693,7 +1693,7 @@ D3 (owner decision) covers one bet id used by two players or currencies, and one
 
 ## 35. Holder-Binding and epoch-fenced grants: migration 0011 (2026-12-28)
 
-**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Stage B alone had six failed tests; they stay on record in §35.7. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `b26ebfe`; not pushed at the time of writing.
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the combined evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Stage B alone had six failed tests; they stay on record in §35.7. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `b26ebfe`; not pushed at the time of writing _(commit `18b5bbd`, published 2026-12-28)_.
 
 ### 35.1 The problem
 
@@ -1846,9 +1846,9 @@ Outside the repository. Every entry of both manifests was verified again before 
 - **HB-6, forced takeover by a compromised standby.** A standby credential can acquire a live lease at any time, because the waiting period is a rule of `lease.ts`, not of the database. It can also hold a lock on the lease row. The takeover is audited under its own login, but not prevented. Accepted for offline local development only; **a separate decision is required before network activation.**
 - **HB-7, further authorization controls (deferred):** per-lease secrets and restricted database functions.
 - **HB-8 (deferred):** a cap on the lease expiry, and a mandatory audit row for a release.
-- **O-6:** detection of privilege drift after startup. `verifyAuthoritySlots` runs at startup only.
+- **O-6:** detection of privilege drift after startup. `verifyAuthoritySlots` runs at startup only. _(2026-12-28: implemented and qualified on Windows; §36.)_
 - **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the other ways to fill the lock table.
-- **Role membership coverage** (§34.18): needs a final decision before O-9 can close.
+- **Role membership coverage** (§34.18): needs a final decision before O-9 can close. _(2026-12-28: accepted for the Windows development scope; §36.8.)_
 - **A10:** concurrent schema changes.
 - **Dump and restore** qualification. The rollback in §35.6 depends on a working restore.
 - **`pg_hba.conf`** deployment protection.
@@ -1856,4 +1856,180 @@ Outside the repository. Every entry of both manifests was verified again before 
 - **Final P8-9 closure.**
 - **Deferred maintenance:** the "subject lock" comment in `src/ledger/reconciliation.ts` (§34.18), and the header comment of 0011 noted in §35.6. An applied migration must not be edited, so the second correction lives here.
 
-**Next proposed task:** a read-only O-6 architecture review. It needs its own authorization.
+**Next proposed task:** a read-only O-6 architecture review. It needs its own authorization. _(Done; §36.)_
+
+## 36. O-6 privilege drift detection (2026-12-28)
+
+**Status: IMPLEMENTED; Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B and FIX1, accepted by the owner for a local development checkpoint.** Stage B alone was a conditional pass with one failed test; it stays on record in §36.7. This is Windows development evidence, not Linux qualification and not production readiness. The ledger is still not wired to gameplay. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.** Code, tests and this record are committed together, locally, on top of `18b5bbd`; not pushed at the time of writing.
+
+**This is periodic detection, not continuous protection.** Between two checks, drift is not seen.
+
+### 36.1 The policy
+
+`src/persistence/privilege-policy.ts` holds the exact expected state of the database for the six roles (§35.2), PUBLIC and every other grantee. It is written down independently, from migrations 0001 to 0011 and the role bootstrap. It is never read from a database, and a test derives it a second time from the migration files. Each Authority slot has its own comparison, so the same change to **both** slots is found too (§35.2 could not see that).
+
+| Compared                 | Content                                                                                                                                  |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Session                  | The runtime's own login; `session_replication_role`                                                                                      |
+| Roles                    | Attributes, membership in either direction and ownership, for all six roles, the reader included                                         |
+| Grants and owners        | Database, schemas, tables, columns, sequences and functions, for every grantee; in system schemas, only the grants made to the six roles |
+| Fence objects            | Every application trigger and function (body hash included), the three constraints the fence relies on, no row security, no rewrite rule |
+| Settings                 | Stored settings of the six roles and the database; parameter grants                                                                      |
+| Isolation, advisory lock | The checks of §34.16 (all six roles) and §34.15 (the connected role)                                                                     |
+| Migrations               | `schema_migrations` equals the server's files                                                                                            |
+
+- A missing, additional or repeated entry is a finding, and so is a malformed or unexpectedly empty answer.
+- **Not compared:** passwords, `pg_hba.conf`, connection limits, password expiry, most of the server configuration, PUBLIC grants on system objects other than the advisory-lock functions, other databases' objects, default privileges, types, languages, foreign data, large objects, and other columns, indexes and constraints.
+- **A new migration needs a matching policy change.** Stop every runtime before changing roles, grants or migrations; a running one reports the change as drift.
+
+### 36.2 Two classes of finding
+
+| Class                  | Meaning                                                                 | Findings                                                                                                                                                                                                                                     |
+| ---------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Critical: STOP**     | Ownership, fencing, transactions or durability can no longer be trusted | Excess write or DDL privilege, grant option, ownership, elevated role, role membership, changed trigger, function or constraint, replication role, parameter grant, unsafe or unknown setting, wrong session login, malformed catalog answer |
+| **Noncritical: DRAIN** | They can still be trusted                                               | Missing privilege, extra read access, advisory privilege, database isolation, known settings, role attributes such as inheritance, migrations                                                                                                |
+
+- **The first STOP finding is final at once.** The check ends there: no further query is sent, nothing is read a second time, and the check's connection is destroyed.
+- **A DRAIN finding is read once more, immediately.** Only a second check that passes clears it. If the second check finds drift, fails or times out, the drift is confirmed. New acquisitions and identity work are blocked meanwhile; the running round continues.
+- Confirmed drift is final for the process. It can only rise from DRAIN to STOP.
+- **Nothing is ever repaired automatically.**
+
+### 36.3 When it is checked
+
+| Moment                          | Authority harness                                                                                                                               | Identity runtime |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| Startup, after the older checks | Any finding refuses: stage `privileges` and the reason. A check that cannot be completed: stage `database`                                      | The same         |
+| While running                   | Every 10 s, as standby and as holder                                                                                                            | Every 10 s       |
+| Before taking the lease         | Current evidence is required while the lease row is locked, and **again right before COMMIT**. Otherwise the acquisition is rolled back         | n/a              |
+| After taking the lease          | A **fresh** check, begun after the acquisition, before recovery or any other write. If it does not pass, the process ends and the lease expires | n/a              |
+| Planned handover                | A **final** check, begun after the durable halt, right before the lease is released (§36.4)                                                     | n/a              |
+
+**Evidence.** A passing check counts from its **start**, for at most 30 s, on the monotonic and the wall clock, whichever says more. A clock jump of 1 s or more discards it. A failed or late check, or a new connection, never renews it.
+
+| Provisional timing (approved for development) | Value |
+| --------------------------------------------- | ----- |
+| Check interval, start to start                | 10 s  |
+| Statement timeout                             | 2 s   |
+| Deadline of a whole check                     | 5 s   |
+| Maximum evidence age                          | 30 s  |
+
+**Connections.** A check is one `REPEATABLE READ, READ ONLY` transaction on the runtime's data pool, always rolled back, without row or advisory locks. Checks never overlap. One that fails, is late or finds a STOP has its connection destroyed. A check that cannot be completed is `unavailable`, not drift: it is repeated at the next interval while the evidence ages.
+
+### 36.4 What the Authority does
+
+| Situation                                                             | Response                                                                                                         | Lease        | Exit |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------ | ---- |
+| Startup check refuses                                                 | Never listens, never touches the lease                                                                           | Untouched    | 2    |
+| STOP finding, also during a drain                                     | At once: the lease is ended locally, publication is revoked, spectators are cut, the Authority process is killed | Expires      | 8    |
+| Confirmed DRAIN finding while publishing                              | Planned drain (§24): the open round completes, then the final check                                              | See below    | 8    |
+| Confirmed DRAIN finding, but nothing is being published (standby too) | Ends at once                                                                                                     | Not released | 8    |
+| Evidence older than 30 s, publishing                                  | Planned drain, then the final check                                                                              | See below    | 3    |
+| Evidence older than 30 s, holder that does not publish yet            | Ends at once                                                                                                     | Expires      | 3    |
+| Evidence older than 30 s, standby                                     | Keeps running, but cannot acquire until a check passes                                                           | n/a          | none |
+
+| Final check before a planned release | Lease                 | Exit                            |
+| ------------------------------------ | --------------------- | ------------------------------- |
+| Passes                               | Released              | Unchanged (0 for a plain drain) |
+| Only DRAIN findings                  | Released              | 8                               |
+| STOP finding                         | Not released, expires | 8                               |
+| Cannot be completed                  | Not released, expires | 3 instead of 0                  |
+
+If the lease is not released, a healthy standby takes over only after the usual waiting period (§35.4).
+
+### 36.5 Readiness and the identity runtime
+
+- **Readiness:** without current evidence, `/health/ready` is `not-ready`, for the Authority harness and the identity runtime. It reads the cached result and sends no query.
+- **Identity, no current evidence:** new guests, session checks and tickets are refused with HTTP 503. **Logout keeps working.** Service resumes when a check passes.
+- **Identity, confirmed drift:** the runtime shuts down gracefully with exit 8. Until then it refuses the same requests. Logout is refused only after a STOP finding, because the database itself is then in doubt.
+- **Identity startup refusal:** exit 1.
+- **Logs and metrics** carry fixed reasons, role categories and counters only: `aquadive_privilege_state`, `aquadive_privilege_evidence_age_ms`, `aquadive_privilege_checks_total`, `aquadive_privilege_drift`.
+
+### 36.6 Recovery after exit 8
+
+1. **Do not restart automatically.** While the drift remains, startup refuses.
+2. Stop every other runtime that uses the database.
+3. Read the reason and the role category from the log. Object names are deliberately not logged; compare the database with the policy to find the object.
+4. Find out who made the change and what was written since. **Detection undoes nothing that was already committed.**
+5. Correct the database deliberately, as its administrator. If the integrity of the data is in doubt, do not continue on it.
+6. Start the runtime again. The startup check and, for the Authority, the check after acquisition must pass.
+
+Exit 3 means that the privileges could not be verified, not that drift was found. Restore database access first.
+
+### 36.7 Qualification history
+
+**Original Stage B (2026-12-28): CONDITIONAL PASS.** Focused set: **254 passed, 1 failed**; 11 cases that need the cluster to themselves passed. By the owner's rule, the full regression was not started.
+
+| Stage B finding                                                                                                                                                                                                                                               | Outcome in FIX1                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| **The failed test**, `authority-e2e.test.ts`, O-6 stop case: it expected `privileges` / `privilege-excess`. The restart **was** refused, but by the older least-privilege check, which runs first: `role` / `privileged-role`                                 | Expectation corrected. A second restart, with a disabled trigger, now covers a refusal by the policy itself |
+| **A second wrong expectation in the same case**, seen by an external probe: the next epoch is not always +1. A standby may acquire, fail its check after the acquisition and exit, so the next owner gets +2                                                  | The test now accounts for every owner and epoch in the audit log                                            |
+| **Confirmation window.** STOP findings were still read twice then. The holder kept writing and publishing in between: about 50 ms normally, **2.2 s with a blocked catalog query**. In that time it stored the end of one round and opened betting on another | Rejected by the owner. **STOP is now immediate**, without confirmation                                      |
+| **Release after a short drain.** STOP drift that appeared during a drain shorter than one interval went unnoticed, and the lease was released                                                                                                                 | Final check before every planned release                                                                    |
+| **Direct ledger store.** Called directly, the stopped process's store accepted a new grant until the lease expired. A repeated grant was credited once                                                                                                        | **Not changed. Still open** (§36.10)                                                                        |
+| **Membership coverage (O6-7).** Membership, elevated attributes, inheritance, unsafe settings and parameter grants were found for each of the six roles, the reader included, from all three runtime logins                                                   | Not repeated (§36.8)                                                                                        |
+
+The clean policy matched exactly for all three runtime logins, on a fresh database and on databases upgraded from 0008 and 0010.
+
+**FIX1** changed 8 of the 18 files. The policy file is unchanged. The five focused files then gave **259 passed, 0 failed**.
+
+**Nine publishing Authorities with a blocked catalog query.** A proxy recorded every statement and reply. After the critical finding had reached the process:
+
+- no newly initiated protected SQL statement or COMMIT;
+- no new round, no new betting phase and no spectator frame;
+- the blocked query was never sent, the exit code was 8, and the lease was not released;
+- **one COMMIT was already on its way.** It had been sent 9 ms before the finding and completed 12 ms after it. A statement already sent cannot be recalled.
+
+In only one of the nine runs was a betting phase due soon enough (about 1.7 s) to be missed within the observed time. It did not open.
+
+**Observed times.** Detection and response are separate; the total exposure is their sum.
+
+| Measure                                                      | Observed                                  |
+| ------------------------------------------------------------ | ----------------------------------------- |
+| **Detection:** drift committed → finding reached the process | 4–10 s (governed by the 10 s interval)    |
+| **Response:** finding → spectators cut off                   | 3–6 ms                                    |
+| **Response:** finding → Authority process gone               | 5–10 ms                                   |
+| Finding → parent process ended                               | 0.06–2.0 s                                |
+| Final check completed → COMMIT of the release sent           | 6–9 ms (81–171 ms after that check began) |
+
+**These are Windows observations, made through a tracing proxy under load. They are not benchmarks and not production guarantees.** With a slow or unavailable database, detection takes longer; the evidence limit of 30 s then ends the work instead.
+
+### 36.8 Regression
+
+**86 server test files, 2409 distinct cases: 2398 passed, 0 failed, 11 not run** in this qualification. The 2398 are 2200 in the main set, 192 in three files run alone and 6 cluster-exclusive cases.
+
+| Not run | Cases                                                    | Reason                                                                           |
+| ------- | -------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 5       | Six-role drift cases (O6-7) in `privilege-drift.test.ts` | Passed in the original Stage B; not repeated on FIX1, by the owner's instruction |
+| 5       | `todo` placeholders in `memory-chain-store.test.ts`      | No test body (§35.7)                                                             |
+| 1       | Linux reference host check                               | Cannot run on Windows                                                            |
+
+- **O6-7 is accepted by the owner for the current Windows development scope.** Its evidence is from Stage B only. The policy file has not changed since, but the monitor and that test file have, so **this is not fresh FIX1 evidence**.
+- **Two checks of external diagnostic probes failed in FIX1.** They are not repository tests, are not in the figures above, and stay recorded as failures:
+  - `authority-stale` looked for a round boundary while a catalog query was blocked. That run had one long round, so there was none. Other traces show writes and lease renewals continuing under the same lock.
+  - `fix1-owner` predicted which of two runs would show the extra standby. Both paths (epoch +1 and +2) occurred and are fully explained by the audit log; the prediction was wrong.
+
+### 36.9 Evidence
+
+Outside the repository. Every entry of both manifests was verified again before this record was written, and the 18 committed source and test files match the qualified FIX1 hashes. Migration 0011 is unchanged (§35.1).
+
+| Folder                | Manifest entries | SHA-256 of `SHA256SUMS`                                            |
+| --------------------- | ---------------- | ------------------------------------------------------------------ |
+| `p89-o6-stage-b`      | 134              | `c898a0226f7e7bc4343e2914e847d79a8d2e89429d0c73270281717eb0995281` |
+| `p89-o6-stage-b-fix1` | 256              | `02201ce3c54aae53e3365ff09a416677cf571eed9188018fef3a904a4654d812` |
+
+### 36.10 Still open
+
+- **Direct ledger-store admission after STOP.** The ledger store does not know the monitor. Called directly, it accepts new work until the lease expires.
+- **Mandatory for P8-10: synchronous monitor admission.** Every protected ledger unit, retries included, must ask `fresh()` in the same synchronous step that starts it. The contract is a comment in `privilege-monitor.ts`; nothing enforces it yet. An integration test on PostgreSQL must prove it.
+- **DRAIN rules for bets.** Admitting new bets and settling bets already accepted need separate rules. After a DRAIN verdict `fresh()` stays false, so settlement needs a rule of its own. Owner decision, with P8-10.
+- **Blind window of periodic detection.** Drift is unseen until the next check. Drift that appears and is undone between two checks can be missed.
+- **Interval between the final check and the release.** Drift that appears in it can be missed.
+- **Restored database:** O-6 was not qualified on one.
+- **HB-6, HB-7, HB-8** (§35.9).
+- **Pre-0011 compatibility:** the finding on old Authority code (§35.6) needs targeted verification before deployment or network activation.
+- **D-O9-5:** closure evidence, the migrator's remaining advisory lock and the residual lock-table risks.
+- **A10:** concurrent schema changes.
+- **Dump and restore** qualification.
+- **`pg_hba.conf`** deployment protection.
+- **Final Linux qualification.**
+- **Final P8-9 closure.**

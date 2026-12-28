@@ -9,6 +9,9 @@
 // start, the process exits with 1 and one JSON line naming the failed stage, without listening.
 // The app's onClose hook ends the identity pool. Without the switch the app is built exactly as
 // before (`buildApp(config)`).
+//
+// P8-9 O-6: privilege drift confirmed while running starts the same graceful shutdown and ends the
+// process with exit code 8. Do not restart it before the database is corrected: startup refuses too.
 
 import { parseConfig, parseIdentityConfig } from "./config";
 import {
@@ -18,6 +21,7 @@ import {
   type IdentityRuntime,
 } from "./identity-runtime";
 import { createShutdown } from "./ops/shutdown";
+import { PRIVILEGE_DRIFT_EXIT_CODE } from "./persistence/privilege-monitor";
 
 const SHUTDOWN_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 
@@ -65,6 +69,9 @@ async function main(): Promise<void> {
     exit: (code) => process.exit(code),
   });
   for (const signal of SHUTDOWN_SIGNALS) process.once(signal, () => void shutdown(signal));
+  identity?.privileges?.subscribe((event) => {
+    if (event.type === "drift") void shutdown("privilege-drift", PRIVILEGE_DRIFT_EXIT_CODE);
+  });
 
   try {
     await app.listen({ host: config.host, port: config.port });

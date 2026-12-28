@@ -25,9 +25,16 @@
 //                 of the cluster (`verifyDatabaseIsolation`; P8-9 O-9, D-O9-3).
 // A role failure carries a fixed detail: unexpected-role, elevated, inherits, membership, owner,
 // create, grants, functions, advisory-inventory, advisory-excess, database-inventory,
-// designated-database or foreign-database. The roles are checked once, at startup (O-6: no re-check
-// per connection). `assertLeastPrivilege` stays the Authority's check and
+// designated-database or foreign-database. `assertLeastPrivilege` stays the Authority's check and
 // is not used here.
+//   privileges    last (P8-9 O-6): the whole database matches the exact policy of all six roles
+//                 (persistence/privilege-policy.ts). Confirmed drift is refused with its reason.
+//
+// The privilege monitor (persistence/privilege-monitor.ts) then repeats that check while the process
+// runs, on this pool. Without current evidence the runtime issues and accepts nothing: guests,
+// sessions and tickets are refused (HTTP 503) and readiness is `not-ready`, until a check passes
+// again. Logout stays available, except after drift that means `stop`. Confirmed drift is final:
+// main.ts shuts the process down.
 // The identity rules themselves (sessions, tickets, limits, logout, sweep) are IdentityService
 // and PgIdentityStore unchanged.
 //
@@ -42,9 +49,11 @@ import { dirname, join } from "node:path";
 import { buildApp, type AppOptions, type ServerApp } from "./app";
 import type { IdentityRuntimeConfig, ServerConfig } from "./config";
 import { IdentityService } from "./identity/service";
+import type { IdentityStore } from "./identity/store";
 import { createPool, PersistenceError, sqlState } from "./persistence/db";
 import { PgIdentityStore } from "./persistence/identity-store";
 import { readMigrations, type MigrationFile } from "./persistence/migrate";
+import { PrivilegeMonitor, type PrivilegeEvent } from "./persistence/privilege-monitor";
 import {
   AdvisoryPrivilegeError,
   DatabaseIsolationError,
@@ -59,7 +68,7 @@ import {
 type Pool = ReturnType<typeof createPool>;
 
 export type IdentityStartupStage =
-  "migrations-directory" | "database-url" | "database" | "migrations" | "role";
+  "migrations-directory" | "database-url" | "database" | "migrations" | "role" | "privileges";
 
 export class IdentityStartupError extends Error {
   constructor(
@@ -73,7 +82,9 @@ export class IdentityStartupError extends Error {
 
 export interface IdentityRuntime {
   readonly service: IdentityService;
-  /** Stops the revocation sweep, then ends the pool. Idempotent. */
+  /** P8-9 O-6: the running privilege monitor (always present from `startIdentityRuntime`). */
+  readonly privileges?: PrivilegeMonitor;
+  /** Stops the privilege checks and the revocation sweep, then ends the pool. Idempotent. */
   close(): Promise<void>;
 }
 
@@ -166,14 +177,53 @@ export async function verifyIdentityDatabase(
   await roleCheck(verifyDatabaseIsolation(db));
 }
 
-/** The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool`. */
-export function identityRuntime(pool: Pool): IdentityRuntime {
-  const service = new IdentityService(new PgIdentityStore(pool));
+/** An identity operation refused for want of privilege evidence (answered 503, error-handlers.ts). */
+export class IdentityUnavailableError extends Error {
+  readonly statusCode = 503;
+  constructor() {
+    super("identity unavailable");
+    this.name = "IdentityUnavailableError";
+  }
+}
+
+/**
+ * `store` behind the privilege evidence (P8-9 O-6), checked synchronously before each statement.
+ * Revocation only ever withdraws access, so it is refused only when the database itself can no longer
+ * be trusted. The sweep (`liveSessions`) can only end connections and stays available.
+ */
+export function guardedStore(
+  store: IdentityStore,
+  monitor: Pick<PrivilegeMonitor, "fresh" | "stats">,
+): IdentityStore {
+  const need = (allowed: boolean) => {
+    if (!allowed) throw new IdentityUnavailableError();
+  };
+  const revocable = () => monitor.stats().response !== "stop";
+  return Object.freeze<IdentityStore>({
+    createGuest: async (guest) => (need(monitor.fresh()), store.createGuest(guest)),
+    authenticate: async (...a) => (need(monitor.fresh()), store.authenticate(...a)),
+    issueTicket: async (...a) => (need(monitor.fresh()), store.issueTicket(...a)),
+    redeemTicket: async (...a) => (need(monitor.fresh()), store.redeemTicket(...a)),
+    revoke: async (...a) => (need(revocable()), store.revoke(...a)),
+    revokeByToken: async (...a) => (need(revocable()), store.revokeByToken(...a)),
+    liveSessions: (...a) => store.liveSessions(...a),
+  });
+}
+
+/**
+ * The IdentityService over `pool` (PgIdentityStore, default options); the runtime owns `pool` and
+ * `monitor`.
+ */
+export function identityRuntime(pool: Pool, monitor?: PrivilegeMonitor): IdentityRuntime {
+  const store = new PgIdentityStore(pool);
+  const service = new IdentityService(monitor === undefined ? store : guardedStore(store, monitor));
   let closing: Promise<void> | undefined;
   return Object.freeze({
     service,
+    ...(monitor === undefined ? {} : { privileges: monitor }),
     close: () =>
       (closing ??= (async () => {
+        monitor?.stop();
         service.stop(); // no sweep may query the pool once it ends
         await pool.end();
       })()),
@@ -201,15 +251,42 @@ export async function startIdentityRuntime(
       error instanceof PersistenceError ? error.code : "invalid",
     );
   }
+  const monitor = new PrivilegeMonitor(pool, { role: "identity", migrations: expected });
   try {
     await verifyIdentityDatabase(pool, expected);
+    const outcome = await monitor.start();
+    if (outcome.status === "drift") {
+      throw new IdentityStartupError("privileges", outcome.drift.findings[0]!.reason);
+    }
+    if (outcome.status !== "pass") throw new IdentityStartupError("database", outcome.detail);
   } catch (error) {
+    monitor.stop();
     await pool.end().catch(() => undefined);
     throw error instanceof IdentityStartupError
       ? error
       : new IdentityStartupError("database", failureDetail(error));
   }
-  return identityRuntime(pool);
+  return identityRuntime(pool, monitor);
+}
+
+/** One log line per monitor event: fixed words, role categories and counters only. */
+function logPrivilegeEvent(log: ServerApp["app"]["log"], event: PrivilegeEvent): void {
+  switch (event.type) {
+    case "unavailable":
+      return log.warn({ detail: event.detail }, "privilege check unavailable");
+    case "suspect":
+      return log.warn({ findings: event.findings }, "privilege drift suspected");
+    case "drift":
+      return log.error(
+        { response: event.drift.response, findings: event.drift.findings },
+        "privilege drift confirmed",
+      );
+    case "stale":
+      return log.error("privilege evidence expired: identity refused");
+    case "recovered":
+    case "cleared":
+      return log.info(`privilege check ${event.type}`);
+  }
 }
 
 /**
@@ -231,6 +308,11 @@ export async function buildAppWithIdentity(
     throw error;
   }
   built.app.addHook("onClose", async () => identity.close());
+  const { privileges } = identity;
+  if (privileges !== undefined) {
+    built.readiness.setGate(() => (privileges.fresh() ? "ready" : "not-ready"));
+    privileges.subscribe((event) => logPrivilegeEvent(built.app.log, event));
+  }
   built.app.log.info({ identity: "guest" }, "identity enabled (development only)");
   return built;
 }
