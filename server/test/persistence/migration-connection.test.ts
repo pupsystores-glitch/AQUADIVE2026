@@ -4,18 +4,19 @@
 // createPool() talk to a scripted loopback server that speaks just enough of the wire protocol, so
 // each loss happens at an exact statement. Vitest fails the run on any uncaught error, which is
 // what an unhandled `error` event of the driver would be. The second part loses the
-// answer to a real COMMIT (test/helpers/pg.ts; skipped, not passed, without a PostgreSQL). A session
-// terminated in the middle of migration 0011 is in migration-timeouts.test.ts.
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+// answer to a real COMMIT, and silences real connections without closing them (test/helpers/pg.ts;
+// skipped, not passed, without a PostgreSQL). A session terminated in the middle of migration 0011
+// is in migration-timeouts.test.ts.
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
-import type { Pool } from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { Pool, PoolClient } from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPool } from "../../src/persistence/db";
-import { migrate, readMigrations } from "../../src/persistence/migrate";
-import { describePg, freshDatabase, MIGRATIONS } from "../helpers/pg";
+import { migrate, MIGRATION_QUERY_TIMEOUT_MS, readMigrations } from "../../src/persistence/migrate";
+import { describePg, freshDatabase, MIGRATIONS, sleep } from "../helpers/pg";
 import { commitProxy } from "../helpers/pg-ledger";
 
 const PASSWORD = "s3cret-pa55word";
@@ -65,7 +66,10 @@ type Fault =
   | "fatal" // FATAL 57P01, then closes
   | "answer-fatal" // answers normally and, in the same packet, FATAL 57P01; then closes
   | "aborted" // answers COMMIT with ROLLBACK
-  | { readonly error: string }; // ERROR with this SQLSTATE; the session stays open
+  | "silent" // never answers anything again, not even a close; the socket stays open
+  | "apply-silent" // executes the statement, then the same
+  | { readonly error: string; readonly silent?: true }; // ERROR with this SQLSTATE; the session
+// stays open ("silent": but never gets ready for the next statement)
 
 /** The scripted server: one table (schema_migrations), one transaction per session. */
 class ScriptedServer {
@@ -74,7 +78,7 @@ class ScriptedServer {
   readonly startups: Record<string, string>[] = [];
   readonly faults: { readonly match: string; readonly fault: Fault }[] = [];
   readonly #sockets = new Set<Socket>();
-  readonly #server: Server = createServer((s) => this.#session(s));
+  readonly #server: Server = createServer({ allowHalfOpen: true }, (s) => this.#session(s));
 
   async listen(): Promise<string> {
     await new Promise<void>((r) => this.#server.listen(0, "127.0.0.1", r));
@@ -98,18 +102,26 @@ class ScriptedServer {
     let pending = new Map<string, string>(); // this session's uncommitted records
     let sql = "";
     let values: string[] = [];
+    let silent = false; // reads on, so that every later statement is counted, but never answers
+    socket.on("end", () => {
+      if (!silent) socket.end();
+    });
 
     const execute = (extended: boolean): void => {
       this.statements.push(sql);
+      if (silent) return;
       const next = this.faults[0];
       const fault = next !== undefined && sql.includes(next.match) ? next.fault : null;
       if (fault !== null) this.faults.shift();
       const status = sql === "COMMIT" || sql === "ROLLBACK" ? "I" : "T";
       if (fault === "cut") return void socket.destroy();
       if (fault === "reset") return void socket.resetAndDestroy();
+      if (fault === "silent") return void (silent = true);
       if (fault === "fatal") return void socket.end(failure("FATAL", "57P01"));
       if (typeof fault === "object" && fault !== null) {
         pending = new Map();
+        silent = fault.silent === true;
+        if (silent) return void socket.write(failure("ERROR", fault.error));
         return void socket.write(
           Buffer.concat([failure("ERROR", fault.error), ready(status === "I" ? "I" : "E")]),
         );
@@ -120,6 +132,7 @@ class ScriptedServer {
       }
       if (status === "I") pending = new Map();
       if (fault === "apply-cut") return void socket.destroy();
+      if (fault === "apply-silent") return void (silent = true);
       const rows = sql.startsWith("SELECT version") ? recordRows(this.committed) : Buffer.alloc(0);
       const tag = fault === "aborted" ? "ROLLBACK" : sql.split(/\s/)[0]!;
       const answer = Buffer.concat([
@@ -173,12 +186,19 @@ class ScriptedServer {
           }
         } else if (type === "S") {
           execute(true);
-        } else if (type === "X") {
+        } else if (type === "X" && !silent) {
           socket.end();
         }
       }
     });
   }
+}
+
+/** The client-side sockets of every connection `pool` makes. */
+function socketsOf(pool: Pool): { readonly destroyed: boolean }[] {
+  const sockets: { readonly destroyed: boolean }[] = [];
+  pool.on("connect", (client) => void sockets.push((client as PoolClient).connection.stream));
+  return sockets;
 }
 
 /** The rejection of `run`, checked to carry no connection data in any printed form. */
@@ -331,6 +351,104 @@ describe("migration runner, connection loss (scripted server, NOT database evide
     expect(await rerun()).toEqual([ONE, TWO]);
   });
 
+  /** A run with a 150 ms wait: its rejection, and that it took one wait (or `waits`), not more. */
+  const silenced = async (waits = 1) => {
+    const sockets = socketsOf(pool);
+    const t0 = performance.now();
+    const error = await rejection(migrate(pool, dir, { queryTimeoutMs: 150 }), [
+      PASSWORD,
+      new URL(url).host,
+    ]);
+    const ms = performance.now() - t0;
+    expect(ms).toBeGreaterThanOrEqual(150 * waits - 10);
+    expect(ms).toBeLessThan(150 * waits + 2_000);
+    // Gone at once, without waiting for the server to close its side; the pool can end.
+    expect(sockets.map((s) => s.destroyed)).toEqual([true]);
+    expect([pool.totalCount, pool.waitingCount]).toEqual([0, 0]);
+    return error as Error;
+  };
+
+  it.each(STEPS)(
+    "silence at %s: migration-connection-lost after the wait, no COMMIT or ROLLBACK, connection destroyed, rerun applies all",
+    async (_step, match) => {
+      server.faults.push({ match, fault: "silent" });
+      const error = await silenced();
+      expect(error).toMatchObject({ name: "PersistenceError", code: "migration-connection-lost" });
+      expect(error.message).toMatch(/no answer within 150 ms; the server may still be busy/);
+      expect(error.message).toMatch(/nothing was applied$/);
+      expect(["BEGIN", "COMMIT", "ROLLBACK"].map((s) => server.sent(s))).toEqual([1, 0, 0]);
+      expect(server.committed.size).toBe(0);
+      expect(await rerun()).toEqual([ONE, TWO]);
+    },
+  );
+
+  it.each([
+    ["never applied", "silent", [ONE, TWO]],
+    ["applied", "apply-silent", []],
+  ] as const)(
+    "silence after COMMIT, %s by the server: migration-commit-unknown, not retried; an explicit rerun finds the truth",
+    async (_what, fault, left) => {
+      server.faults.push({ match: "COMMIT", fault });
+      const error = await silenced();
+      expect(error).toMatchObject({ name: "PersistenceError", code: "migration-commit-unknown" });
+      expect(error.message).toMatch(/UNKNOWN \(no answer within 150 ms/);
+      expect(error.message).not.toMatch(/nothing was applied/);
+      await sleep(300); // longer than another wait: nothing is sent later either
+      expect(["BEGIN", "COMMIT", "ROLLBACK"].map((s) => server.sent(s))).toEqual([1, 1, 0]);
+      expect(server.startups).toHaveLength(1);
+      expect(await rerun()).toEqual(left);
+      expect([...server.committed.keys()]).toEqual([ONE, TWO]);
+    },
+  );
+
+  it("silence at ROLLBACK: the first error is kept, the connection destroyed", async () => {
+    server.faults.push(
+      { match: "CREATE TABLE two", fault: { error: "55P03" } },
+      { match: "ROLLBACK", fault: "silent" },
+    );
+    expect(await silenced()).toMatchObject({ code: "55P03" });
+    expect([server.sent("ROLLBACK"), server.sent("COMMIT")]).toEqual([1, 0]);
+    expect(await rerun()).toEqual([ONE, TWO]);
+  });
+
+  it.each([
+    ["a statement", "CREATE TABLE two", "55P03"],
+    ["COMMIT", "COMMIT", "23503"],
+  ])(
+    "silence right after %s was refused: the refusal is kept, the unsendable ROLLBACK bounded, the connection destroyed",
+    async (_what, match, error) => {
+      server.faults.push({ match, fault: { error, silent: true } });
+      expect(await silenced()).toMatchObject({ code: error });
+      expect(server.sent("ROLLBACK")).toBe(0);
+      expect(server.committed.size).toBe(0);
+      expect(await rerun()).toEqual([ONE, TWO]);
+    },
+  );
+
+  it("the default wait is 120 s for every statement, and no timer is left behind", async () => {
+    const set = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      await rerun();
+      const waits = set.mock.results.filter((_, i) => set.mock.calls[i]![1] === 120_000);
+      expect(MIGRATION_QUERY_TIMEOUT_MS).toBe(120_000);
+      expect(waits).toHaveLength(server.statements.length);
+      const cleared = new Set<unknown>(clear.mock.calls.map(([timer]) => timer));
+      expect(waits.every((w) => cleared.has(w.value))).toBe(true);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 600_001])(
+    "a wait of %s ms is refused before any connection is made",
+    async (queryTimeoutMs) => {
+      await expect(migrate(pool, dir, { queryTimeoutMs })).rejects.toThrow(RangeError);
+      expect(server.startups).toHaveLength(0);
+    },
+  );
+
   it("a changed or missing applied file is still refused, and rolled back", async () => {
     await rerun();
     server.committed.set(ONE, "0".repeat(64));
@@ -349,6 +467,64 @@ describe("migration runner, connection loss (scripted server, NOT database evide
     });
   });
 });
+
+/**
+ * A loopback proxy that goes silent, both ways and without closing anything, at the first simple or
+ * extended query that starts with `match`: "before" the server gets it, or "after" (the server
+ * executes it, its answer is withheld). The server never learns that the client has gone.
+ */
+async function silentProxy(url: string, match: string, mode: "before" | "after") {
+  const { port } = new URL(url);
+  const sockets = new Set<Socket>();
+  const statements: string[] = [];
+  let armed = true;
+  const server = createServer((down) => {
+    const up = connect({ host: "127.0.0.1", port: Number(port) });
+    let silent = false;
+    let started = false;
+    let buffer = Buffer.alloc(0);
+    for (const s of [down, up]) sockets.add(s.on("error", () => undefined));
+    down.on("close", () => silent || up.destroy());
+    up.on("close", () => silent || down.destroy());
+    up.on("data", (chunk: Buffer) => silent || down.write(chunk));
+    down.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      for (;;) {
+        const head = started ? 1 : 0;
+        if (buffer.length < head + 4) return;
+        const length = head + buffer.readInt32BE(head);
+        if (buffer.length < length) return;
+        const whole = buffer.subarray(0, length);
+        buffer = buffer.subarray(length);
+        const type = started ? String.fromCharCode(whole[0]!) : "startup";
+        started = true;
+        const at = type === "Q" ? 5 : type === "P" ? 6 : null; // "P": the unnamed statement
+        const sql = at === null ? null : whole.toString("utf8", at, whole.indexOf(0, at));
+        if (sql !== null) statements.push(sql);
+        if (armed && sql?.startsWith(match) === true) {
+          armed = false;
+          silent = true;
+          if (mode === "after") {
+            up.write(whole);
+            // The rest of an extended query (bind, execute, sync) is needed to execute it.
+            if (type === "P") up.write(buffer);
+          }
+        } else if (!silent) up.write(whole);
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const via = new URL(url);
+  via.port = String((server.address() as { port: number }).port);
+  return {
+    url: via.toString(),
+    sent: (sql: string) => statements.filter((s) => s === sql).length,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
 
 describePg("migration runner, connection loss on PostgreSQL", () => {
   let versions: string[];
@@ -394,4 +570,121 @@ describePg("migration runner, connection loss on PostgreSQL", () => {
     },
     60_000,
   );
+
+  // The wait is longer than any real statement here takes and than the 2 s after which the server
+  // ends an idle transaction.
+  const WAIT = 3_500;
+  const SILENT = "aqd-migration-silent";
+  const sessions = `SELECT count(*)::int AS n FROM pg_stat_activity
+                     WHERE datname = current_database() AND application_name = '${SILENT}'`;
+  const TEXT_0011 = readMigrations(MIGRATIONS).find((m) => m.version.startsWith("0011"))!.sql;
+  const LOCK = "SELECT pg_advisory_xact_lock";
+  it.concurrent.each([
+    ["the migration lock", "before", LOCK, "migration-connection-lost"],
+    ["the migration lock", "after", LOCK, "migration-connection-lost"],
+    ["migration 0011", "before", TEXT_0011, "migration-connection-lost"],
+    ["migration 0011", "after", TEXT_0011, "migration-connection-lost"],
+    ["COMMIT", "before", "COMMIT", "migration-commit-unknown"],
+    ["COMMIT", "after", "COMMIT", "migration-commit-unknown"],
+    ["ROLLBACK", "before", "ROLLBACK", "22012"],
+    ["ROLLBACK", "after", "ROLLBACK", "22012"],
+  ] as const)(
+    "silence at %s, %s the server got it: bounded, connection destroyed, a rerun is safe",
+    async (point, mode, match, code) => {
+      const db = await freshDatabase({ migrate: false });
+      const dir = mkdtempSync(join(tmpdir(), "aqd-migration-silent-"));
+      for (const v of versions) copyFileSync(join(MIGRATIONS, `${v}.sql`), join(dir, `${v}.sql`));
+      // ROLLBACK is sent after a refused statement: a last file that fails midway.
+      const failing = "CREATE TABLE left_over ();\nSELECT 1 / 0;\n";
+      if (point === "ROLLBACK") writeFileSync(join(dir, "9999_failing.sql"), failing);
+      const proxy = await silentProxy(db.roleUrl("migrator"), match, mode);
+      const through = createPool(proxy.url, { max: 1, applicationName: SILENT });
+      const sockets = socketsOf(through);
+      const admin = db.pool({ max: 1 });
+      try {
+        const error = (await rejection(
+          migrate(through, dir, { queryTimeoutMs: WAIT }),
+          secret(proxy.url),
+        )) as Error;
+        expect(error).toMatchObject({ code });
+        if (point !== "ROLLBACK") expect(error.message).toContain(`no answer within ${WAIT} ms`);
+        expect(sockets.map((s) => s.destroyed)).toEqual([true]);
+        expect(through.totalCount).toBe(0);
+        expect(["BEGIN", "COMMIT", "ROLLBACK"].map((q) => proxy.sent(q))).toEqual([
+          1,
+          point === "COMMIT" ? 1 : 0,
+          point === "ROLLBACK" ? 1 : 0,
+        ]);
+
+        // The proxy still holds the server's side open: the rerun depends on no cleanup of ours.
+        const committed = point === "COMMIT" && mode === "after";
+        const direct = db.rolePool("migrator", { max: 1 });
+        const { applied, current } = await migrate(direct, MIGRATIONS);
+        expect(applied).toEqual(committed ? [] : versions);
+        expect(current).toEqual(versions);
+        const recorded = await admin.query(
+          `SELECT array_agg(version ORDER BY version) AS versions,
+                  count(DISTINCT xmin::text)::int AS transactions,
+                  to_regclass('public.left_over') AS left_over
+             FROM schema_migrations`,
+        );
+        expect(recorded.rows).toEqual([{ versions, transactions: 1, left_over: null }]);
+        expect((await migrate(direct, MIGRATIONS)).applied).toEqual([]);
+        await through.end();
+        await proxy.close();
+        const left = async () => (await admin.query(sessions)).rows[0].n as number;
+        const deadline = performance.now() + 5_000;
+        while ((await left()) > 0 && performance.now() < deadline) await sleep(50);
+        expect(await left()).toBe(0);
+      } finally {
+        await through.end().catch(() => undefined);
+        await proxy.close();
+        await db.drop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  it("the timeout does not cancel the server's work: an abandoned file runs on, commits nothing, and a rerun waits for it; a file longer than the statement limit succeeds", async () => {
+    const db = await freshDatabase({ migrate: false });
+    const dir = mkdtempSync(join(tmpdir(), "aqd-migration-slow-"));
+    // 1.4 s in all, more than the statement limit of 1 s, which each single statement keeps.
+    writeFileSync(
+      join(dir, "0001_slow.sql"),
+      "CREATE TABLE slow_a ();\nSELECT pg_sleep(0.7);\nCREATE TABLE slow_b ();\nSELECT pg_sleep(0.7);\n",
+    );
+    const admin = db.pool({ max: 1 });
+    const runner = db.rolePool("migrator", {
+      max: 1,
+      statementTimeoutMs: 1_000,
+      applicationName: SILENT,
+    });
+    const state = async () =>
+      (
+        await admin.query(
+          `SELECT (SELECT count(*)::int FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                    WHERE l.locktype = 'advisory' AND l.granted AND a.state = 'active'
+                      AND a.datname = current_database() AND a.application_name = $1) AS working,
+                  to_regclass('public.slow_a') AS a, to_regclass('public.slow_b') AS b,
+                  to_regclass('public.schema_migrations') AS records`,
+          [SILENT],
+        )
+      ).rows[0];
+    try {
+      expect(await rejection(migrate(runner, dir, { queryTimeoutMs: 800 }), [])).toMatchObject({
+        code: "migration-connection-lost",
+      });
+      expect(runner.totalCount).toBe(0);
+      expect(await state()).toEqual({ working: 1, a: null, b: null, records: null });
+      // Waits for the lock (0.6 s) until the abandoned session ends; then applies everything itself.
+      expect((await migrate(runner, dir)).applied).toEqual(["0001_slow"]);
+      expect(await state()).toMatchObject({ working: 0, a: "slow_a", b: "slow_b" });
+      expect((await migrate(runner, dir)).applied).toEqual([]);
+      expect((await admin.query(sessions)).rows).toEqual([{ n: 1 }]); // the runner's own, idle
+    } finally {
+      await db.drop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

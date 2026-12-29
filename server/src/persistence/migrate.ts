@@ -14,7 +14,14 @@
 //     migration-commit-unknown   COMMIT was sent and its outcome is UNKNOWN: all or nothing was
 //                                applied. An explicit new run finds out: it waits for the lock the
 //                                old transaction holds until it ends, then reads the records.
-//   A statement the server refused (SQLSTATE, e.g. 55P03 for a lock timeout) is rolled back and
+// - A connection that stays open but silent is bounded here, by the client: a statement (a whole
+//   migration file is one), COMMIT or ROLLBACK that is not answered within `queryTimeoutMs` counts
+//   as a lost connection, with the codes above. The server's own limits do not cover this: they
+//   stop its work, not our wait for an answer that never arrives. The timeout cancels NOTHING on
+//   the server: an abandoned statement may run on, and its transaction keep the lock, until the
+//   session ends. It cannot commit unless COMMIT was sent. A new run started meanwhile waits for
+//   the lock and, at the lock timeout, fails with 55P03 and changes nothing.
+// - A statement the server refused (SQLSTATE, e.g. 55P03 for a lock timeout) is rolled back and
 //   its own error thrown.
 
 import { createHash } from "node:crypto";
@@ -57,6 +64,20 @@ export interface MigrateResult {
   readonly current: readonly string[];
 }
 
+/**
+ * How long one answer of the server is awaited (provisional). Deliberately far above the server's
+ * statement timeout (5 s), which PostgreSQL applies to each statement of a file, not to the file.
+ */
+export const MIGRATION_QUERY_TIMEOUT_MS = 120_000;
+
+export interface MigrateOptions {
+  /** Client-side wait for each answer in ms (default MIGRATION_QUERY_TIMEOUT_MS). */
+  readonly queryTimeoutMs?: number;
+}
+
+/** No answer in time. What the server did, or still does, is not known from this. */
+class NoAnswer extends Error {}
+
 /** SQLSTATEs with which the server ends the session (shutdown, crash, session timeouts). */
 const SESSION_ENDED = /^(08...|57P0[1-5]|25P0[34])$/;
 /** The answers to COMMIT that prove a rollback: constraints, our own checks, serialization. */
@@ -71,10 +92,19 @@ const isRefusal = (error: unknown): boolean => {
   const code = sqlState(error);
   return code !== null && !SESSION_ENDED.test(code) && !isFatal(error);
 };
-const reason = (error: unknown): string => sqlState(error) ?? "no SQLSTATE";
+const reason = (error: unknown): string =>
+  error instanceof NoAnswer ? error.message : (sqlState(error) ?? "no SQLSTATE");
 
 /** Applies every pending migration of `dir` (see the file comment). */
-export async function migrate(pool: Pool, dir: string): Promise<MigrateResult> {
+export async function migrate(
+  pool: Pool,
+  dir: string,
+  options: MigrateOptions = {},
+): Promise<MigrateResult> {
+  const limit = options.queryTimeoutMs ?? MIGRATION_QUERY_TIMEOUT_MS;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 600_000) {
+    throw new RangeError("queryTimeoutMs");
+  }
   const files = readMigrations(dir);
   const client = await pool.connect().catch((error: unknown) => {
     throw new PersistenceError(
@@ -97,9 +127,26 @@ export async function migrate(pool: Pool, dir: string): Promise<MigrateResult> {
       `connection lost at ${step} (${why}); nothing was applied`,
     );
   };
+  /** client.query(), awaited for at most `limit` ms. After a NoAnswer the connection is unusable. */
+  const ask = async (sql: string, values?: unknown[]): Promise<QueryResult> => {
+    const answer = client.query(sql, values);
+    let timer: NodeJS.Timeout | undefined;
+    const silence = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new NoAnswer(`no answer within ${limit} ms; the server may still be busy`)),
+        limit,
+      );
+    });
+    try {
+      // The race also handles the later rejection of an abandoned query.
+      return await Promise.race([answer, silence]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const run = async (step: string, sql: string, values?: unknown[]): Promise<QueryResult> => {
     try {
-      return await client.query(sql, values);
+      return await ask(sql, values);
     } catch (error) {
       throw isRefusal(error) ? error : lost(step, reason(error));
     }
@@ -148,7 +195,7 @@ export async function migrate(pool: Pool, dir: string): Promise<MigrateResult> {
     if (dropped) throw lost("COMMIT (not sent)", "no SQLSTATE");
     let reply: QueryResult;
     try {
-      reply = await client.query("COMMIT");
+      reply = await ask("COMMIT");
     } catch (error) {
       if (isRefusal(error) && COMMIT_REFUSED.test(sqlState(error)!)) throw error;
       discard = true;
@@ -172,13 +219,16 @@ export async function migrate(pool: Pool, dir: string): Promise<MigrateResult> {
   } catch (error) {
     // A discarded connection needs no ROLLBACK: the server rolls back when the session ends.
     if (!discard) {
-      await client.query("ROLLBACK").catch(() => {
+      await ask("ROLLBACK").catch(() => {
         discard = true;
       });
     }
     throw error;
   } finally {
     client.off("error", onError);
-    client.release(discard || dropped);
+    const unusable = discard || dropped;
+    client.release(unusable);
+    // The driver may close politely and wait for a silent server to do the same: close now.
+    if (unusable) client.connection?.stream.destroy();
   }
 }
