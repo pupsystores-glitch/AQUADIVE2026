@@ -21,11 +21,16 @@
 //   - the fence: an append (a grant included) whose epoch is not `currentEpoch` answers
 //     `stale-epoch` and poisons the unit (PostgreSQL aborts the transaction on AQ001), so nothing
 //     in it commits;
+//   - a replenishment (economy.ts) of an account that may not have one, or of another amount, is
+//     refused as migration 0012 does (AQ043). NOT mirrored: the exact amount of an initial AQC grant
+//     (0012 and PgLedgerStore enforce it), because the P8-9a tests grant any amount;
 //   - `seq` comes from a counter that is never rolled back, like a database sequence: aborted units
 //     leave gaps; committed seqs strictly increase.
 //
 // Test controls:
 //   currentEpoch        the lease epoch the fence accepts (default 1n).
+//   nowMs               the store's clock, in ms (default 0n; it moves only when a test sets it): the
+//                       creation time of every transaction and the replenishment cooldown.
 //   faults              faults for the next units, consumed one per unit, in order:
 //     "unavailable-before"         the unit never starts (nothing applied; `work` never runs);
 //     "unavailable-before-commit"  `work` runs, the connection drops before COMMIT (rolled back);
@@ -33,15 +38,21 @@
 //     "indeterminate-committed"    COMMIT sent, the unit DID commit, the answer is lost.
 //   failReads           playerAccount() throws LedgerStoreError "unavailable".
 //   snapshot()          a consistent copy of every committed transaction and player account.
-import { isAuthorityEpoch } from "../../src/ledger/keys";
+import {
+  isGrantAmountAllowed,
+  REPLENISHMENT_COOLDOWN_MS,
+  replenishmentRefusal,
+  type ReplenishmentState,
+} from "../../src/ledger/economy";
+import { grantKey, isAuthorityEpoch, parseGrantKey } from "../../src/ledger/keys";
 import { isBalance } from "../../src/ledger/money";
 import { playerDelta, validatePosting } from "../../src/ledger/posting";
 import type { LedgerSnapshot } from "../../src/ledger/reconcile";
 import {
   LedgerStoreError,
   type AppendResult,
-  type LedgerScope,
-  type LedgerStore,
+  type EconomyScope,
+  type EconomyStore,
 } from "../../src/ledger/store";
 import {
   accountKey,
@@ -88,6 +99,7 @@ class Unit {
   poisoned = false;
   /** The one account this unit locked (its playerKey), or null. */
   private locked: string | null = null;
+  private lockedPlayer: { playerId: string; currency: string } | null = null;
 
   constructor(private readonly store: MemoryLedgerStore) {}
 
@@ -117,7 +129,26 @@ class Unit {
     };
   }
 
-  readonly scope: LedgerScope = {
+  /** The locked account's replenishment state (committed and staged transactions). */
+  private replenishment(playerId: string, currency: string): ReplenishmentState {
+    const own = [...this.store.snapshot().transactions, ...this.staged].filter(
+      (t) => t.playerId === playerId && t.currency === currency,
+    );
+    const settled = new Set(own.filter((t) => isTerminalKind(t.kind)).map((t) => t.betId));
+    let cooldownMs = 0n;
+    for (const t of own) {
+      if (t.kind !== "grant" || t.key === grantKey(playerId)) continue;
+      const left = this.store.createdAt(t.seq) + REPLENISHMENT_COOLDOWN_MS - this.store.nowMs;
+      if (left > cooldownMs) cooldownMs = left;
+    }
+    return {
+      initialGrant: own.some((t) => t.key === grantKey(playerId)),
+      unresolvedBet: own.some((t) => t.kind === "stake" && !settled.has(t.betId)),
+      cooldownMs,
+    };
+  }
+
+  readonly scope: EconomyScope = {
     findByKey: async (key) => {
       await yieldNow();
       this.requireLock();
@@ -135,7 +166,13 @@ class Unit {
         throw reject("a ledger unit locks one player account at most");
       }
       this.locked = key;
+      this.lockedPlayer = { playerId, currency };
       return this.account(playerId, currency);
+    },
+    replenishmentState: async () => {
+      await yieldNow();
+      this.requireLock();
+      return this.replenishment(this.lockedPlayer!.playerId, this.lockedPlayer!.currency);
     },
     append: async (plan): Promise<AppendResult> => {
       await yieldNow();
@@ -156,6 +193,15 @@ class Unit {
         throw reject(`${plan.key}: an entry is not in the transaction's currency`);
       }
       if (this.find(plan.key) !== null) throw reject(`${plan.key}: duplicate idempotency key`);
+      if (plan.kind === "grant" && parseGrantKey(plan.key)?.requestId != null) {
+        const refusal = isGrantAmountAllowed("replenishment", plan.currency, plan.amountMinor)
+          ? replenishmentRefusal(
+              this.account(plan.playerId, plan.currency)?.balanceMinor ?? 0n,
+              this.replenishment(plan.playerId, plan.currency),
+            )
+          : "amount";
+        if (refusal !== null) throw reject(`${plan.key}: replenishment refused (${refusal})`);
+      }
       if (isTerminalKind(plan.kind)) {
         const stake = plan.betId === null ? null : this.find(`stake:${plan.betId}`);
         if (plan.betId === null || stake === null) {
@@ -210,8 +256,9 @@ class Unit {
   };
 }
 
-export class MemoryLedgerStore implements LedgerStore {
+export class MemoryLedgerStore implements EconomyStore {
   currentEpoch = 1n;
+  nowMs = 0n;
   readonly faults: LedgerFault[] = [];
   failReads = false;
   commits = 0;
@@ -221,10 +268,11 @@ export class MemoryLedgerStore implements LedgerStore {
   private readonly byKey = new Map<string, LedgerTransaction>();
   private readonly terminalByBet = new Map<string, LedgerTransaction>();
   private readonly accounts = new Map<string, PlayerAccountState>();
+  private readonly created = new Map<bigint, bigint>();
   private seqCounter = 0n;
   private tail: Promise<void> = Promise.resolve();
 
-  async transact<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T> {
+  async transact<T>(work: (scope: EconomyScope) => Promise<T>): Promise<T> {
     const release = await this.acquire();
     try {
       const fault = this.faults.shift();
@@ -293,7 +341,13 @@ export class MemoryLedgerStore implements LedgerStore {
 
   takeSeq(): bigint {
     this.seqCounter += 1n;
+    this.created.set(this.seqCounter, this.nowMs);
     return this.seqCounter;
+  }
+
+  /** When the transaction `seq` was created, by this store's clock. */
+  createdAt(seq: bigint): bigint {
+    return this.created.get(seq)!;
   }
 
   /** Applies a unit in one synchronous step, after re-checking it against the committed state. */

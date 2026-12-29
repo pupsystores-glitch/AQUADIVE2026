@@ -12,7 +12,7 @@ import { assertLeastPrivilege, ROLES } from "../../src/persistence/roles";
 import {
   addPlayers,
   addRound,
-  AQC,
+  TEST_CURRENCY,
   ledgerDatabase,
   setLease,
   sqlCode,
@@ -25,7 +25,7 @@ import { describePg, MIGRATIONS } from "../helpers/pg";
 const SEQ = "(SELECT max(seq) FROM ledger_transactions)";
 const ZERO_DIGEST = "0".repeat(64);
 
-const acct = (owner: string, player?: string, currency = AQC) =>
+const acct = (owner: string, player?: string, currency = TEST_CURRENCY) =>
   owner === "player"
     ? `(SELECT id FROM ledger_accounts WHERE owner_kind = 'player' AND player_id = '${player}' AND currency = '${currency}')`
     : `(SELECT id FROM ledger_accounts WHERE owner_kind = '${owner}' AND currency = '${currency}')`;
@@ -46,18 +46,24 @@ const sqlOrNull = (v: unknown) => (v === undefined ? "NULL" : `'${String(v)}'`);
 const txSql = (f: TxFields) =>
   `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency, bet_id,
      round_number, authority_epoch, amount_minor, stake_minor, entry_count)
-   VALUES ('${f.key}', '${ZERO_DIGEST}', '${f.kind}', '${f.player}', '${f.currency ?? AQC}',
+   VALUES ('${f.key}', '${ZERO_DIGEST}', '${f.kind}', '${f.player}', '${f.currency ?? TEST_CURRENCY}',
      ${sqlOrNull(f.bet)}, ${sqlOrNull(f.round)}, ${sqlOrNull(f.epoch)}, ${String(f.amount)},
      ${sqlOrNull(f.stake)}, ${f.count})`;
-const legSql = (leg: number, account: string, amount: string | bigint, currency = AQC, tx = SEQ) =>
+const legSql = (
+  leg: number,
+  account: string,
+  amount: string | bigint,
+  currency = TEST_CURRENCY,
+  tx = SEQ,
+) =>
   `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
    VALUES (${tx}, ${leg}, ${account}, '${currency}', ${String(amount)})`;
 const openAccount = (p: string) =>
-  `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${p}', '${AQC}')
+  `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${p}', '${TEST_CURRENCY}')
    ON CONFLICT (player_id, currency) WHERE owner_kind = 'player' DO NOTHING`;
 const project = (p: string, delta: string | bigint, seq = SEQ) =>
   `UPDATE ledger_accounts SET balance_minor = balance_minor + (${String(delta)}), ledger_seq = ${seq}
-    WHERE owner_kind = 'player' AND player_id = '${p}' AND currency = '${AQC}'`;
+    WHERE owner_kind = 'player' AND player_id = '${p}' AND currency = '${TEST_CURRENCY}'`;
 
 const grant = (p: string, a: bigint, epoch: bigint | null = 1n) => [
   openAccount(p),
@@ -125,18 +131,20 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     await db?.drop();
   }, 60_000);
 
-  it("0006 is applied and recorded with its LF checksum; it seeds no currency (D-1 option B)", async () => {
+  it("0006 is applied and recorded with its LF checksum; it seeds no currency (D-1 option B): AQC is 0012's", async () => {
     const files = readMigrations(MIGRATIONS);
     const f = files.find((m) => m.version === "0006_p8_9b_ledger")!;
     const r = await admin.query("SELECT sha256 FROM schema_migrations WHERE version = $1", [
       f.version,
     ]);
     expect(r.rows).toEqual([{ sha256: f.sha256 }]);
-    // The only currency is the fixture's.
+    // Migration 0012's AQC and the fixture's currency, nothing else.
     const c = await admin.query(
-      "SELECT code, minor_exponent, is_play_money FROM ledger_currencies",
+      "SELECT code, minor_exponent, is_play_money FROM ledger_currencies ORDER BY code",
     );
-    expect(c.rows).toEqual([{ code: AQC, minor_exponent: 2, is_play_money: true }]);
+    expect(c.rows).toEqual(
+      ["AQC", TEST_CURRENCY].map((code) => ({ code, minor_exponent: 2, is_play_money: true })),
+    );
   });
 
   it("currencies: play money only, a valid code and exponent, immutable, not writable by the app", async () => {
@@ -164,7 +172,7 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     const r = await admin.query(
       `SELECT owner_kind, balance_minor, ledger_seq, player_id FROM ledger_accounts
         WHERE currency = $1 AND owner_kind <> 'player' ORDER BY owner_kind`,
-      [AQC],
+      [TEST_CURRENCY],
     );
     expect(r.rows).toEqual(
       ["escrow", "house", "issuance"].map((owner_kind) => ({
@@ -177,33 +185,33 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     expect(
       await sqlCode(
         admin,
-        `INSERT INTO ledger_accounts (owner_kind, currency, balance_minor, ledger_seq) VALUES ('house', '${AQC}', NULL, NULL)`,
+        `INSERT INTO ledger_accounts (owner_kind, currency, balance_minor, ledger_seq) VALUES ('house', '${TEST_CURRENCY}', NULL, NULL)`,
       ),
     ).toBe("23505");
     const p = await funded();
     expect(
       await sqlCode(
         admin,
-        `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${p}', '${AQC}')`,
+        `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${p}', '${TEST_CURRENCY}')`,
       ),
     ).toBe("23505");
     // The app may name only player_id and currency: never an owner kind or a balance.
     expect(
       await sqlCode(
         app,
-        `INSERT INTO ledger_accounts (owner_kind, currency) VALUES ('house', '${AQC}')`,
+        `INSERT INTO ledger_accounts (owner_kind, currency) VALUES ('house', '${TEST_CURRENCY}')`,
       ),
     ).toBe("42501");
     expect(
       await sqlCode(
         app,
-        `INSERT INTO ledger_accounts (player_id, currency, balance_minor) VALUES ('${player()}', '${AQC}', 5)`,
+        `INSERT INTO ledger_accounts (player_id, currency, balance_minor) VALUES ('${player()}', '${TEST_CURRENCY}', 5)`,
       ),
     ).toBe("42501");
     // A player account starts at 0/0 even for the owner, and needs a registered player (G-8).
     expect(
       await txCode(admin, [
-        `INSERT INTO ledger_accounts (player_id, currency, balance_minor) VALUES ('${player()}', '${AQC}', 5)`,
+        `INSERT INTO ledger_accounts (player_id, currency, balance_minor) VALUES ('${player()}', '${TEST_CURRENCY}', 5)`,
       ]),
     ).toBe("AQ030");
     expect(await txCode(admin, [openAccount(randomUUID())])).toBe("23503");
@@ -299,8 +307,8 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     const committed = `(SELECT seq FROM ledger_transactions WHERE idempotency_key = 'stake:${bet}')`;
     expect(
       await asApp([
-        legSql(3, acct("house"), 5n, AQC, committed),
-        legSql(4, acct("issuance"), -5n, AQC, committed),
+        legSql(3, acct("house"), 5n, TEST_CURRENCY, committed),
+        legSql(4, acct("issuance"), -5n, TEST_CURRENCY, committed),
       ]),
     ).toBe("AQ031");
   });
@@ -361,7 +369,7 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     ).toBe("ok");
     expect(await asApp(stake(p, randomUUID(), 10n, round))).toBe("ok");
     const lossSeq = `(SELECT seq FROM ledger_transactions WHERE idempotency_key = 'loss:${settled}')`;
-    expect(await asApp([legSql(3, acct("player", p), 1n, AQC, lossSeq)])).toBe("AQ030");
+    expect(await asApp([legSql(3, acct("player", p), 1n, TEST_CURRENCY, lossSeq)])).toBe("AQ030");
     // A player leg of another player.
     const [tx2, , l22] = stake(p, randomUUID(), 10n, round);
     expect(

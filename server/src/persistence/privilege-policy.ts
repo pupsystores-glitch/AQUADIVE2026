@@ -3,7 +3,7 @@
 //
 // What the six roles, PUBLIC and every other role may hold in the application database, and the
 // integrity of the objects the fence relies on. The expected side is written down HERE, from the
-// qualified migrations 0001 … 0011 and the role bootstrap (roles.ts); it is never read from a
+// migrations 0001 … 0012 and the role bootstrap (roles.ts); it is never read from a
 // database. test/persistence/privilege-policy.test.ts derives it a second time from the migration
 // files. Each Authority slot is compared with its own list, so a change made to BOTH slots differs
 // from the policy just as a change to one of them does.
@@ -18,7 +18,8 @@
 //                functions, for every grantee; in the system schemas, the grants made to the six roles
 //   triggers     definition, function, arguments and enabled state of every application trigger
 //   functions    body (SHA-256), language, result, security mode and settings of every function
-//   constraints  the three constraints the fence relies on; no row security, no rewrite rule
+//   constraints  the three constraints the fence relies on and the ledger's key CHECK (0012); no row
+//                security, no rewrite rule
 //   settings     settings stored for the six roles or this database; parameter grants to them
 //   isolation    `verifyDatabaseIsolation`, for each of the six roles
 //   advisory     `verifyAdvisoryPrivileges`, for the connected role
@@ -201,6 +202,11 @@ const FUNCTIONS: Readonly<Record<string, readonly [string, string | null, string
     PINNED_PUBLIC,
     "ed3cd90aeac36da8f6736f3a65b1bd1d44ff72f14c6e0b37f1cc2c51e021ab07",
   ],
+  "ledger_grant_rules()": [
+    "trigger",
+    PINNED,
+    "55fe0b6d6c89cc3021b3866dcdf99b74ca453aa3e180474285972e9973feef48",
+  ],
   "ledger_transactions_commit_check()": [
     "trigger",
     PINNED_PUBLIC,
@@ -227,7 +233,7 @@ const FUNCTIONS: Readonly<Record<string, readonly [string, string | null, string
 const columns = (privilege: string, table: string, names: string) =>
   names.split(" ").map((c) => `${privilege} column public.${table}.${c}`);
 
-/** Migrations 0003, 0004, 0006, 0008 and 0011 (0010 revoked 0005's): the same for each slot. */
+/** Migrations 0003, 0004, 0006, 0008, 0011 and 0012 (0010 revoked 0005's): the same for each slot. */
 const SLOT_GRANTS: readonly string[] = [
   "CONNECT database current",
   "USAGE schema public",
@@ -390,6 +396,15 @@ const TRIGGERS: readonly string[] = [
     "ROW",
     "(new.kind = 'grant'::text)",
   ),
+  // The amounts and the replenishment rules (0012).
+  trigger(
+    "ledger_transactions",
+    "ledger_transactions_grant_rules",
+    "BEFORE INSERT",
+    "ledger_grant_rules",
+    "ROW",
+    "(new.kind = 'grant'::text)",
+  ),
   // The lease (0008, 0011).
   trigger(
     "authority_lease",
@@ -455,6 +470,13 @@ const CONSTRAINTS: readonly string[] = [
     `CHECK (((holder_login IS NULL) OR (holder_login = ANY (ARRAY['${ROLES.app}'::text, '${ROLES.appB}'::text]))))`,
   "constraint ledger_transactions.ledger_transactions_epoch_by_kind validated=true index=none " +
     "CHECK (((kind = 'grant'::text) OR (authority_epoch IS NOT NULL)))",
+  // 0012: with the UNIQUE key, what makes a grant and a request credit once.
+  "constraint ledger_transactions.ledger_transactions_key_by_kind validated=true index=none " +
+    "CHECK ((((kind <> 'grant'::text) AND (idempotency_key = ((kind || ':'::text) || (bet_id)::text))) " +
+    "OR ((kind = 'grant'::text) AND " +
+    "((idempotency_key = (('grant:'::text || (player_id)::text) || ':initial'::text)) OR " +
+    "(idempotency_key ~ (('^grant:'::text || (player_id)::text) || " +
+    "':replenish:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))))))",
 ];
 const CONSTRAINT_NAMES = CONSTRAINTS.map((c) => `'${/^constraint \w+\.(\w+) /.exec(c)![1]}'`);
 

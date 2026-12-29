@@ -18,7 +18,7 @@ import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
 import {
   addPlayers,
   addRound,
-  AQC,
+  TEST_CURRENCY,
   commitProxy,
   ledgerDatabase,
   setLease,
@@ -28,26 +28,26 @@ import {
 } from "../helpers/pg-ledger";
 import { describePg, sleep } from "../helpers/pg";
 
-/** A second fixture currency (test databases only, like AQC). */
+/** A second fixture currency (test databases only, like TEST_CURRENCY). */
 const AQB = "AQB";
 /** Refused by the database itself: nothing applied. */
 const REFUSED = { status: "unavailable", applied: "no", reason: "store-rejected" };
 const INDETERMINATE = { status: "unavailable", applied: "unknown", reason: "commit-indeterminate" };
 
 function grantPlan(playerId: string, amountMinor: bigint): PostingPlan {
-  const command = { kind: "grant" as const, playerId, currency: AQC, amountMinor };
+  const command = { kind: "grant" as const, playerId, currency: TEST_CURRENCY, amountMinor };
   return {
     kind: "grant",
     key: keyOf(command),
     digest: digestOf(command),
     playerId,
-    currency: AQC,
+    currency: TEST_CURRENCY,
     betId: null,
     roundNumber: null,
     authorityEpoch: 1n,
     amountMinor,
     stakeMinor: null,
-    entries: grantEntries(playerId, AQC, amountMinor),
+    entries: grantEntries(playerId, TEST_CURRENCY, amountMinor),
   };
 }
 
@@ -62,7 +62,7 @@ function stakePlan(
     kind: "stake" as const,
     betId,
     playerId,
-    currency: AQC,
+    currency: TEST_CURRENCY,
     stakeMinor: s,
     roundNumber,
   };
@@ -71,13 +71,13 @@ function stakePlan(
     key: keyOf(command),
     digest: digestOf(command),
     playerId,
-    currency: AQC,
+    currency: TEST_CURRENCY,
     betId,
     roundNumber,
     authorityEpoch: epoch,
     amountMinor: s,
     stakeMinor: s,
-    entries: stakeEntries(playerId, AQC, s),
+    entries: stakeEntries(playerId, TEST_CURRENCY, s),
   };
 }
 
@@ -97,8 +97,14 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
   const funded = async (amount: bigint) => {
     const p = player();
     expect(
-      (await wallet.grant({ playerId: p, currency: AQC, amountMinor: amount, authorityEpoch: 1n }))
-        .status,
+      (
+        await wallet.grant({
+          playerId: p,
+          currency: TEST_CURRENCY,
+          amountMinor: amount,
+          authorityEpoch: 1n,
+        })
+      ).status,
     ).toBe("ok");
     return p;
   };
@@ -106,13 +112,13 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
     wallet.reserveStake({
       betId,
       playerId,
-      currency: AQC,
+      currency: TEST_CURRENCY,
       stakeMinor,
       roundNumber: round,
       authorityEpoch,
     });
   /** The settlement identity of a bet at epoch 1. */
-  const own = (betId: string, playerId: string, currency = AQC) => ({
+  const own = (betId: string, playerId: string, currency = TEST_CURRENCY) => ({
     betId,
     playerId,
     currency,
@@ -148,7 +154,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
     it("every wallet outcome, with amounts above 2^53 exact through the database", async () => {
       const odd = 2n ** 53n + 1n;
       const p = await funded(odd * 3n);
-      expect(await wallet.balance(p, AQC)).toMatchObject({
+      expect(await wallet.balance(p, TEST_CURRENCY)).toMatchObject({
         status: "ok",
         balance: { balanceMinor: odd * 3n },
       });
@@ -212,7 +218,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       expect(
         await wallet.grant({
           playerId: randomUUID(),
-          currency: AQC,
+          currency: TEST_CURRENCY,
           amountMinor: 5n,
           authorityEpoch: 1n,
         }),
@@ -243,7 +249,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       ).toBe(0n);
       await expect(
         store.transact(async (s) => {
-          await s.lockPlayerAccount(p, AQC);
+          await s.lockPlayerAccount(p, TEST_CURRENCY);
           expect(await s.findByKey(grantKey(p))).toBeNull();
           expect((await s.append(grantPlan(p, 50n))).status).toBe("appended");
           throw new Error("after the append");
@@ -265,7 +271,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const p = player();
       const error = await killStore
         .transact(async (s) => {
-          await s.lockPlayerAccount(p, AQC);
+          await s.lockPlayerAccount(p, TEST_CURRENCY);
           expect((await s.append(grantPlan(p, 9n))).status).toBe("appended");
           await admin.query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'aqd-ledger-kill'",
@@ -300,7 +306,12 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const p = player();
       const dropped = proxy!.arm("drop-before");
       expect(
-        await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }),
+        await viaProxy.grant({
+          playerId: p,
+          currency: TEST_CURRENCY,
+          amountMinor: 40n,
+          authorityEpoch: 1n,
+        }),
       ).toEqual(INDETERMINATE);
       await dropped;
       await sleep(200);
@@ -310,12 +321,24 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         ]),
       ).toBe(0n);
       expect(
-        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }))
-          .status,
+        (
+          await wallet.grant({
+            playerId: p,
+            currency: TEST_CURRENCY,
+            amountMinor: 40n,
+            authorityEpoch: 1n,
+          })
+        ).status,
       ).toBe("ok");
       expect(
-        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 40n, authorityEpoch: 1n }))
-          .status,
+        (
+          await wallet.grant({
+            playerId: p,
+            currency: TEST_CURRENCY,
+            amountMinor: 40n,
+            authorityEpoch: 1n,
+          })
+        ).status,
       ).toBe("replayed");
     });
 
@@ -323,7 +346,12 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const p = player();
       const dropped = proxy!.arm("drop-after");
       expect(
-        await viaProxy.grant({ playerId: p, currency: AQC, amountMinor: 41n, authorityEpoch: 1n }),
+        await viaProxy.grant({
+          playerId: p,
+          currency: TEST_CURRENCY,
+          amountMinor: 41n,
+          authorityEpoch: 1n,
+        }),
       ).toEqual(INDETERMINATE);
       await dropped;
       expect(
@@ -332,10 +360,18 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         ]),
       ).toBe(1n);
       expect(
-        (await wallet.grant({ playerId: p, currency: AQC, amountMinor: 41n, authorityEpoch: 1n }))
-          .status,
+        (
+          await wallet.grant({
+            playerId: p,
+            currency: TEST_CURRENCY,
+            amountMinor: 41n,
+            authorityEpoch: 1n,
+          })
+        ).status,
       ).toBe("replayed");
-      expect(await wallet.balance(p, AQC)).toMatchObject({ balance: { balanceMinor: 41n } });
+      expect(await wallet.balance(p, TEST_CURRENCY)).toMatchObject({
+        balance: { balanceMinor: 41n },
+      });
     });
 
     it("a stake with an unknown outcome, then a void: it refunds a committed stake, or finds no bet", async () => {
@@ -355,7 +391,9 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         ).toEqual(INDETERMINATE);
         await dropped;
         expect([mode, (await wallet.voidBet(own(b, p))).status]).toEqual([mode, voided]);
-        expect(await wallet.balance(p, AQC)).toMatchObject({ balance: { balanceMinor: 100n } });
+        expect(await wallet.balance(p, TEST_CURRENCY)).toMatchObject({
+          balance: { balanceMinor: 100n },
+        });
       }
     });
   });
@@ -441,7 +479,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       stakeMinor,
       roundNumber: round,
     });
-    const balanceOf = async (playerId: string, currency = AQC) => {
+    const balanceOf = async (playerId: string, currency = TEST_CURRENCY) => {
       const r = await wallet.balance(playerId, currency);
       return r.status === "ok" ? r.balance.balanceMinor : r.status;
     };
@@ -501,7 +539,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
 
     it("an absent account created by two units at once: one row, or none if nothing applied", async () => {
       const grant = (p: string) => (w: InternalLedgerWallet) =>
-        w.grant({ playerId: p, currency: AQC, amountMinor: 100n, authorityEpoch: 1n });
+        w.grant({ playerId: p, currency: TEST_CURRENCY, amountMinor: 100n, authorityEpoch: 1n });
       for (const [end, status] of [
         ["commit", "replayed"],
         ["rollback", "ok"],
@@ -556,7 +594,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const grant = (p: string, currency: string) => (w: InternalLedgerWallet) =>
         w.grant({ playerId: p, currency, amountMinor: 50n, authorityEpoch: 1n });
       const p = player();
-      const lost = await race(grant(p, AQC), grant(p, AQB), "commit");
+      const lost = await race(grant(p, TEST_CURRENCY), grant(p, AQB), "commit");
       expect(lost.first.status).toBe("ok");
       expect(lost.second).toEqual(REFUSED);
       expect([await accounts(p), await keyed(grantKey(p))]).toEqual([1n, 1n]);
@@ -564,7 +602,9 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       expect([await balanceOf(p), await balanceOf(p, AQB)]).toEqual([50n, 0n]);
 
       const q = player();
-      expect((await race(grant(q, AQC), grant(q, AQB), "rollback")).second.status).toBe("ok");
+      expect((await race(grant(q, TEST_CURRENCY), grant(q, AQB), "rollback")).second.status).toBe(
+        "ok",
+      );
       expect([await accounts(q), await balanceOf(q), await balanceOf(q, AQB)]).toEqual([
         1n,
         0n,
@@ -647,7 +687,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
           ownWallet.reserveStake({
             betId,
             playerId: p!,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             stakeMinor: 10n,
             roundNumber: ownRound,
             authorityEpoch,
@@ -656,7 +696,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
           (
             await ownWallet.grant({
               playerId: p!,
-              currency: AQC,
+              currency: TEST_CURRENCY,
               amountMinor: 100n,
               authorityEpoch: 1n,
             })
@@ -675,7 +715,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         // grants nothing.
         const STALE = { status: "stale-epoch" };
         const grantTo = (wallet: InternalLedgerWallet, authorityEpoch = 2n) =>
-          wallet.grant({ playerId: q!, currency: AQC, amountMinor: 1n, authorityEpoch });
+          wallet.grant({ playerId: q!, currency: TEST_CURRENCY, amountMinor: 1n, authorityEpoch });
         expect(await grantTo(ownWallet)).toEqual(STALE);
         // The former restore to epoch 1 is an epoch regression: the fixture refuses it.
         await expect(setLease(mine.admin, 1n)).rejects.toThrow(/epoch regression/);
@@ -714,7 +754,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const passed = new Promise<void>((r) => (fenced = r));
       const b = randomUUID();
       const unit = store.transact(async (s) => {
-        await s.lockPlayerAccount(p, AQC);
+        await s.lockPlayerAccount(p, TEST_CURRENCY);
         expect(await s.findByKey(betKey("stake", b))).toBeNull();
         expect((await s.append(stakePlan(p, b, 10n, round, 1n))).status).toBe("appended");
         fenced();
@@ -747,7 +787,9 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
       const results = await Promise.all(Array.from({ length: 14 }, () => stake(p, 100n)));
       expect(results.filter((r) => r.status === "ok")).toHaveLength(10);
       expect(results.filter((r) => r.status === "insufficient-funds")).toHaveLength(4);
-      expect(await wallet.balance(p, AQC)).toMatchObject({ balance: { balanceMinor: 0n } });
+      expect(await wallet.balance(p, TEST_CURRENCY)).toMatchObject({
+        balance: { balanceMinor: 0n },
+      });
     });
 
     it("a player row held past the lock timeout: unavailable, applied no, nothing applied", async () => {
@@ -766,7 +808,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
           await short.reserveStake({
             betId: randomUUID(),
             playerId: p,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             stakeMinor: 1n,
             roundNumber: round,
             authorityEpoch: 1n,
@@ -776,14 +818,21 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         await holder.query("ROLLBACK");
         holder.release();
       }
-      expect(await wallet.balance(p, AQC)).toMatchObject({ balance: { balanceMinor: 100n } });
+      expect(await wallet.balance(p, TEST_CURRENCY)).toMatchObject({
+        balance: { balanceMinor: 100n },
+      });
     });
 
     it("N identical commands: one ok, the rest replayed; N grants make one account", async () => {
       const p = player();
       const grants = await Promise.all(
         Array.from({ length: 10 }, () =>
-          wallet.grant({ playerId: p, currency: AQC, amountMinor: 500n, authorityEpoch: 1n }),
+          wallet.grant({
+            playerId: p,
+            currency: TEST_CURRENCY,
+            amountMinor: 500n,
+            authorityEpoch: 1n,
+          }),
         ),
       );
       expect(grants.filter((r) => r.status === "ok")).toHaveLength(1);
@@ -877,13 +926,14 @@ describePg("P8-9b differential: PostgreSQL vs the in-memory oracle (seeded, seri
       const settled = {
         betId: bet,
         playerId: known === null || next(12) === 0 ? p : known.playerId,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         authorityEpoch: epoch,
       };
       let run: (w: InternalLedgerWallet) => Promise<unknown>;
       if (roll === 0) {
         const amountMinor = BigInt(1 + next(5_000));
-        run = (w) => w.grant({ playerId: p, currency: AQC, amountMinor, authorityEpoch: epoch });
+        run = (w) =>
+          w.grant({ playerId: p, currency: TEST_CURRENCY, amountMinor, authorityEpoch: epoch });
       } else if (roll < 4) {
         bets.push({ betId: bet, playerId: p });
         const stakeMinor = BigInt(1 + next(400));
@@ -891,7 +941,7 @@ describePg("P8-9b differential: PostgreSQL vs the in-memory oracle (seeded, seri
           w.reserveStake({
             betId: bet,
             playerId: p,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             stakeMinor,
             roundNumber: round,
             authorityEpoch: epoch,

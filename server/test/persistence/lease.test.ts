@@ -197,7 +197,7 @@ describePg("P8-7 migrations", () => {
         gate.release();
       }
       // One runner applied everything; the other three found nothing left to do.
-      expect(results.map((r) => r.applied.length).sort((a, b) => a - b)).toEqual([0, 0, 0, 11]);
+      expect(results.map((r) => r.applied.length).sort((a, b) => a - b)).toEqual([0, 0, 0, 12]);
       expect(results.flatMap((r) => r.applied)).toEqual([
         "0001_p8_7_rounds_lease",
         "0002_p8_7_lease_observation",
@@ -210,6 +210,7 @@ describePg("P8-7 migrations", () => {
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
         "0011_p8_9_holder_binding",
+        "0012_p8_9_economy",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -348,16 +349,17 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       const admin = other.pool({ max: 1 });
       const files = readMigrations(MIGRATIONS);
       const versions = files.map((f) => f.version);
-      expect(versions.slice(-5)).toEqual([
+      expect(versions.slice(-6)).toEqual([
         "0007_p8_9d_fencing",
         "0008_p8_9d_lease_integrity",
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
         "0011_p8_9_holder_binding",
+        "0012_p8_9_economy",
       ]);
       const stage = (version: string) =>
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
-      for (const v of versions.slice(0, -5)) stage(v);
+      for (const v of versions.slice(0, -6)) stage(v);
       expect((await migrate(migrator, dir)).applied).toHaveLength(6);
       // Before 0008 no transition guard exists: the superuser seeds a held lease directly.
       await admin.query(
@@ -396,10 +398,12 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       // (the lease grants and the two 0009 roles are untouched).
       // P8-9 Holder-Binding: 0011 on top of 0010 keeps every value of the held lease and leaves its
       // holder_login NULL (nobody's until the next acquisition).
+      // P8-9 Economy: 0012 changes neither the lease nor any privilege on it.
       expect((await migrate(migrator, MIGRATIONS)).applied).toEqual([
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
         "0011_p8_9_holder_binding",
+        "0012_p8_9_economy",
       ]);
       const after = await snapshot();
       expect(after.lease).toEqual(

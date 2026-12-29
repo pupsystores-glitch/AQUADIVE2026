@@ -13,6 +13,7 @@
 //   1  player account: SELECT … FOR UPDATE, or (none) INSERT 0/0 ON CONFLICT DO NOTHING + FOR UPDATE
 //   2  idempotency / stake / terminal lookups     each a new statement: a new snapshot that sees
 //                                                 every unit that held the account before
+//   2b a replenishment (migration 0012): what decides it, by the database's clock
 //   3  every kind, grants included: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows:
 //                                                 fenced). The epoch is the plan's, never a read one
 //   4  INSERT the transaction (fence triggers: epoch, expiry and the holder's login, migration
@@ -58,14 +59,16 @@
 // 64-bit values cross the driver as text both ways and become `bigint` through a strict pattern;
 // no amount is ever a JavaScript number.
 
-import { isAuthorityEpoch, isLedgerId } from "../ledger/keys";
+import { isGrantAmountAllowed, type ReplenishmentState } from "../ledger/economy";
+import { grantKey, isAuthorityEpoch, isLedgerId, parseGrantKey } from "../ledger/keys";
 import { isCurrencyCode } from "../ledger/money";
 import { playerDelta, validatePosting } from "../ledger/posting";
 import type { LedgerSnapshot } from "../ledger/reconcile";
 import {
   LedgerStoreError,
   type AppendResult,
-  type LedgerScope,
+  type EconomyScope,
+  type EconomyStore,
   type LedgerStore,
   type LedgerStoreFailure,
 } from "../ledger/store";
@@ -105,7 +108,6 @@ const TERMINAL_SQL = "('cashout', 'loss', 'jackpot', 'void')";
 const KINDS: readonly TransactionKind[] = ["grant", "stake", "cashout", "loss", "jackpot", "void"];
 const SYSTEM_OWNERS: readonly SystemAccountOwner[] = ["house", "escrow", "issuance"];
 const INT64_TEXT = /^-?[0-9]{1,19}$/;
-const GRANT_KEY = /^grant:([0-9a-f-]{36}):initial$/;
 const BET_KEY = /^(?:stake|cashout|loss|jackpot|void):([0-9a-f-]{36})$/;
 
 const SELECT_TRANSACTION = `SELECT t.seq::text AS seq, t.idempotency_key AS key, t.digest, t.kind,
@@ -118,10 +120,27 @@ const SELECT_TRANSACTION = `SELECT t.seq::text AS seq, t.idempotency_key AS key,
          WHERE e.tx_seq = t.seq) AS entries
   FROM ledger_transactions t`;
 
+/**
+ * What decides a replenishment of one account (economy.ts), in one statement under its lock. now() is
+ * the start of this unit, as in migration 0012's trigger; the time left is rounded up to 1 ms.
+ */
+const REPLENISHMENT_STATE = `SELECT
+  EXISTS (SELECT 1 FROM ledger_transactions t
+           WHERE t.idempotency_key = $3 AND t.currency = $2) AS initial_grant,
+  EXISTS (SELECT 1 FROM ledger_transactions s
+           WHERE s.player_id = $1::uuid AND s.currency = $2 AND s.kind = 'stake'
+             AND NOT EXISTS (SELECT 1 FROM ledger_transactions t
+                              WHERE t.bet_id = s.bet_id AND t.kind IN ${TERMINAL_SQL})) AS unresolved_bet,
+  (SELECT greatest(0, ceil(1000 * extract(epoch FROM
+                     max(t.created_at) + interval '24 hours' - now())))::bigint::text
+     FROM ledger_transactions t
+    WHERE t.player_id = $1::uuid AND t.currency = $2 AND t.kind = 'grant'
+      AND t.idempotency_key <> $3) AS cooldown_ms`;
+
 /** The business subject an idempotency key names (`bet:<id>` or `player:<id>`), or null. */
 export function subjectOfKey(key: string): string | null {
-  const grant = GRANT_KEY.exec(key);
-  if (grant !== null) return isLedgerId(grant[1]) ? `player:${grant[1]}` : null;
+  const grant = parseGrantKey(key);
+  if (grant !== null) return `player:${grant.playerId}`;
   const bet = BET_KEY.exec(key);
   if (bet !== null) return isLedgerId(bet[1]) ? `bet:${bet[1]}` : null;
   return null;
@@ -385,6 +404,14 @@ class PgUnit {
     }
     const subject = plan.kind === "grant" ? `player:${plan.playerId}` : `bet:${plan.betId}`;
     if (subjectOfKey(plan.key) !== subject) throw defect(`${plan.key}: key and plan disagree`);
+    const grant = plan.kind === "grant" ? parseGrantKey(plan.key) : null;
+    if (grant !== null) {
+      // The exact amounts (G2-2), before any statement; migration 0012 refuses the same (AQ043).
+      const type = grant.requestId === null ? "initial" : "replenishment";
+      if (!isGrantAmountAllowed(type, plan.currency, plan.amountMinor)) {
+        throw defect(`${type} grant: not the approved currency and amount`);
+      }
+    }
     const { playerId, currency, accountId } = this.lockedAccount();
     if (playerId !== plan.playerId || currency !== plan.currency) {
       throw defect(`${plan.key}: the locked account is not the transaction's`);
@@ -490,7 +517,23 @@ class PgUnit {
     return r.rows.length === 0 ? null : toTransaction(r.rows[0]!);
   }
 
-  readonly scope: LedgerScope = Object.freeze({
+  private async replenishmentState(): Promise<ReplenishmentState> {
+    const { playerId, currency } = this.lockedAccount();
+    const r = await this.query(
+      REPLENISHMENT_STATE,
+      [playerId, currency, grantKey(playerId)],
+      "replenishment state",
+    );
+    const row = r.rows[0];
+    const initialGrant = row?.initial_grant;
+    const unresolvedBet = row?.unresolved_bet;
+    if (typeof initialGrant !== "boolean" || typeof unresolvedBet !== "boolean") throw malformed();
+    const cooldownMs = big(row?.cooldown_ms);
+    if (cooldownMs < 0n) throw malformed();
+    return Object.freeze({ initialGrant, unresolvedBet, cooldownMs });
+  }
+
+  readonly scope: EconomyScope = Object.freeze({
     findByKey: (key: string) =>
       this.run(async () => {
         if (subjectOfKey(key) === null) throw defect("malformed idempotency key");
@@ -506,17 +549,18 @@ class PgUnit {
     lockPlayerAccount: (playerId: string, currency: string) =>
       this.run(() => this.lockPlayer(playerId, currency)),
     append: (plan: PostingPlan) => this.run(() => this.append(plan)),
+    replenishmentState: () => this.run(() => this.replenishmentState()),
   });
 }
 
 /** The PostgreSQL ledger (see the file comment). Constructed nowhere in the server yet. */
-export class PgLedgerStore implements LedgerStore {
+export class PgLedgerStore implements LedgerStore, EconomyStore {
   /** Per currency: its house, escrow and issuance account ids (immutable rows). */
   readonly systemAccounts = new Map<string, SystemAccounts>();
 
   constructor(private readonly pool: LedgerPool) {}
 
-  async transact<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T> {
+  async transact<T>(work: (scope: EconomyScope) => Promise<T>): Promise<T> {
     let client: LedgerClient;
     try {
       client = await this.pool.connect();

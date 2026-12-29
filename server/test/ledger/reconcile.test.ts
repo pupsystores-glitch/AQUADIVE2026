@@ -1,11 +1,11 @@
 // P8-9a reconciliation (contract L-3, L-5, L-6): a healthy ledger has no finding, and each
 // intentional corruption of a snapshot is detected with the expected finding.
 import { beforeAll, describe, expect, it } from "vitest";
-import { digestOf, MAX_INT64 } from "../../src/ledger/keys";
+import { digestOf, grantKey, MAX_INT64, replenishKey } from "../../src/ledger/keys";
 import { lossEntries } from "../../src/ledger/posting";
 import { reconcile, type FindingCode, type LedgerSnapshot } from "../../src/ledger/reconcile";
 import type { Entry, LedgerTransaction } from "../../src/ledger/types";
-import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
+import { AquaCoinWallet, InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
 
 const P1 = "0190a0b0-0000-7000-8000-000000000001";
@@ -324,5 +324,76 @@ describe("intentional corruption is detected", () => {
     const last = healthy.transactions.at(-1)!;
     const huge = patchTx(healthy, last.key, () => ({ seq: MAX_INT64 + 1n }));
     expectFindings(huge, ["seq-order"]);
+  });
+});
+
+describe("replenishments (economy.ts)", () => {
+  const key = replenishKey(P1, bet(0xc1));
+
+  /** P1: initial grant, everything but 999 lost, replenished, then an open bet. */
+  async function replenished(): Promise<LedgerSnapshot> {
+    const store = new MemoryLedgerStore();
+    const wallet = new AquaCoinWallet(store);
+    const own = { playerId: P1, currency: "AQC", authorityEpoch: 1n };
+    const stake = (betId: string, stakeMinor: bigint) =>
+      wallet.reserveStake({ ...own, betId, stakeMinor, roundNumber: 3n });
+    for (const r of [
+      await wallet.grantInitial(own),
+      await stake(B1, 99_001n),
+      await wallet.settleLoss({ ...own, betId: B1 }),
+      await wallet.replenish({ ...own, requestId: bet(0xc1) }),
+      await stake(B2, 100n),
+    ]) {
+      expect(r.status).toBe("ok");
+    }
+    return store.snapshot();
+  }
+  /** `snap` with the transaction `moved` placed just before `before`, seqs renumbered. */
+  const reorder = (snap: LedgerSnapshot, moved: string, before: string): LedgerSnapshot => {
+    const tx = snap.transactions[at(snap, moved)]!;
+    const rest = snap.transactions.filter((t) => t !== tx);
+    const i = rest.findIndex((t) => t.key === before);
+    return {
+      ...snap,
+      transactions: [...rest.slice(0, i), tx, ...rest.slice(i)].map((t, j) => ({
+        ...t,
+        seq: BigInt(j + 1),
+      })),
+    };
+  };
+  const detail = (snap: LedgerSnapshot) =>
+    reconcile(snap)
+      .findings.filter((x) => x.code === "replenishment-rule-violation")
+      .map((x) => x.detail);
+
+  it("an allowed one is healthy", async () => {
+    const snap = await replenished();
+    expect(reconcile(snap).findings).toEqual([]);
+    expect(reconcile(snap).balances.get(`player:${P1}:AQC`)).toBe(50_899n);
+  });
+
+  it("one with an open bet, a balance that was not low, or no earlier initial grant is found", async () => {
+    const snap = await replenished();
+    expect(detail(reorder(snap, key, `loss:${B1}`))).toEqual([`${key}: unresolved-bet`]);
+    expect(detail(reorder(snap, key, `stake:${B1}`))).toEqual([`${key}: balance-not-low`]);
+    expect(detail(reorder(snap, key, grantKey(P1)))).toEqual([`${key}: no-initial-grant`]);
+  });
+
+  it("one of another amount, or whose key names another request, is found", async () => {
+    const snap = await replenished();
+    const other = patchTx(snap, key, (tx) => ({
+      amountMinor: 60_000n,
+      digest: digestOf({
+        kind: "replenish",
+        playerId: P1,
+        requestId: bet(0xc1),
+        currency: "AQC",
+        amountMinor: 60_000n,
+      }),
+      ...mapEntries(tx, (e) => ({ ...e, amountMinor: isPlayer(e) ? 60_000n : -60_000n })),
+    }));
+    expect(detail(other)).toEqual([`${key}: amount`]);
+    const renamed = patchTx(snap, key, () => ({ key: replenishKey(P1, bet(0xc2)) }));
+    expect(codes(renamed)).toContain("digest-mismatch");
   });
 });

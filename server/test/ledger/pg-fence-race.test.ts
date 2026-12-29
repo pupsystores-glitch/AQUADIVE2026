@@ -39,7 +39,7 @@ import { sqlState } from "../../src/persistence/db";
 import { LeaseKeeper } from "../../src/persistence/lease";
 import { PgLedgerStore } from "../../src/persistence/ledger-store";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
-import { addPlayers, addRound, AQC } from "../helpers/pg-ledger";
+import { addPlayers, addRound, TEST_CURRENCY } from "../helpers/pg-ledger";
 import { freshDatabase, PG_URL, sleep, type TestDatabase } from "../helpers/pg";
 
 const PINNED_SYSTEM_ID = "7723720421706076952"; // the private o9 cluster (owner decision D9)
@@ -216,8 +216,9 @@ async function raceDatabase(scenario: string): Promise<RaceDb> {
     const f = r.rows[0] as Record<string, unknown>;
     const fresh =
       f.tx === 0 &&
-      f.accounts === 0 &&
-      f.currencies === 0 &&
+      // Migration 0012: the currency AQC and its three system accounts.
+      f.accounts === 3 &&
+      f.currencies === 1 &&
       f.audit === 0 &&
       f.rounds === 0 &&
       f.players === 0 &&
@@ -229,7 +230,7 @@ async function raceDatabase(scenario: string): Promise<RaceDb> {
     // Verified: the fixture currency (owner decision D-1, option B: test fixture only).
     await inDb.query(
       "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ($1, 2, true)",
-      [AQC],
+      [TEST_CURRENCY],
     );
     obs(scenario, "database-verified", {
       database: db.name,
@@ -448,7 +449,7 @@ function stakePlan(
     kind: "stake" as const,
     betId,
     playerId,
-    currency: AQC,
+    currency: TEST_CURRENCY,
     stakeMinor: s,
     roundNumber,
   };
@@ -457,13 +458,13 @@ function stakePlan(
     key: keyOf(command),
     digest: digestOf(command),
     playerId,
-    currency: AQC,
+    currency: TEST_CURRENCY,
     betId,
     roundNumber,
     authorityEpoch: epoch,
     amountMinor: s,
     stakeMinor: s,
-    entries: stakeEntries(playerId, AQC, s),
+    entries: stakeEntries(playerId, TEST_CURRENCY, s),
   };
 }
 
@@ -509,7 +510,7 @@ async function funded(
   for (const playerId of ids) {
     const r = await wallet.grant({
       playerId,
-      currency: AQC,
+      currency: TEST_CURRENCY,
       amountMinor: amount,
       authorityEpoch: epoch,
     });
@@ -664,7 +665,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         await wallet.reserveStake({
           betId: staleBet,
           playerId: p!,
-          currency: AQC,
+          currency: TEST_CURRENCY,
           stakeMinor: 1n,
           roundNumber: round,
           authorityEpoch: E,
@@ -775,7 +776,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
           wallet.reserveStake({
             betId: betP,
             playerId: p!,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             stakeMinor: 10n,
             roundNumber: round,
             authorityEpoch: E,
@@ -783,7 +784,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         );
         const unitQ = settle(
           storeQ.transact(async (s) => {
-            await s.lockPlayerAccount(q, AQC);
+            await s.lockPlayerAccount(q, TEST_CURRENCY);
             return (await s.append(stakePlan(q, betQ, 5n, round, E))).status;
           }),
         );
@@ -1022,7 +1023,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
               ? await wallet.reserveStake({
                   betId: pl.betId,
                   playerId: pl.playerId,
-                  currency: AQC,
+                  currency: TEST_CURRENCY,
                   stakeMinor: pl.stake,
                   roundNumber: round,
                   authorityEpoch: E,
@@ -1030,7 +1031,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
               : await wallet.settleLoss({
                   betId: pl.betId,
                   playerId: pl.playerId,
-                  currency: AQC,
+                  currency: TEST_CURRENCY,
                   authorityEpoch: E,
                 });
           return { pl, status: r.status, afterTakeover: takeoverDone };
@@ -1070,7 +1071,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
         const staleProbe = await wallet.reserveStake({
           betId: staleBet,
           playerId: players[0]!,
-          currency: AQC,
+          currency: TEST_CURRENCY,
           stakeMinor: 1n,
           roundNumber: round,
           authorityEpoch: E,
@@ -1378,7 +1379,7 @@ describeRace("P8-9d-1 authority fence race (real PostgreSQL, private cluster onl
       const late = await wallet.reserveStake({
         betId: lateBet,
         playerId: p!,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         stakeMinor: 1n,
         roundNumber: round,
         authorityEpoch: E,

@@ -383,11 +383,11 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0011_p8_9_holder_binding");
-    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0010_p8_9_identity_revoke");
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0012_p8_9_economy");
+    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0011_p8_9_holder_binding");
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
-    // A database migrated only through 0010 (before P8-9 Holder-Binding), 0009 or 0008 (before
-    // P8-9 Security & Roles) is behind, never current.
+    // A database migrated only through 0011 (before P8-9 Economy), 0010 (before Holder-Binding) or
+    // 0009 is behind, never current.
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -1)))).toBe("behind");
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -2)))).toBe("behind");
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -3)))).toBe("behind");

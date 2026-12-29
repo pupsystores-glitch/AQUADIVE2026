@@ -13,12 +13,23 @@ import {
   isRoundNumber,
   keyOf,
   MAX_INT64,
+  parseGrantKey,
+  replenishKey,
   type LedgerCommand,
 } from "../../src/ledger/keys";
 import { MAX_MINOR } from "../../src/ledger/money";
 
 const PLAYER = "0190a0b0-0000-7000-8000-000000000001";
 const BET = "0190a0b0-0000-7000-8000-0000000000b1";
+
+const REQUEST = "0190a0b0-0000-4000-8000-0000000000c1";
+const replenish: LedgerCommand = {
+  kind: "replenish",
+  playerId: PLAYER,
+  requestId: REQUEST,
+  currency: "AQC",
+  amountMinor: 50_000n,
+};
 
 const stake: LedgerCommand = {
   kind: "stake",
@@ -52,6 +63,92 @@ describe("idempotency keys (L-5)", () => {
     const a = keyOf({ kind: "grant", playerId: PLAYER, currency: "AQC", amountMinor: 1n });
     const b = keyOf({ kind: "grant", playerId: PLAYER, currency: "XQA", amountMinor: 2n });
     expect(a).toBe(b);
+  });
+});
+
+describe("replenishment requests (G2-3)", () => {
+  const OTHER = "0190a0b0-0000-7000-8000-000000000002";
+
+  it("the key names the player and the request: one player's request id is nothing under another", () => {
+    expect(keyOf(replenish)).toBe(`grant:${PLAYER}:replenish:${REQUEST}`);
+    expect(replenishKey(PLAYER, REQUEST)).toBe(keyOf(replenish));
+    expect(replenishKey(OTHER, REQUEST)).not.toBe(keyOf(replenish));
+    expect(replenishKey(PLAYER, PLAYER)).not.toBe(grantKey(PLAYER));
+  });
+
+  it("a request id is a canonical lowercase UUID, or the command is malformed", () => {
+    expect(commandFieldError(replenish)).toBeNull();
+    for (const requestId of [
+      "",
+      "initial",
+      REQUEST.toUpperCase(),
+      ` ${REQUEST}`,
+      `${REQUEST}\n`,
+      `${REQUEST}:x`,
+      REQUEST.replaceAll("-", ""),
+      null,
+      undefined,
+      7,
+      [REQUEST],
+    ]) {
+      const bad = { ...replenish, requestId } as LedgerCommand;
+      expect(commandFieldError(bad), String(requestId)).toBe("request-id");
+    }
+    expect(commandFieldError({ ...replenish, playerId: "x" })).toBe("player-id");
+  });
+
+  it("parseGrantKey reads exactly the two grant keys", () => {
+    expect(parseGrantKey(grantKey(PLAYER))).toEqual({ playerId: PLAYER, requestId: null });
+    expect(parseGrantKey(keyOf(replenish))).toEqual({ playerId: PLAYER, requestId: REQUEST });
+    for (const bad of [
+      "",
+      `grant:${PLAYER}`,
+      `grant:${PLAYER}:initial:`,
+      `grant:${PLAYER}:initial:${REQUEST}`,
+      `grant:${PLAYER}:replenish`,
+      `grant:${PLAYER}:replenish:`,
+      `grant:${PLAYER}:replenish:x`,
+      `grant:${PLAYER}:replenish:${REQUEST}:`,
+      `grant:x:replenish:${REQUEST}`,
+      `stake:${BET}`,
+    ]) {
+      expect(parseGrantKey(bad), bad).toBeNull();
+    }
+  });
+
+  it("the digest covers the request, the player and the amount, and is not an initial grant's", () => {
+    const d = digestOf(replenish);
+    expect(d).toBe(
+      createHash("sha256")
+        .update(
+          JSON.stringify([DIGEST_VERSION, "replenish", PLAYER, "AQC", "50000", REQUEST]),
+          "utf8",
+        )
+        .digest("hex"),
+    );
+    for (const v of [
+      { ...replenish, requestId: OTHER },
+      { ...replenish, playerId: OTHER },
+      { ...replenish, amountMinor: 50_001n },
+      { kind: "grant", playerId: PLAYER, currency: "AQC", amountMinor: 50_000n },
+    ] as LedgerCommand[]) {
+      expect(digestOf(v)).not.toBe(d);
+    }
+  });
+
+  it("a committed grant's key decides which command it records", () => {
+    const record = {
+      kind: "grant" as const,
+      playerId: PLAYER,
+      currency: "AQC",
+      betId: null,
+      roundNumber: null,
+      amountMinor: 50_000n,
+    };
+    expect(commandOfRecord({ ...record, key: keyOf(replenish) })).toEqual(replenish);
+    const initial = { kind: "grant", playerId: PLAYER, currency: "AQC", amountMinor: 50_000n };
+    expect(commandOfRecord({ ...record, key: grantKey(PLAYER) })).toEqual(initial);
+    expect(commandOfRecord({ ...record, key: "grant:x" })).toEqual(initial);
   });
 });
 
@@ -148,6 +245,7 @@ describe("content digests (L-5)", () => {
   it("commandOfRecord rebuilds the command from a record, so key and digest can be re-derived", () => {
     const record = {
       kind: "stake" as const,
+      key: `stake:${BET}`,
       playerId: PLAYER,
       currency: "AQC",
       betId: BET,

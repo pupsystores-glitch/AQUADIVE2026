@@ -45,7 +45,7 @@ import {
 import {
   addPlayers,
   addRound,
-  AQC,
+  TEST_CURRENCY,
   auditedAcquire,
   commitProxy,
   ledgerDatabase,
@@ -56,6 +56,8 @@ import {
 } from "../helpers/pg-ledger";
 
 const VERSION = "0011_p8_9_holder_binding";
+/** The migration after it (P8-9 Economy): it adds a trigger 0011's self-check does not know. */
+const NEXT = "0012_p8_9_economy";
 const read = (version: string) =>
   readFileSync(join(MIGRATIONS, `${version}.sql`), "utf8").replace(/\r\n/g, "\n");
 const uncommented = (sql: string) => sql.replace(/--.*$/gm, "");
@@ -356,12 +358,17 @@ function processOf(db: TestDatabase, slot: Slot, holder: string) {
     wallet,
     /** A grant authorized under `authorityEpoch`: whatever epoch the process still believes in. */
     grant: async (playerId: string, authorityEpoch: bigint, amountMinor = 100n) =>
-      (await wallet.grant({ playerId, currency: AQC, amountMinor, authorityEpoch })) as unknown,
+      (await wallet.grant({
+        playerId,
+        currency: TEST_CURRENCY,
+        amountMinor,
+        authorityEpoch,
+      })) as unknown,
     stake: (playerId: string, roundNumber: bigint, authorityEpoch: bigint) =>
       wallet.reserveStake({
         betId: randomUUID(),
         playerId,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         stakeMinor: 10n,
         roundNumber,
         authorityEpoch,
@@ -386,10 +393,10 @@ const ledgerState = async (admin: Pool) =>
   ).rows[0] as object;
 /** A grant's statements up to its transaction row, as direct SQL (no store, no store fence). */
 const rawGrant = (playerId: string, epoch: bigint | null) => [
-  `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${playerId}', '${AQC}')`,
+  `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${playerId}', '${TEST_CURRENCY}')`,
   `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency,
                                     authority_epoch, amount_minor, entry_count)
-   VALUES ('${grantKey(playerId)}', repeat('0', 64), 'grant', '${playerId}', '${AQC}',
+   VALUES ('${grantKey(playerId)}', repeat('0', 64), 'grant', '${playerId}', '${TEST_CURRENCY}',
            ${epoch ?? "NULL"}, 100, 2)`,
 ];
 /** Waits until a backend named `applicationName` is blocked by another one. */
@@ -405,6 +412,21 @@ async function waitUntilBlocked(admin: Pool, applicationName: string): Promise<v
   }
   throw new Error(`${applicationName} never waited`);
 }
+
+/** Applies, as aquadive_migrator, the migrations up to `last`; the versions applied now. */
+async function through(db: TestDatabase, last: string): Promise<readonly string[]> {
+  const dir = mkdtempSync(join(tmpdir(), "aqd-hb-"));
+  try {
+    for (const { version } of readMigrations(MIGRATIONS)) {
+      if (version <= last)
+        copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
+    }
+    return (await migrate(db.rolePool("migrator", { max: 1 }), dir)).applied;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const BEFORE = "0010_p8_9_identity_revoke";
 
 describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and release", () => {
   let db: LedgerTestDatabase;
@@ -645,7 +667,12 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
       for (const mode of ["drop-after", "drop-before"] as const) {
         const e = await takeLease(a.data, `lost-${mode}`);
         const p = player();
-        const command = { playerId: p, currency: AQC, amountMinor: 100n, authorityEpoch: e };
+        const command = {
+          playerId: p,
+          currency: TEST_CURRENCY,
+          amountMinor: 100n,
+          authorityEpoch: e,
+        };
         const dropped = proxy.arm(mode);
         expect(await wallet.grant(command)).toEqual(UNCERTAIN);
         await dropped;
@@ -675,7 +702,8 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
     const standby = db.rolePool("appB", { max: 1 });
     const wallet = new InternalLedgerWallet(new PgLedgerStore(waiting));
     const viaStore = async (playerId: string, authorityEpoch: bigint): Promise<string> =>
-      (await wallet.grant({ playerId, currency: AQC, amountMinor: 100n, authorityEpoch })).status;
+      (await wallet.grant({ playerId, currency: TEST_CURRENCY, amountMinor: 100n, authorityEpoch }))
+        .status;
     // Direct SQL has no store check: only the trigger's own lock can wait. The statements stop at the
     // transaction row, so a grant that passes the fence is then refused at COMMIT as incomplete.
     const direct = (playerId: string, epoch: bigint) => txCode(waiting, rawGrant(playerId, epoch));
@@ -706,13 +734,18 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
     const app = processOf(db, "app", "unused");
     const epoch = await takeLease(app.data, "inflight-a");
     const playerId = player();
-    const command = { kind: "grant" as const, playerId, currency: AQC, amountMinor: 100n };
+    const command = {
+      kind: "grant" as const,
+      playerId,
+      currency: TEST_CURRENCY,
+      amountMinor: 100n,
+    };
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let appended!: () => void;
     const passed = new Promise<void>((r) => (appended = r));
     const unit = app.store.transact(async (s) => {
-      await s.lockPlayerAccount(playerId, AQC);
+      await s.lockPlayerAccount(playerId, TEST_CURRENCY);
       const r = await s.append({
         ...command,
         key: keyOf(command),
@@ -721,7 +754,7 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
         roundNumber: null,
         authorityEpoch: epoch,
         stakeMinor: null,
-        entries: grantEntries(playerId, AQC, 100n),
+        entries: grantEntries(playerId, TEST_CURRENCY, 100n),
       });
       appended();
       await gate;
@@ -846,7 +879,10 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
 
   it("0011's self-check passes on the real catalog and refuses every changed variant (AQ011; rolled back)", async () => {
     const [pre, , check] = blocks() as [string, string, string];
-    const c = await db.admin.connect();
+    // As 0011 left the catalog: 0012 extends the exact lists this check compares.
+    const own = await freshDatabase({ migrate: false });
+    await through(own, VERSION);
+    const c = await own.pool({ max: 1 }).connect();
     const verdict = async (ddl: string, block: string) => {
       await c.query("BEGIN");
       try {
@@ -896,30 +932,17 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
       }
     } finally {
       c.release();
+      await own.drop();
     }
   }, 60_000);
 });
 
 describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held lease", () => {
-  /** Applies, as aquadive_migrator, the migrations before 0011. */
-  async function through0010(db: TestDatabase): Promise<void> {
-    const dir = mkdtempSync(join(tmpdir(), "aqd-hb-"));
-    try {
-      for (const { version } of readMigrations(MIGRATIONS)) {
-        if (version < VERSION)
-          copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
-      }
-      await migrate(db.rolePool("migrator", { max: 1 }), dir);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-
   it("keeps the lease and audit rows; the unbound lease authorizes nobody; the next acquisition binds it", async () => {
     const db = await freshDatabase({ migrate: false });
     const keepers: LeaseKeeper[] = [];
     try {
-      await through0010(db);
+      await through(db, BEFORE);
       const admin = db.pool({ max: 1 });
       const old = db.rolePool("app", { max: 1 });
       // A process from before 0011 holds the lease (its statements know no login).
@@ -938,7 +961,7 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
       const [leaseBefore, auditBefore] = [await row(), await audit()];
 
       const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), MIGRATIONS);
-      expect(applied).toEqual([VERSION]);
+      expect(applied).toEqual([VERSION, NEXT]);
       expect(await row()).toEqual({ ...leaseBefore, holder_login: null });
       expect(await audit()).toEqual(auditBefore);
       const logins = "SELECT write_epoch::text AS e, db_login FROM audit_log ORDER BY id";
@@ -972,14 +995,14 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
   it("historical grants: unchanged and unattributed; they replay, conflict and reconcile next to new ones", async () => {
     const db = await freshDatabase({ migrate: false });
     try {
-      await through0010(db);
+      await through(db, BEFORE);
       const admin = db.pool({ max: 2 });
-      await admin.query("INSERT INTO ledger_currencies VALUES ($1, 2, true)", [AQC]);
+      await admin.query("INSERT INTO ledger_currencies VALUES ($1, 2, true)", [TEST_CURRENCY]);
       const [historical, fresh] = (await addPlayers(admin, 2)) as [string, string];
       const digest = digestOf({
         kind: "grant",
         playerId: historical,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         amountMinor: 100n,
       });
       const account = (owner: string) =>
@@ -990,16 +1013,15 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
         await txCode(db.rolePool("app", { max: 1 }), [
           ...rawGrant(historical, null).map((s) => s.replace("repeat('0', 64)", `'${digest}'`)),
           `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
-           VALUES (${seq}, 1, ${account("issuance")}, '${AQC}', -100),
-                  (${seq}, 2, ${account("player")}, '${AQC}', 100)`,
+           VALUES (${seq}, 1, ${account("issuance")}, '${TEST_CURRENCY}', -100),
+                  (${seq}, 2, ${account("player")}, '${TEST_CURRENCY}', 100)`,
           `UPDATE ledger_accounts SET balance_minor = 100, ledger_seq = ${seq}
             WHERE owner_kind = 'player'`,
         ]),
       ).toBe("ok");
       const before = await ledgerState(admin);
 
-      const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), MIGRATIONS);
-      expect(applied).toEqual([VERSION]);
+      expect(await through(db, VERSION)).toEqual([VERSION]);
       expect(await ledgerState(admin)).toEqual(before);
 
       const p = processOf(db, "appB", "unused");
@@ -1019,6 +1041,9 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
       );
       expect(epochs.rows).toEqual([{ e: null }, { e: e.toString() }]);
       expect(reconcile(await p.store.snapshot()).findings).toEqual([]);
+      // The reader needs the whole inventory; 0012 rewrites no transaction.
+      const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), MIGRATIONS);
+      expect(applied).toEqual([NEXT]);
       const report = await new LedgerReconciler(db.rolePool("auditor", { max: 1 })).run();
       expect([report.status, report.discrepancies]).toEqual(["consistent", []]);
     } finally {
@@ -1029,7 +1054,7 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
   it("fails closed and applies nothing on an asymmetric, linked or unexpected configuration", async () => {
     const db = await freshDatabase({ migrate: false });
     try {
-      await through0010(db);
+      await through(db, BEFORE);
       const admin = db.pool({ max: 1 });
       const columns = `SELECT count(*)::int AS n FROM pg_attribute
                         WHERE attname IN ('holder_login', 'db_login') AND NOT attisdropped

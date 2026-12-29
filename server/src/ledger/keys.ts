@@ -4,7 +4,10 @@
 // retried operation can never create a second transaction, whoever retries it (docs/09 §20.1):
 //
 //   grant:{playerId}:initial   stake:{betId}   cashout:{betId}   loss:{betId}
-//   jackpot:{betId}            void:{betId}
+//   jackpot:{betId}            void:{betId}    grant:{playerId}:replenish:{requestId}
+//
+// A replenishment is a `grant` too (economy.ts). Its request id is chosen by the client (G2-3), so
+// it is only ever an identifier: validated like every other one, and always under the player's own id.
 //
 // Loss keys are per bet, not per round (C9 G2: one round key breaks chunked settlement).
 //
@@ -56,6 +59,14 @@ export type LedgerCommand =
       readonly amountMinor: bigint;
     }
   | {
+      /** A replenishment: stored as a `grant`, under its own key. */
+      readonly kind: "replenish";
+      readonly playerId: string;
+      readonly requestId: string;
+      readonly currency: string;
+      readonly amountMinor: bigint;
+    }
+  | {
       readonly kind: "stake";
       readonly betId: string;
       readonly playerId: string;
@@ -67,12 +78,18 @@ export type LedgerCommand =
   | { readonly kind: "loss" | "void"; readonly betId: string };
 
 /** Which field of a command is malformed, or null if every field is well formed. */
-export type CommandFieldError = "player-id" | "bet-id" | "currency" | "amount" | "round-number";
+export type CommandFieldError =
+  "player-id" | "bet-id" | "request-id" | "currency" | "amount" | "round-number";
 
 export function commandFieldError(c: LedgerCommand): CommandFieldError | null {
   switch (c.kind) {
     case "grant":
       if (!isLedgerId(c.playerId)) return "player-id";
+      if (!isCurrencyCode(c.currency)) return "currency";
+      return isAmount(c.amountMinor) ? null : "amount";
+    case "replenish":
+      if (!isLedgerId(c.playerId)) return "player-id";
+      if (!isLedgerId(c.requestId)) return "request-id";
       if (!isCurrencyCode(c.currency)) return "currency";
       return isAmount(c.amountMinor) ? null : "amount";
     case "stake":
@@ -101,9 +118,29 @@ export function grantKey(playerId: string): string {
   return `grant:${playerId}:initial`;
 }
 
+/** The idempotency key of one replenishment request of a player. */
+export function replenishKey(playerId: string, requestId: string): string {
+  return `grant:${playerId}:replenish:${requestId}`;
+}
+
+/** The player and, for a replenishment, the request a grant's key names; null if it is not one. */
+export function parseGrantKey(key: string): { playerId: string; requestId: string | null } | null {
+  const [head, playerId, type, requestId, ...rest] = key.split(":");
+  if (head !== "grant" || !isLedgerId(playerId) || rest.length > 0) return null;
+  if (type === "initial" && requestId === undefined) return { playerId, requestId: null };
+  return type === "replenish" && isLedgerId(requestId) ? { playerId, requestId } : null;
+}
+
 /** The idempotency key of a well-formed command. */
 export function keyOf(c: LedgerCommand): string {
-  return c.kind === "grant" ? grantKey(c.playerId) : betKey(c.kind, c.betId);
+  switch (c.kind) {
+    case "grant":
+      return grantKey(c.playerId);
+    case "replenish":
+      return replenishKey(c.playerId, c.requestId);
+    default:
+      return betKey(c.kind, c.betId);
+  }
 }
 
 /** The canonical field list of a command, in a fixed order per kind. */
@@ -111,6 +148,8 @@ function canonicalFields(c: LedgerCommand): readonly string[] {
   switch (c.kind) {
     case "grant":
       return [c.kind, c.playerId, c.currency, c.amountMinor.toString()];
+    case "replenish":
+      return [c.kind, c.playerId, c.currency, c.amountMinor.toString(), c.requestId];
     case "stake":
       return [
         c.kind,
@@ -138,9 +177,14 @@ export function digestOf(c: LedgerCommand): string {
   return createHash("sha256").update(encoded, "utf8").digest("hex");
 }
 
-/** The command a committed or planned transaction records (for replay checks and reconciliation). */
+/**
+ * The command a committed or planned transaction records (for replay checks and reconciliation). Only
+ * the key tells a replenishment from an initial grant; a grant with any other key is read as an
+ * initial one, whose key it then does not have.
+ */
 export function commandOfRecord(tx: {
   readonly kind: TransactionKind;
+  readonly key: string;
   readonly playerId: string;
   readonly currency: string;
   readonly betId: string | null;
@@ -148,13 +192,24 @@ export function commandOfRecord(tx: {
   readonly amountMinor: bigint;
 }): LedgerCommand | null {
   switch (tx.kind) {
-    case "grant":
+    case "grant": {
+      const requestId = parseGrantKey(tx.key)?.requestId ?? null;
+      if (requestId !== null) {
+        return {
+          kind: "replenish",
+          playerId: tx.playerId,
+          requestId,
+          currency: tx.currency,
+          amountMinor: tx.amountMinor,
+        };
+      }
       return {
         kind: "grant",
         playerId: tx.playerId,
         currency: tx.currency,
         amountMinor: tx.amountMinor,
       };
+    }
     case "stake":
       if (tx.betId === null || tx.roundNumber === null) return null;
       return {

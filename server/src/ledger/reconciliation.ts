@@ -110,6 +110,7 @@ export const DISCREPANCY_CODES: readonly DiscrepancyCode[] = [
   "stake-missing",
   "terminal-duplicate",
   "terminal-stake-mismatch",
+  "replenishment-rule-violation",
   "player-balance-out-of-range",
   "bet-escrow-mismatch",
   "escrow-total-mismatch",

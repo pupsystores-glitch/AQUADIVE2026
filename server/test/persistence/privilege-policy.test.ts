@@ -126,7 +126,7 @@ describe("the policy agrees with the migrations", () => {
     expect(CODE).not.toMatch(/\b(OWNER TO|SECURITY DEFINER|WITH GRANT OPTION)\b/);
   });
 
-  it("pins the last definition of all 20 functions, by body, settings and security mode", () => {
+  it("pins the last definition of all 21 functions, by body, settings and security mode", () => {
     const last = new Map<string, string>();
     for (const m of SQL.matchAll(
       /^CREATE (?:OR REPLACE )?FUNCTION (\w+)\(([^)]*)\) RETURNS (\w+)\s+LANGUAGE (\w+)(?: SET search_path = ([\w, ]+?))? AS \$\$([\s\S]*?)\$\$;/gm,
@@ -140,15 +140,15 @@ describe("the policy agrees with the migrations", () => {
           `config=${m[5] === undefined ? "-" : `search_path=${m[5]}`} ${sha}`,
       );
     }
-    expect(last.size).toBe(20);
+    expect(last.size).toBe(21);
     const created = new Set(
       [...CODE.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION (\w+)/gm)].map((m) => m[1]),
     );
-    expect(created.size).toBe(20); // the pattern above missed none
+    expect(created.size).toBe(21); // the pattern above missed none
     expect(sorted(APP.functions)).toEqual(sorted(last.values()));
   });
 
-  it("pins all 35 triggers with table, events, level, condition, function and argument", () => {
+  it("pins all 36 triggers with table, events, level, condition, function and argument", () => {
     const order = ["INSERT", "DELETE", "UPDATE", "TRUNCATE"]; // as pg_get_triggerdef prints them
     const triggers = [
       ...CODE.matchAll(
@@ -170,17 +170,17 @@ describe("the policy agrees with the migrations", () => {
         (printed ? ` WHEN ((${printed}))` : "")
       );
     });
-    expect(triggers).toHaveLength(35);
-    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(35);
+    expect(triggers).toHaveLength(36);
+    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(36);
     expect(CODE).not.toMatch(
       /\b(DROP|DISABLE|ENABLE) (TRIGGER|FUNCTION|ROW LEVEL)|\bCREATE (RULE|POLICY)\b/,
     );
     expect(sorted(APP.triggers)).toEqual(sorted(triggers));
   });
 
-  it("names the three constraints the fence relies on, and only settings of the role bootstrap", () => {
+  it("names the three constraints the fence relies on and the ledger's key CHECK, and only settings of the role bootstrap", () => {
     const names = APP.constraints.map((c) => /\.(\w+) /.exec(c)![1]!);
-    expect(names).toHaveLength(3);
+    expect(names).toHaveLength(4);
     for (const name of names) expect(CODE).toContain(`CONSTRAINT ${name}`);
     for (const role of LOGIN_ROLES) {
       expect(APP.settings.some((s) => s.startsWith(`setting ${role} cluster `))).toBe(true);
@@ -188,12 +188,23 @@ describe("the policy agrees with the migrations", () => {
     expect(APP.settings.every((s) => /^setting \w+ cluster \w+=\w+$/.test(s))).toBe(true);
   });
 
+  it("pins the key CHECK as PostgreSQL prints migration 0012's (Stage B proves the printed form)", () => {
+    const pinned = APP.constraints.find((c) => c.includes("ledger_transactions_key_by_kind"))!;
+    const source = /CONSTRAINT ledger_transactions_key_by_kind\s+CHECK \(([\s\S]*?)\);/.exec(
+      CODE,
+    )![1]!;
+    // The same expression: only parentheses, blanks and the printed ::text casts differ.
+    const plain = (x: string) => x.replaceAll("::text", "").replace(/[()\s]/g, "");
+    expect(plain(/index=none CHECK (.*)$/.exec(pinned)![1]!)).toBe(plain(source));
+    expect(pinned.split("(").length).toBe(pinned.split(")").length);
+  });
+
   it("each slot has its own list; neither is derived from the other's rows", () => {
     const of = (role: string) =>
       APP.access
         .filter((e) => e.startsWith(`grant ${role} `))
         .map((e) => e.replace(`${role} `, ""));
-    expect(of(ROLES.app)).toHaveLength(74); // CONNECT, USAGE, 14 table, 42 column, 16 function
+    expect(of(ROLES.app)).toHaveLength(75); // CONNECT, USAGE, 14 table, 42 column, 17 function
     expect(of(ROLES.appB)).toEqual(of(ROLES.app));
     for (const r of RUNTIMES) {
       const { session, ...rest } = expectedEntries(r);

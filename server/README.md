@@ -2144,20 +2144,20 @@ O-6 stops on a critical finding, for **every** runtime of the database: both Aut
 
 - The earlier assertions are all kept. There is no retry.
 - **Limits used:** the runners use the migrator's stored limits (statement 60 s, lock 10 s). `--migrate 1` uses the shorter pool defaults (5 s and 2 s). So a second real migration that waits longer than 2 s is expected to fail with a lock timeout and apply nothing (static analysis). It can then be started again by hand.
-- **Status: type checks, ESLint and Prettier pass. NOT run on PostgreSQL.** Until it passes there, row 4b of §37.2 stays a gap.
+- **Status: type checks, ESLint and Prettier pass. NOT run on PostgreSQL.** Until it passes there, row 4b of §37.2 stays a gap. _(2026-12-29: passed on Windows with 12 migrations; §38.6.)_
 
 ### 37.7 Still open
 
 **Needed for O-9:**
 
-- Concurrent migration qualification (§37.6).
+- Concurrent migration qualification (§37.6). _(2026-12-29: passed on Windows; §38.6.)_
 - Dump and restore qualification, and O-6 on a restored database.
 - Linux qualification of the final accepted state.
 
 **Needed for final P8-9 closure as well:**
 
 - **A10:** concurrent schema changes. It needs a test strategy on a disposable database and a separately approved residual-risk decision (§32, D-A10).
-- **OD-15a** (permanent currency and its seed migration) and **OD-15b** (grant amount, top-up).
+- **OD-15a** (permanent currency and its seed migration) and **OD-15b** (grant amount, top-up). _(2026-12-29: decided and implemented; §38.)_
 - **Property tests:** whether 1,000 sequences × 100 operations meets "10^5 random operation sequences" (docs/09 §29, §54.3).
 - **Ledger performance:** p99 < 20 ms at 500 tx/s, not measured.
 - Also recorded as open in docs/09 §54.4: scheduled reconciliation with alerts and stop-new-rounds, PostgreSQL mutation testing, and final financial-integrity acceptance.
@@ -2185,3 +2185,121 @@ One private, isolated Windows cluster and disposable databases. Each step needs 
 If a step changes production source, a migration or the policy, the steps that depend on it must be repeated.
 
 **Next proposed task:** the read-only A10 test-strategy design. It needs its own authorization.
+
+## 38. AquaCoin economy: migration 0012, Checkpoint 1 (2026-12-29)
+
+**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun (§38.6).** The full regression was **not** run: it is deferred to the consolidated qualification after the remaining checkpoints. This is Windows development evidence, not Linux qualification and not production readiness. Nothing in the server calls the ledger or this economy yet. Local on top of `041d2a0`; uncommitted at the time of writing. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+**Play money only:** AQC has no real-money value. It cannot be deposited, withdrawn, converted or transferred between players.
+
+### 38.1 Owner decisions
+
+| Decision   | Content                                                                                                                                            |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **OD-15a** | The permanent currency is `AQC` (AquaCoin), exponent 2: 1 AQC = 100 minor units                                                                    |
+| **OD-15b** | Initial grant 1,000.00 AQC, once per player. Replenishment 500.00 AQC, on the player's request, below 10.00 AQC, at most once per rolling 24 hours |
+| **G2-1**   | The initial grant does **not** start the 24 hours                                                                                                  |
+| **G2-2**   | The exact initial amount of a new AQC grant is enforced by the application store **and** the database                                              |
+| **G2-3**   | The client may choose a request id, for idempotent retries only. It never decides amount, eligibility, time or account                             |
+
+### 38.2 Migration 0012
+
+`migrations/0012_p8_9_economy.sql`, SHA-256 (LF bytes) `16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0`. It adds:
+
+- the `AQC` row, with its house, escrow and issuance accounts;
+- a replacement for the key CHECK of 0006, which now also allows `grant:{player}:replenish:{request}`;
+- the trigger `ledger_transactions_grant_rules` with its function `ledger_grant_rules()`. Refusals have SQLSTATE `AQ043`;
+- three indexes: transactions by account, grants by player, audit rows by action.
+
+It adds no table and no column, and changes no table or column privilege. `EXECUTE` on the new function goes to both Authority slots and nobody else. The O-6 policy (§36.1) includes the new function, trigger and CHECK.
+
+- **Existing data:** no row is rewritten. A historical initial grant keeps its amount, key, digest and epoch, and counts as the player's initial grant whatever its amount.
+- **An existing `AQC` row** is accepted only if it is exactly the approved one. Otherwise the migration stops with `AQ010` and applies nothing.
+- **Rollout:** only while no Authority runs. **Rollback:** the verified pre-migration backup, or an approved forward migration. Neither the rollback nor an older build against a 0012 database was tested.
+
+### 38.3 Rules
+
+**Initial grant** (`AquaCoinWallet.grantInitial`): exactly 100,000 minor units, once per player for ever. Its key names neither currency nor amount.
+
+**Replenishment** (`AquaCoinWallet.replenish`): exactly 50,000 minor units, in AQC only, and only if all of these hold:
+
+1. The player has a committed initial AQC grant.
+2. No stake of the account lacks its terminal settlement.
+3. The balance is strictly below 1,000 minor units.
+4. At least 24 hours have passed since the account's latest replenishment. Exactly 24 hours is enough.
+
+The command carries no amount, currency, time or balance. A replenishment is stored as a `grant`, so the epoch fence and the holder binding of 0011 apply to it (§35).
+
+**Time** is the database's. No runtime role may supply `created_at`, and `now()` is the start of the writing transaction.
+
+**Where the rules are enforced:**
+
+| Writer                                     | Wrong initial AQC amount                                                                  | Replenishment that is not allowed           |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `AquaCoinWallet`                           | Impossible: the amount is a constant                                                      | `not-eligible`, with the reason             |
+| Generic `InternalLedgerWallet.grant()`     | Passed on; `PgLedgerStore` refuses it (`unavailable`, reason `store-rejected`), no effect | Cannot express one                          |
+| `PgLedgerStore`, called directly           | Refused before the transaction is written                                                 | Wrong amount or currency refused; then 0012 |
+| Direct SQL as a runtime role               | Refused by 0012 (`AQ043`)                                                                 | Refused by 0012 (`AQ043`)                   |
+| `MemoryLedgerStore` (**test helper only**) | **Accepted.** The oracle does not mirror this one rule (§38.7)                            | Refused                                     |
+
+### 38.4 Idempotency and concurrency
+
+- **Order inside a unit:** lock the account row, look up the key, check eligibility, take the lease fence, write. This is the order of §34.18. The database trigger locks the same row and checks the rules again.
+- **Same request id again:** `replayed`, before any eligibility check and under any later epoch. It credits once.
+- **Different request ids at the same time:** one credit; the others are `not-eligible`.
+- **Request ids are scoped to one player.** Two players may use the same id.
+- **Lost COMMIT answer:** `unavailable`, applied `unknown`. Retry with the **same** id: it credits once in total, whether or not the first attempt had committed.
+- **Against a stake:** the two are decided one after the other. A credit never follows an open bet.
+- **Stale epoch, or the other slot's login:** `stale-epoch`, nothing credited.
+- **Historical initial grant with another amount:** `grantInitial` answers `conflict` and credits nothing.
+
+### 38.5 Reconciliation
+
+`reconcile()` reports `replenishment-rule-violation` for a replenishment with a wrong amount or currency, without an earlier initial grant, with a balance that was not low, or with an open bet. **It does not check the 24 hours, nor the amount of an initial grant** (§38.7).
+
+### 38.6 Qualification history
+
+Windows, PostgreSQL 16.16, private loopback cluster, disposable databases, 2026-12-29.
+
+| Run                                                            | Passed  | Failed |
+| -------------------------------------------------------------- | ------- | ------ |
+| `pg-economy.test.ts`, original                                 | 16      | **1**  |
+| `pg-economy.test.ts`, after FIX1                               | 17      | 0      |
+| Focused: ledger, persistence and identity, 19 files            | 758     | 0      |
+| Run alone: `pg-fence-race`, `security-roles`, `holder-binding` | 192     | 0      |
+| Cluster-exclusive, 5 units                                     | 11      | 0      |
+| **Distinct cases at their latest run, 23 files**               | **978** | **0**  |
+| Isolated rerun of one exclusive unit (already counted above)   | 5       | 0      |
+
+Some of these files are unit tests that need no database. 65 of the 88 server test files were not part of this stage.
+
+**FIX1: a test defect, not a product defect.** The case "two replenishments in one transaction" raised the player's balance without writing the ledger entries behind the credit. The older guard of 0006 (`ledger_accounts_guard`) correctly refused that with `AQ030`, so the 0012 rule under test was never reached. FIX1 changed only `test/ledger/pg-economy.test.ts`: the case now writes a complete credit, stake and loss. The three expected refusals are unchanged, and it also checks that the valid sequence is accepted. Migration 0012 and the product source did not change.
+
+**Isolation incident.** Two sessions shared the cluster. While the role-drift unit ran, which must run alone, the other session opened two superuser connections that only read. **The isolation rule was broken.** Nothing suggests that the result was affected, but that run is not used as isolated evidence. The unit was repeated alone on the same source: 5 of 5 passed, the server log shows no other client during the unit, and roles, memberships and settings were the same before and after. The original evidence is unchanged.
+
+**Concurrent migration (§37.6).** `lease.test.ts` was part of the focused set. Its corrected case, four `aquadive_migrator` sessions competing for 12 migrations, passed on PostgreSQL for the first time.
+
+**Evidence** (outside the repository, under `%LOCALAPPDATA%\AQUADIVE-PGQ\p8-9b\evidence`):
+
+| Folder                    | Files | SHA-256 of `SHA256SUMS`                                            |
+| ------------------------- | ----- | ------------------------------------------------------------------ |
+| `p89-economy-stage-b`     | 124   | `f8ef2e778b6ce57e503539d4e811c4d1987647f024db0acc93056c70b448cae5` |
+| `p89-economy-stage-b-iso` | 21    | `3f075ff4a3644380f88147f1f87e02604da73291af54fdb61942927d19466d63` |
+
+### 38.7 Limitations and deferred work
+
+**Known limitations:**
+
+- **Test oracle:** `MemoryLedgerStore` accepts any initial AQC amount, because older tests grant arbitrary ones. A correction in the helper needs changes in six test files, three of them outside this checkpoint. No product path is affected.
+- **Clock:** if the database clock jumps forward, a replenishment can be allowed early. If it steps back, replenishment is refused for longer.
+- **Guests:** the limits are per account. A new guest gets a new initial grant. Limiting guest creation belongs to P8-10.
+- **Open-bet check (static analysis, not measured):** its cost grows with all bets the account ever placed, and the store runs it for refused requests too, while it holds the account lock. This must be bounded before activation.
+
+**Deferred:**
+
+- The 24-hour rule in reconciliation: Checkpoint 2. The recorded `created_at` is sufficient, and the auditor may already read it.
+- Scheduled reconciliation with a fail-closed signal that stops new rounds: Checkpoint 2, not implemented.
+- Concurrent schema changes (A10), migration timeouts, ledger performance and mutation testing: Checkpoint 3.
+- Full regression, then Linux qualification: the consolidated qualification.
+
+**Unverified:** Linux; behaviour with long account histories; rollback of 0012; an older build against a 0012 database.

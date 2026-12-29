@@ -49,6 +49,7 @@
 // units, so payout precision (OD-7), limits (OD-12), jackpot timing (OD-20) and the multiplier
 // contract (§18.5) stay in P8-10.
 
+import type { ReplenishmentRefusal } from "../ledger/economy";
 import type { CommandFieldError } from "../ledger/keys";
 import type { LedgerTransaction, PlayerBalance, TerminalKind, WinKind } from "../ledger/types";
 
@@ -58,7 +59,7 @@ export type InvalidCommandReason = CommandFieldError | "epoch" | "kind" | "payou
 export interface GrantCommand {
   readonly playerId: string;
   readonly currency: string;
-  /** Required: there is no default grant amount (OD-15b undecided). */
+  /** Required. A new AQC grant must be exactly the initial one: the store refuses any other. */
   readonly amountMinor: bigint;
   /** The epoch the command was authorized under (see the file comment). Required, never defaulted. */
   readonly authorityEpoch: bigint;
@@ -146,7 +147,10 @@ export type BalanceOutcome =
   { readonly status: "ok"; readonly balance: PlayerBalance } | Invalid | Unavailable;
 
 export interface WalletPort {
-  /** Credits a player's one initial grant (key grant:{playerId}:initial). Nothing calls it (L-8). */
+  /**
+   * Credits a player's one initial grant (key grant:{playerId}:initial) in any ledger currency: the
+   * mechanism. AquaCoin goes through EconomyPort.grantInitial(). Nothing calls it (L-8).
+   */
   grant(command: GrantCommand): Promise<GrantOutcome>;
   /** Moves the stake from the player to escrow (key stake:{betId}). */
   reserveStake(command: ReserveStakeCommand): Promise<ReserveStakeOutcome>;
@@ -158,4 +162,48 @@ export interface WalletPort {
   voidBet(command: VoidBetCommand): Promise<SettleOutcome>;
   /** The player's balance and ledgerSeq; 0 and 0 if the player has no account yet. */
   balance(playerId: string, currency: string): Promise<BalanceOutcome>;
+}
+
+// The AquaCoin economy (economy.ts; OD-15b, G2-1 … G2-3). Its commands carry no amount, currency,
+// time or balance: those are the server's constants and the store's facts.
+
+export interface InitialGrantCommand {
+  readonly playerId: string;
+  readonly authorityEpoch: bigint;
+}
+
+export interface ReplenishCommand {
+  /** The AUTHENTICATED session's player: never taken from the request itself. */
+  readonly playerId: string;
+  /**
+   * The client's id of this request (a canonical lowercase UUID). It makes a retry recognizable and
+   * grants nothing: it is looked up under `playerId` only, and a new one is judged like any other.
+   */
+  readonly requestId: string;
+  readonly authorityEpoch: bigint;
+}
+
+/** The account may not be replenished now: no effect. */
+export interface NotEligible {
+  readonly status: "not-eligible";
+  readonly reason: ReplenishmentRefusal;
+  /** For `cooldown`: the time left by the store's clock, in ms; null for any other reason. */
+  readonly retryAfterMs: bigint | null;
+  readonly balance: PlayerBalance;
+}
+
+export type ReplenishOutcome = Common | NotEligible | StaleEpoch;
+
+export interface EconomyPort {
+  /**
+   * Credits the player's initial AquaCoin, once for ever. `conflict`: the player already has an
+   * initial grant with other content (a historical one); it stands, and nothing is credited.
+   */
+  grantInitial(command: InitialGrantCommand): Promise<GrantOutcome>;
+  /**
+   * Credits one replenishment if the account may have one now. A request already committed answers
+   * `replayed`, before any eligibility check and under any epoch: after `unavailable` with applied
+   * "unknown", retry with the SAME request id.
+   */
+  replenish(command: ReplenishCommand): Promise<ReplenishOutcome>;
 }

@@ -2,9 +2,10 @@
 // that loses the answer to a COMMIT.
 //
 // Every fixture writes ONLY into a disposable database made by freshDatabase() (test/helpers/pg.ts,
-// AQUADIVE_PG_TEST_URL: a loopback test cluster) and dropped by the test. Owner decision D-1
-// (option B): the currency `AQC` (minor exponent 2, play money) exists ONLY here, inserted by the
-// fixture; migration 0006 seeds no currency.
+// AQUADIVE_PG_TEST_URL: a loopback test cluster) and dropped by the test. The currency
+// `XTS` (ISO 4217's code for tests; exponent 2, play money) exists ONLY here, inserted by the fixture:
+// migration 0012 limits the grants of the permanent currency AQC, and most ledger tests need other
+// amounts. The rules of AQC are tested in ledger/pg-economy.test.ts.
 //
 // The proxy forwards bytes between the driver and the server unchanged. Armed, it acts on the
 // NEXT simple-protocol `COMMIT` a client sends (the store sends COMMIT alone, as a simple query):
@@ -20,7 +21,7 @@ import type { ClientBase, Pool, PoolClient } from "pg";
 import { ROLES } from "../../src/persistence/roles";
 import { freshDatabase, type TestDatabase } from "./pg";
 
-export const AQC = "AQC";
+export const TEST_CURRENCY = "XTS";
 export const GAME = "aquadive";
 
 export interface LedgerTestDatabase extends TestDatabase {
@@ -28,13 +29,13 @@ export interface LedgerTestDatabase extends TestDatabase {
   readonly admin: Pool;
 }
 
-/** A fresh, migrated, disposable database with the test-only currency AQC. */
+/** A fresh, migrated, disposable database with the test-only currency. */
 export async function ledgerDatabase(): Promise<LedgerTestDatabase> {
   const db = await freshDatabase();
   const admin = db.pool({ max: 4 });
   await admin.query(
     "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ($1, 2, true)",
-    [AQC],
+    [TEST_CURRENCY],
   );
   return Object.assign(db, { admin });
 }

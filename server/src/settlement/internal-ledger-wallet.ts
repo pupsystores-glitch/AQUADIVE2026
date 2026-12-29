@@ -23,6 +23,12 @@
 // PostgreSQL row locks, constraints and isolation give the same guarantees; that is P8-9b.
 
 import {
+  AQC,
+  INITIAL_GRANT_MINOR,
+  REPLENISHMENT_MINOR,
+  replenishmentRefusal,
+} from "../ledger/economy";
+import {
   betKey,
   commandFieldError,
   digestOf,
@@ -42,7 +48,12 @@ import {
   winEntries,
   winRuleError,
 } from "../ledger/posting";
-import { LedgerStoreError, type LedgerScope, type LedgerStore } from "../ledger/store";
+import {
+  type EconomyStore,
+  LedgerStoreError,
+  type LedgerScope,
+  type LedgerStore,
+} from "../ledger/store";
 import {
   isTerminalKind,
   type Entry,
@@ -56,11 +67,15 @@ import type {
   BalanceOutcome,
   Committed,
   Conflict,
+  EconomyPort,
   GrantCommand,
   GrantOutcome,
+  InitialGrantCommand,
   Invalid,
   InvalidCommandReason,
   Replayed,
+  ReplenishCommand,
+  ReplenishOutcome,
   ReserveStakeCommand,
   ReserveStakeOutcome,
   SettleLossCommand,
@@ -232,7 +247,9 @@ export class InternalLedgerWallet implements WalletPort {
     command: LedgerCommand,
     { playerId, currency, authorityEpoch }: SettleLossCommand,
   ): Promise<SettleOutcome> {
-    if (command.kind === "grant" || command.kind === "stake") return invalid("kind");
+    if (command.kind === "grant" || command.kind === "replenish" || command.kind === "stake") {
+      return invalid("kind");
+    }
     const bad = commandFieldError(command);
     if (bad !== null) return invalid(bad);
     if (!isLedgerId(playerId)) return invalid("player-id");
@@ -301,6 +318,72 @@ export class InternalLedgerWallet implements WalletPort {
   private async run<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T | Unavailable> {
     try {
       return await this.store.transact(work);
+    } catch (error) {
+      return unavailableFrom(error);
+    }
+  }
+}
+
+/** The wallet with the AquaCoin economy, over a store that knows it. NOT WIRED either. */
+export class AquaCoinWallet extends InternalLedgerWallet implements EconomyPort {
+  constructor(private readonly economy: EconomyStore) {
+    super(economy);
+  }
+
+  grantInitial({ playerId, authorityEpoch }: InitialGrantCommand): Promise<GrantOutcome> {
+    return this.grant({
+      playerId,
+      currency: AQC,
+      amountMinor: INITIAL_GRANT_MINOR,
+      authorityEpoch,
+    });
+  }
+
+  async replenish(c: ReplenishCommand): Promise<ReplenishOutcome> {
+    // Only these three are read, once: whatever else a request carried has no effect.
+    const { playerId, requestId, authorityEpoch } = c;
+    const amountMinor = REPLENISHMENT_MINOR;
+    const command: LedgerCommand = {
+      kind: "replenish",
+      playerId,
+      requestId,
+      currency: AQC,
+      amountMinor,
+    };
+    const bad = commandFieldError(command);
+    if (bad !== null) return invalid(bad);
+    if (!isAuthorityEpoch(authorityEpoch)) return invalid("epoch");
+    const key = keyOf(command);
+    const digest = digestOf(command);
+    try {
+      return await this.economy.transact<ReplenishOutcome>(async (scope) => {
+        const account = await scope.lockPlayerAccount(playerId, AQC);
+        const prior = await scope.findByKey(key);
+        if (prior !== null) return replayOrConflict(prior, digest);
+        const state = await scope.replenishmentState();
+        const reason = replenishmentRefusal(account?.balanceMinor ?? 0n, state);
+        if (reason !== null) {
+          return {
+            status: "not-eligible",
+            reason,
+            retryAfterMs: reason === "cooldown" ? state.cooldownMs : null,
+            balance: account === null ? emptyBalance(AQC) : toBalance(account),
+          };
+        }
+        return append(scope, {
+          kind: "grant",
+          key,
+          digest,
+          playerId,
+          currency: AQC,
+          betId: null,
+          roundNumber: null,
+          authorityEpoch,
+          amountMinor,
+          stakeMinor: null,
+          entries: grantEntries(playerId, AQC, amountMinor),
+        });
+      });
     } catch (error) {
       return unavailableFrom(error);
     }

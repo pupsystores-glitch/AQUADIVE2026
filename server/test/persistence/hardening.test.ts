@@ -36,7 +36,7 @@ import {
   sleep,
   type TestDatabase,
 } from "../helpers/pg";
-import { addPlayers, AQC, ledgerDatabase, takeLease } from "../helpers/pg-ledger";
+import { addPlayers, TEST_CURRENCY, ledgerDatabase, takeLease } from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -664,7 +664,7 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
     const store = new PgLedgerStore(runtime);
     const granted = await new InternalLedgerWallet(store).grant({
       playerId: player!,
-      currency: AQC,
+      currency: TEST_CURRENCY,
       amountMinor: 500n,
       authorityEpoch,
     });
@@ -684,13 +684,13 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
     for (const [constraint, sql] of [
       [
         "ledger_accounts_player_id_fkey",
-        `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${unknown}', '${AQC}')`,
+        `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${unknown}', '${TEST_CURRENCY}')`,
       ],
       [
         "ledger_transactions_player_id_fkey",
         `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency,
                                           authority_epoch, amount_minor, entry_count)
-         VALUES ('grant:${unknown}:initial', repeat('0', 64), 'grant', '${unknown}', '${AQC}',
+         VALUES ('grant:${unknown}:initial', repeat('0', 64), 'grant', '${unknown}', '${TEST_CURRENCY}',
                  ${authorityEpoch}, 500, 2)`,
       ],
     ] as const) {

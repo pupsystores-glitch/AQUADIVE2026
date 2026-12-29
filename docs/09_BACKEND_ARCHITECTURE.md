@@ -3167,14 +3167,14 @@ D-O6 (§55.3) required a periodic, fail-closed drift detection before any networ
 
 ### 60.4 Concurrent migration evidence
 
-The existing concurrent-migration test used **superuser** runners, so it never proved the behaviour under the migrator's real privileges. It now runs four `aquadive_migrator` sessions that are first seen waiting for the migration lock together. It checks that one runner applies everything once, with the expected inventory, checksums and final catalog state. **Static checks pass; PostgreSQL qualification is pending.**
+The existing concurrent-migration test used **superuser** runners, so it never proved the behaviour under the migrator's real privileges. It now runs four `aquadive_migrator` sessions that are first seen waiting for the migration lock together. It checks that one runner applies everything once, with the expected inventory, checksums and final catalog state. **Static checks pass; PostgreSQL qualification is pending.** _(2026-12-29: passed on Windows with 12 migrations; §61.3.)_
 
 ### 60.5 Open obligations
 
 - **For O-9:** concurrent migration qualification; dump and restore; O-6 on a restored database; Linux qualification.
 - **For final P8-9 closure as well:**
   - A10: its test strategy and residual-risk decision (D-A10);
-  - OD-15a and OD-15b;
+  - OD-15a and OD-15b; _(2026-12-29: decided; §61.1.)_
   - the property-sequence interpretation (§54.3);
   - the unmeasured ledger performance target (§29);
   - scheduled reconciliation, PostgreSQL mutation testing and final financial-integrity acceptance (§54.4);
@@ -3182,5 +3182,41 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Before deployment or network activation:** `pg_hba.conf` (J-5); the decisions required by J-2, J-3, J-4 and HB-6; pre-0011 compatibility; the safeguards of `server/README.md` §37.5. HB-7 and HB-8 stay deferred.
 - **For P8-10:** synchronous ledger admission and separate DRAIN rules (§59.5).
 - **Next proposed task:** the read-only A10 test-strategy design; it needs its own authorization.
+
+## 61. P8-9 AquaCoin economy (migration 0012, Checkpoint 1, 2026-12-29)
+
+**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun.** The full regression was not run; it is deferred to the consolidated qualification. Not Linux qualification and not production readiness; the ledger is still not wired. Local on top of `041d2a0`; uncommitted at the time of writing. Rules, results and evidence: `server/README.md` §38. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 61.1 Decision register
+
+- **OD-15a — DECIDED:** permanent play-money currency `AQC` (AquaCoin), exponent 2. This settles the currency part of OD-15 (§31).
+- **OD-15b — DECIDED:** initial grant 1,000.00 AQC, once per player. Replenishment 500.00 AQC on explicit request, with a balance strictly below 10.00 AQC and no unresolved bet, at most once per rolling 24 hours.
+- **G2-1 — APPROVED:** the initial grant does not start the 24 hours.
+- **G2-2 — APPROVED:** the exact initial amount of a new AQC grant is enforced in the application store and in the database.
+- **G2-3 — APPROVED:** a client request id serves idempotent retries only. It has no authority over amount, eligibility, time or account.
+
+### 61.2 Architecture
+
+- **A replenishment is a `grant`** with its own key, `grant:{player}:replenish:{request}`. The epoch fence and holder binding of 0011 apply to it unchanged.
+- **Two layers, the same rules:** the application decides under the account lock; a trigger of migration 0012 decides again for every writer (`AQ043`).
+- **Lock order** is unchanged: account, then lease (§57.9).
+- **Time** comes from the database only. No runtime role can supply it.
+- **Migration 0012,** SHA-256 `16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0`, adds no table, no column and no table or column privilege, and rewrites no existing row. The O-6 policy covers its function, trigger and key CHECK.
+
+### 61.3 Qualification (Windows development evidence only)
+
+- **978 distinct cases in 23 files passed at their latest run.** The first economy run had 1 failure in 17.
+- **FIX1** corrected that one test. It changed a balance without ledger entries, so an older guard (`AQ030`) refused it before the new rule was reached. No product source or migration changed.
+- **Tested:** exact amounts; the 24-hour boundary to the microsecond; 8 simultaneous requests with one id and with different ids; replenishment against stakes; a COMMIT lost before and after the server; stale epoch and wrong login; direct SQL; the upgrade from 0011 with historical grants.
+- **Isolation incident:** a second session read from the cluster during the role-drift unit, which must run alone. The unit was repeated in isolation and passed 5 of 5. Both evidence sets are kept.
+- **Concurrent migration as the migrator (§60.4)** ran for the first time as part of this stage and passed, with 12 migrations.
+
+### 61.4 Open obligations
+
+- **Limitations:** a forward jump of the database clock can allow an early replenishment; the limits are per account, so guest creation must be limited in P8-10; the in-memory test oracle does not enforce the initial amount.
+- **Before activation:** bound the cost of the open-bet check, which grows with the account's history (static analysis, not measured).
+- **Checkpoint 2 — NOT IMPLEMENTED:** scheduled reconciliation (§23.3), independent verification of the 24 hours, and a tested fail-closed signal that stops new rounds. Connecting that signal to live play is a P8-10 entry gate. The timing, overdue and recovery policy (R-1, R-2, R-3) is undecided.
+- **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing.
+- **After the checkpoints:** the full regression, then Linux qualification. The remaining items of §60.5 stay open.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

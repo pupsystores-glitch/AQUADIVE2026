@@ -38,7 +38,8 @@ const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
  * Security & Roles Stage A's (aquadive_identity and aquadive_auditor, grants only); 0010 is
  * P8-9's revocation of the runtime role's 0005 identity privileges; 0011 is P8-9 Holder-Binding
  * Stage A's and A.1's (the lease bound to the holder's login, grants fenced by epoch; its content:
- * persistence/holder-binding.test.ts).
+ * persistence/holder-binding.test.ts); 0012 is P8-9 Economy Stage A's (the currency AQC, the
+ * replenishment keys and the grant rules; its numbers: ledger/economy.test.ts).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -52,6 +53,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0009_p8_9_security_roles": "25c7455c6436d9b587107d1697d407c5d0fa1a3828f3eef243f9b41855111736",
   "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
   "0011_p8_9_holder_binding": "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
+  "0012_p8_9_economy": "16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0",
 };
 
 const walk = (dir: string): string[] =>
@@ -81,6 +83,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
 
   it("holds exactly the allow-listed modules", () => {
     expect(ledgerFiles.map((f) => relative(LEDGER_DIR, f)).sort()).toEqual([
+      "economy.ts",
       "keys.ts",
       "money.ts",
       "posting.ts",
@@ -156,7 +159,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       }
       const source = readFileSync(file, "utf8");
       expect(source, rel(file)).not.toMatch(
-        /InternalLedgerWallet|WalletPort|LedgerStore|memory-ledger-store/,
+        /InternalLedgerWallet|AquaCoinWallet|WalletPort|EconomyPort|LedgerStore|EconomyStore|memory-ledger-store/,
       );
     }
   });
@@ -167,7 +170,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       // P8-9b Stage A: the only storage implementation in production code is the PostgreSQL
       // adapter; memory is never ledger storage (FI-9).
       if (file !== LEDGER_ADAPTER) {
-        expect(codeOf(file), rel(file)).not.toMatch(/implements\s+LedgerStore\b/);
+        expect(codeOf(file), rel(file)).not.toMatch(/implements\s+(Ledger|Economy)Store\b/);
       }
     }
     expect(codeOf(LEDGER_ADAPTER)).toMatch(/class PgLedgerStore implements LedgerStore\b/);
@@ -255,7 +258,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0011 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0010 unchanged", () => {
+  it("migration inventory: 0012 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0011 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -271,6 +274,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0009_p8_9_security_roles.sql",
       "0010_p8_9_identity_revoke.sql",
       "0011_p8_9_holder_binding.sql",
+      "0012_p8_9_economy.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(

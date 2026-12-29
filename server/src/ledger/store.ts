@@ -25,6 +25,8 @@
 //     refused with `stale-epoch` (SQLSTATE AQ001: P8-7 fence_epoch(), 0011 grant_holder_fence())
 //     and nothing is applied; one without an epoch is `rejected`. The store compares the plan's
 //     epoch only: it never substitutes the current one;
+//   - a grant breaks no rule of the economy (economy.ts; migration 0012, AQ043): a new initial AQC
+//     grant has its exact amount, and a replenishment is of an account that may have one now;
 //   - committed transactions and entries are append-only (P8-7 append_only(), AQ002);
 //   - `seq` strictly increases in commit order for every player account it touches.
 //
@@ -37,6 +39,7 @@
 //                  rejected, and its next attempt finds the committed key (a conflict);
 //   indeterminate  COMMIT was sent and no answer arrived: the unit may or may not have committed.
 
+import type { ReplenishmentState } from "./economy";
 import type { LedgerTransaction, PlayerAccountState, PostingPlan } from "./types";
 
 export type LedgerStoreFailure = "unavailable" | "rejected" | "indeterminate";
@@ -83,4 +86,17 @@ export interface LedgerStore {
   transact<T>(work: (scope: LedgerScope) => Promise<T>): Promise<T>;
   /** The player's projected account, or null if it has none (a read; locks nothing). */
   playerAccount(playerId: string, currency: string): Promise<PlayerAccountState | null>;
+}
+
+/** A unit that can also decide a replenishment. */
+export interface EconomyScope extends LedgerScope {
+  /**
+   * What decides whether the LOCKED account may be replenished, by the store's own clock (a client's
+   * or the server process's time is never used). Its balance is lockPlayerAccount()'s.
+   */
+  replenishmentState(): Promise<ReplenishmentState>;
+}
+
+export interface EconomyStore extends LedgerStore {
+  transact<T>(work: (scope: EconomyScope) => Promise<T>): Promise<T>;
 }

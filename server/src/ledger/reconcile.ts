@@ -11,16 +11,21 @@
 // posting (too few legs, zero or unrepresentable amounts, entry/account currency mismatch, two legs
 // on one account, a non-zero sum in any currency); entries that differ from the posting rule for
 // the kind; a terminal settlement without an earlier stake, a second terminal settlement, or one
-// whose player, currency, stake or round differs from its stake.
+// whose player, currency, stake or round differs from its stake; a replenishment the economy does not
+// allow (economy.ts): another currency or amount, no earlier initial grant, a balance that was not
+// low, or an open bet. Its 24 hours are NOT re-checked here: a transaction carries no time (the
+// database enforces them, migration 0012). A historical initial grant may have any amount.
 // And over the whole history: a player balance that was ever negative or above MAX_MINOR; a bet
 // whose escrow does not net to its stake while open or to zero once settled; an escrow balance
 // that is not the sum of the open stakes; a non-zero total in any currency; a projected player
 // balance or ledgerSeq that differs from the one derived from the entries; a player account with
 // entries but no projection, or projected twice.
 
+import { isGrantAmountAllowed, replenishmentRefusal } from "./economy";
 import {
   commandOfRecord,
   digestOf,
+  grantKey,
   isAuthorityEpoch,
   isLedgerId,
   isRoundNumber,
@@ -55,6 +60,7 @@ export type FindingCode =
   | "stake-missing"
   | "terminal-duplicate"
   | "terminal-stake-mismatch"
+  | "replenishment-rule-violation"
   | "player-balance-out-of-range"
   | "bet-escrow-mismatch"
   | "escrow-total-mismatch"
@@ -134,6 +140,10 @@ export function reconcile(
   const currencyTotals = new Map<string, bigint>();
   const lastSeq = new Map<string, bigint>();
   const bets = new Map<string, BetTrack>();
+  /** Per player account: its stakes without a settlement so far. */
+  const unresolved = new Map<string, number>();
+  const accountOf = (t: LedgerTransaction) =>
+    accountKey({ owner: "player", playerId: t.playerId, currency: t.currency });
   let previousSeq = 0n;
 
   for (const tx of snapshot.transactions) {
@@ -164,8 +174,28 @@ export function reconcile(
         add("posting-rule-mismatch", `${tx.key}: entries differ from the ${tx.kind} rule`, seq);
       }
 
+      // seq follows commit order per player account, so what precedes this transaction here is what
+      // the account was when it was decided.
+      if (command?.kind === "replenish") {
+        const account = accountOf(tx);
+        const refusal = replenishmentRefusal(balances.get(account) ?? 0n, {
+          initialGrant: keys.has(grantKey(tx.playerId)),
+          unresolvedBet: (unresolved.get(account) ?? 0) > 0,
+          cooldownMs: 0n,
+        });
+        if (
+          refusal !== null ||
+          !isGrantAmountAllowed("replenishment", tx.currency, tx.amountMinor)
+        ) {
+          add("replenishment-rule-violation", `${tx.key}: ${refusal ?? "amount"}`, seq);
+        }
+      }
+
       if (tx.kind === "stake") {
-        if (!bets.has(tx.betId!)) bets.set(tx.betId!, { stake: tx, terminal: null, escrow: 0n });
+        if (!bets.has(tx.betId!)) {
+          bets.set(tx.betId!, { stake: tx, terminal: null, escrow: 0n });
+          unresolved.set(accountOf(tx), (unresolved.get(accountOf(tx)) ?? 0) + 1);
+        }
       } else if (isTerminalKind(tx.kind)) {
         const bet = bets.get(tx.betId!);
         if (bet === undefined) {
@@ -175,6 +205,8 @@ export function reconcile(
             add("terminal-duplicate", `${tx.key}: bet already settled by ${bet.terminal.key}`, seq);
           } else {
             bet.terminal = tx;
+            const account = accountOf(bet.stake);
+            unresolved.set(account, (unresolved.get(account) ?? 0) - 1);
           }
           const s = bet.stake;
           if (

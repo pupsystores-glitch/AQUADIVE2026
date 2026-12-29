@@ -30,7 +30,7 @@ import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-walle
 import {
   addPlayers,
   addRound,
-  AQC,
+  TEST_CURRENCY,
   ledgerDatabase,
   setLease,
   type LedgerTestDatabase,
@@ -65,7 +65,14 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
     if (r.status !== "ok") throw new Error(`seed: ${r.status}`);
   };
   const one = async (playerId: string, i: number) => {
-    ok(await wallet.grant({ playerId, currency: AQC, amountMinor: 10_000n, authorityEpoch: 1n }));
+    ok(
+      await wallet.grant({
+        playerId,
+        currency: TEST_CURRENCY,
+        amountMinor: 10_000n,
+        authorityEpoch: 1n,
+      }),
+    );
     const a = randomUUID();
     const b = randomUUID();
     const stakeA = BigInt(100 + i);
@@ -73,7 +80,7 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
       await wallet.reserveStake({
         betId: a,
         playerId,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         stakeMinor: stakeA,
         roundNumber: rounds[0],
         authorityEpoch: 1n,
@@ -85,7 +92,7 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
           await wallet.settleWin({
             betId: a,
             playerId,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             kind: "cashout",
             payoutMinor: stakeA * 2n,
             authorityEpoch: 1n,
@@ -93,17 +100,26 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
         );
         break;
       case 1:
-        ok(await wallet.settleLoss({ betId: a, playerId, currency: AQC, authorityEpoch: 1n }));
+        ok(
+          await wallet.settleLoss({
+            betId: a,
+            playerId,
+            currency: TEST_CURRENCY,
+            authorityEpoch: 1n,
+          }),
+        );
         break;
       case 2:
-        ok(await wallet.voidBet({ betId: a, playerId, currency: AQC, authorityEpoch: 1n }));
+        ok(
+          await wallet.voidBet({ betId: a, playerId, currency: TEST_CURRENCY, authorityEpoch: 1n }),
+        );
         break;
       default:
         ok(
           await wallet.settleWin({
             betId: a,
             playerId,
-            currency: AQC,
+            currency: TEST_CURRENCY,
             kind: "jackpot",
             payoutMinor: stakeA,
             authorityEpoch: 1n,
@@ -114,14 +130,22 @@ async function seed(db: LedgerTestDatabase, n: number): Promise<Seeded> {
       await wallet.reserveStake({
         betId: b,
         playerId,
-        currency: AQC,
+        currency: TEST_CURRENCY,
         stakeMinor: 50n,
         roundNumber: rounds[1],
         authorityEpoch: 1n,
       }),
     );
     if (i % 3 === 0) open.push({ betId: b, playerId });
-    else ok(await wallet.settleLoss({ betId: b, playerId, currency: AQC, authorityEpoch: 1n }));
+    else
+      ok(
+        await wallet.settleLoss({
+          betId: b,
+          playerId,
+          currency: TEST_CURRENCY,
+          authorityEpoch: 1n,
+        }),
+      );
   };
   for (let i = 0; i < n; i += 8) {
     await Promise.all(players.slice(i, i + 8).map((p, j) => one(p, i + j)));
@@ -225,7 +249,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
     expectComplete(r);
     expect(r.evidence.role).toBe("aquadive_auditor");
     expect(r.counted).toMatchObject({
-      currencies: 1n,
+      currencies: 2n, // the fixture's and AQC (migration 0012)
       accounts: before.accounts,
       transactions: before.tx,
       entries: before.entries,
@@ -285,7 +309,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
     const before = await counts(admin);
     const [player] = await addPlayers(admin, 1);
     const writes = [
-      ["INSERT INTO ledger_accounts (player_id, currency) VALUES ($1::uuid, 'AQC')", [player]],
+      ["INSERT INTO ledger_accounts (player_id, currency) VALUES ($1::uuid, 'XTS')", [player]],
       ["UPDATE ledger_accounts SET balance_minor = balance_minor WHERE owner_kind = 'player'", []],
       [
         "INSERT INTO ledger_currencies (code, minor_exponent, is_play_money) VALUES ('AQZ', 2, true)",
@@ -370,7 +394,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
           (
             await seeded.wallet.grant({
               playerId: p!,
-              currency: AQC,
+              currency: TEST_CURRENCY,
               amountMinor: 900n,
               authorityEpoch: 1n,
             })
@@ -381,7 +405,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
             await seeded.wallet.reserveStake({
               betId: bet,
               playerId: p!,
-              currency: AQC,
+              currency: TEST_CURRENCY,
               stakeMinor: 90n,
               roundNumber: seeded.rounds[1],
               authorityEpoch: 1n,
@@ -393,7 +417,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
             await seeded.wallet.settleLoss({
               betId: bet,
               playerId: p!,
-              currency: AQC,
+              currency: TEST_CURRENCY,
               authorityEpoch: 1n,
             })
           ).status,
@@ -403,7 +427,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
           (
             await seeded.wallet.voidBet({
               ...seeded.open.pop()!,
-              currency: AQC,
+              currency: TEST_CURRENCY,
               authorityEpoch: 1n,
             })
           ).status,
@@ -433,7 +457,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
         if (stop) break;
         const r = await seeded.wallet.grant({
           playerId: p,
-          currency: AQC,
+          currency: TEST_CURRENCY,
           amountMinor: 5n,
           authorityEpoch: 1n,
         });
@@ -792,7 +816,7 @@ const PLAYER_ACCOUNT =
   "(SELECT id FROM ledger_accounts WHERE owner_kind = 'player' ORDER BY id LIMIT 1)";
 const FIRST = (kind: string) =>
   `(SELECT seq FROM ledger_transactions WHERE kind = '${kind}' ORDER BY seq LIMIT 1)`;
-const SYSTEM = (owner: string, currency = "AQC") =>
+const SYSTEM = (owner: string, currency = TEST_CURRENCY) =>
   `(SELECT id FROM ledger_accounts WHERE owner_kind = '${owner}' AND currency = '${currency}')`;
 
 describeCorruption(
@@ -822,7 +846,7 @@ describeCorruption(
         [
           `DELETE FROM ledger_entries WHERE tx_seq = ${FIRST("cashout")} AND leg = 2`,
           `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
-         VALUES (${FIRST("loss")}, 3, ${SYSTEM("issuance")}, 'AQC', 5)`,
+         VALUES (${FIRST("loss")}, 3, ${SYSTEM("issuance")}, 'XTS', 5)`,
         ],
         ["entry-count-mismatch", "leg-numbering-invalid", "posting-invalid", "currency-unbalanced"],
       );
