@@ -7,6 +7,10 @@
 // is resolved by the caller retrying the same business command (its key decides, README §26), never
 // by an inference drawn from a snapshot here.
 //
+// With a `continuation` the dataset is one PART of the ledger, the transactions after a position whose
+// history was examined before (verification.ts): its accounts are only those its entries name, and the
+// projected balances are not compared here.
+//
 // It adds to the P8-9a reconcile() (reused unchanged, once per currency) what only the stored rows
 // show: committed transaction completeness (exactly `entry_count` legs numbered 1..entry_count);
 // entries that are orphaned, duplicated, on an unknown account or in another currency; player legs
@@ -33,7 +37,7 @@
 
 import { isAuthorityEpoch, isLedgerId, MAX_INT64 } from "./keys";
 import { isCurrencyCode } from "./money";
-import { reconcile, type FindingCode } from "./reconcile";
+import { reconcile, type EarlierFacts, type FindingCode, type LedgerCarry } from "./reconcile";
 import type {
   AccountRef,
   Entry,
@@ -70,7 +74,11 @@ export type DatasetFindingCode =
   | "authority-lease-invalid"
   | "epoch-above-lease"
   | "epoch-below-round"
-  | "epoch-regression";
+  | "epoch-regression"
+  // verification.ts:
+  | "projection-total-mismatch"
+  | "cursor-ledger-mismatch"
+  | "history-chain-mismatch";
 
 export type DiscrepancyCode = FindingCode | DatasetFindingCode;
 
@@ -111,6 +119,7 @@ export const DISCREPANCY_CODES: readonly DiscrepancyCode[] = [
   "terminal-duplicate",
   "terminal-stake-mismatch",
   "replenishment-rule-violation",
+  "initial-grant-violation",
   "player-balance-out-of-range",
   "bet-escrow-mismatch",
   "escrow-total-mismatch",
@@ -119,6 +128,9 @@ export const DISCREPANCY_CODES: readonly DiscrepancyCode[] = [
   "player-ledger-seq-mismatch",
   "player-account-missing",
   "player-account-duplicate",
+  "projection-total-mismatch",
+  "cursor-ledger-mismatch",
+  "history-chain-mismatch",
 ];
 
 /** At most this many transaction sequence numbers are reported per code and currency. */
@@ -160,6 +172,8 @@ export interface RawTransactionRow {
   readonly amount_minor: unknown;
   readonly stake_minor: unknown;
   readonly entry_count: unknown;
+  /** created_at in microseconds since 1970. */
+  readonly created_us: unknown;
 }
 export interface RawEntryRow {
   readonly tx_seq: unknown;
@@ -206,11 +220,23 @@ export interface DatasetTotals {
   readonly settledBets: number;
 }
 
+/** What precedes a dataset that is only a part of the ledger. */
+export interface DatasetContinuation {
+  readonly position: bigint;
+  /** By currency. */
+  readonly carries: ReadonlyMap<string, LedgerCarry>;
+  readonly earlier: EarlierFacts;
+  /** reconcile()'s option of this name. */
+  readonly economySinceUs?: bigint;
+}
+
 export interface DatasetReconciliation {
   /** "consistent" exactly when there is no discrepancy. */
   readonly status: "consistent" | "discrepancies";
   readonly discrepancies: readonly DiscrepancySummary[];
   readonly totals: DatasetTotals;
+  /** By currency, for the next part. Meaningful only if consistent. */
+  readonly carries: ReadonlyMap<string, LedgerCarry>;
 }
 
 const INT64_TEXT = /^-?[0-9]{1,19}$/;
@@ -236,8 +262,8 @@ function small(v: unknown): bigint {
   if (typeof v !== "string" || !SMALL_INT_TEXT.test(v)) throw new Malformed();
   return BigInt(v);
 }
-/** A seq for a sample, or null if it is not one. */
-function sampleSeq(v: unknown): bigint | null {
+/** The 64-bit integer of a raw value, or null if it is not one. */
+export function rawInt64(v: unknown): bigint | null {
   try {
     return int64(v);
   } catch {
@@ -276,7 +302,7 @@ interface Leg {
 }
 
 /** Collects discrepancies by (code, currency) with bounded samples. */
-class Tally {
+export class Tally {
   private readonly groups = new Map<
     string,
     { code: DiscrepancyCode; currency: string | null; count: bigint; samples: Set<bigint> }
@@ -328,7 +354,10 @@ const cmp = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
  * Reconciles one snapshot's rows (see the file comment). Never throws on malformed data: every
  * malformed row is a `malformed-row` discrepancy and is left out of the remaining checks.
  */
-export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation {
+export function reconcileDataset(
+  dataset: LedgerDataset,
+  continuation?: DatasetContinuation,
+): DatasetReconciliation {
   const tally = new Tally();
 
   // Currencies.
@@ -415,7 +444,7 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
     if (unknown.accounts > 0n) tally.addCount("account-player-unknown", null, unknown.accounts, []);
     if (unknown.transactions > 0n) {
       const seqs = unknown.transactionSamples
-        .map(sampleSeq)
+        .map(rawInt64)
         .filter((s): s is bigint => s !== null)
         .slice(0, SAMPLE_LIMIT);
       tally.addCount("transaction-player-unknown", null, unknown.transactions, seqs);
@@ -424,10 +453,13 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
 
   // Transactions.
   const txs = new Map<bigint, Tx>();
+  const createdAtUs = new Map<bigint, bigint>();
   const keys = new Set<string>();
   for (const row of dataset.transactions) {
     let t: Tx;
+    let createdUs: bigint;
     try {
+      createdUs = int64(row.created_us);
       t = {
         seq: int64(row.seq),
         key: str(row.key),
@@ -443,7 +475,7 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
         entryCount: small(row.entry_count),
       };
     } catch {
-      tally.add("malformed-row", null, sampleSeq(row.seq));
+      tally.add("malformed-row", null, rawInt64(row.seq));
       continue;
     }
     const c = currencyOf(t.currency);
@@ -452,6 +484,7 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
       continue;
     }
     txs.set(t.seq, t);
+    createdAtUs.set(t.seq, createdUs);
     if (c === null) tally.add("transaction-currency-unknown", null, t.seq);
     // Duplicate keys are checked across currencies here; reconcile() runs per currency.
     if (keys.has(t.key)) tally.add("duplicate-key", c, t.seq);
@@ -473,7 +506,7 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
         amountMinor: int64(row.amount_minor),
       };
     } catch {
-      tally.add("malformed-row", null, sampleSeq(row.tx_seq));
+      tally.add("malformed-row", null, rawInt64(row.tx_seq));
       continue;
     }
     const tx = txs.get(e.txSeq);
@@ -571,6 +604,11 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
     }
   }
   const stakeEpoch = new Map<string, bigint>();
+  for (const carry of continuation?.carries.values() ?? []) {
+    for (const [betId, s] of carry.openBets) {
+      if (s.authorityEpoch !== null) stakeEpoch.set(betId, s.authorityEpoch);
+    }
+  }
   for (const t of ordered) {
     if (t.kind === "stake" && t.betId !== null && t.authorityEpoch !== null) {
       if (!stakeEpoch.has(t.betId)) stakeEpoch.set(t.betId, t.authorityEpoch);
@@ -609,20 +647,44 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
   }
   let openBets = 0;
   let settledBets = 0;
-  const partitions = new Set<string>([...byCurrency.keys(), ...projections.keys()]);
+  const carries = new Map<string, LedgerCarry>(continuation?.carries);
+  // A part without a transaction in a currency changes nothing there: its carry stays as it is.
+  const partitions = new Set<string>(byCurrency.keys());
+  if (continuation === undefined) for (const c of projections.keys()) partitions.add(c);
   for (const currency of [...partitions].sort()) {
+    const opening = continuation?.carries.get(currency) ?? {
+      position: 0n,
+      balances: new Map(),
+      playersTotal: 0n,
+      lastSeq: new Map(),
+      openBets: new Map(),
+    };
     const report = reconcile(
       {
         transactions: byCurrency.get(currency) ?? [],
         playerAccounts: projections.get(currency) ?? [],
+        createdAtUs,
       },
-      { verifyDigests: true },
+      {
+        verifyDigests: true,
+        projections: continuation === undefined,
+        opening: { ...opening, position: continuation?.position ?? 0n },
+        ...(continuation === undefined ? {} : { earlier: continuation.earlier }),
+        ...(continuation?.economySinceUs === undefined
+          ? {}
+          : { economySinceUs: continuation.economySinceUs }),
+      },
     );
+    carries.set(currency, report.carry);
     openBets += report.openBets;
     settledBets += report.settledBets;
     const c = currencyOf(currency);
     for (const f of report.findings) {
-      if (f.code === "duplicate-key") continue; // checked across currencies above
+      // Checked across currencies above, except against what precedes a part.
+      if (f.code === "duplicate-key" && f.seq !== undefined) {
+        const key = txs.get(f.seq)?.key;
+        if (key === undefined || continuation?.earlier.keys.has(key) !== true) continue;
+      }
       tally.add(f.code, c, f.seq);
     }
   }
@@ -639,5 +701,6 @@ export function reconcileDataset(dataset: LedgerDataset): DatasetReconciliation 
       openBets,
       settledBets,
     }),
+    carries,
   });
 }

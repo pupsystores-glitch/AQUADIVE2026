@@ -59,7 +59,11 @@
 // 64-bit values cross the driver as text both ways and become `bigint` through a strict pattern;
 // no amount is ever a JavaScript number.
 
-import { isGrantAmountAllowed, type ReplenishmentState } from "../ledger/economy";
+import {
+  isGrantAmountAllowed,
+  REPLENISHMENT_BALANCE_BELOW_MINOR,
+  type ReplenishmentState,
+} from "../ledger/economy";
 import { grantKey, isAuthorityEpoch, isLedgerId, parseGrantKey } from "../ledger/keys";
 import { isCurrencyCode } from "../ledger/money";
 import { playerDelta, validatePosting } from "../ledger/posting";
@@ -123,19 +127,27 @@ const SELECT_TRANSACTION = `SELECT t.seq::text AS seq, t.idempotency_key AS key,
 /**
  * What decides a replenishment of one account (economy.ts), in one statement under its lock. now() is
  * the start of this unit, as in migration 0012's trigger; the time left is rounded up to 1 ms.
+ * Looking for an open bet reads every stake the account ever placed, so it is done (CASE) only if the
+ * balance is low and the 24 hours are over: a refusal for one of those reasons stays cheap while the
+ * lock is held, and then says nothing about open bets.
  */
 const REPLENISHMENT_STATE = `SELECT
   EXISTS (SELECT 1 FROM ledger_transactions t
            WHERE t.idempotency_key = $3 AND t.currency = $2) AS initial_grant,
-  EXISTS (SELECT 1 FROM ledger_transactions s
-           WHERE s.player_id = $1::uuid AND s.currency = $2 AND s.kind = 'stake'
-             AND NOT EXISTS (SELECT 1 FROM ledger_transactions t
-                              WHERE t.bet_id = s.bet_id AND t.kind IN ${TERMINAL_SQL})) AS unresolved_bet,
-  (SELECT greatest(0, ceil(1000 * extract(epoch FROM
-                     max(t.created_at) + interval '24 hours' - now())))::bigint::text
-     FROM ledger_transactions t
-    WHERE t.player_id = $1::uuid AND t.currency = $2 AND t.kind = 'grant'
-      AND t.idempotency_key <> $3) AS cooldown_ms`;
+  CASE WHEN a.balance_minor < ${REPLENISHMENT_BALANCE_BELOW_MINOR} AND c.ms = 0 THEN
+    EXISTS (SELECT 1 FROM ledger_transactions s
+             WHERE s.player_id = $1::uuid AND s.currency = $2 AND s.kind = 'stake'
+               AND NOT EXISTS (SELECT 1 FROM ledger_transactions t
+                                WHERE t.bet_id = s.bet_id AND t.kind IN ${TERMINAL_SQL}))
+  ELSE false END AS unresolved_bet,
+  c.ms::text AS cooldown_ms
+  FROM ledger_accounts a,
+       (SELECT greatest(0, ceil(1000 * extract(epoch FROM
+                          max(t.created_at) + interval '24 hours' - now())))::bigint AS ms
+          FROM ledger_transactions t
+         WHERE t.player_id = $1::uuid AND t.currency = $2 AND t.kind = 'grant'
+           AND t.idempotency_key <> $3) c
+ WHERE a.owner_kind = 'player' AND a.player_id = $1::uuid AND a.currency = $2`;
 
 /** The business subject an idempotency key names (`bet:<id>` or `player:<id>`), or null. */
 export function subjectOfKey(key: string): string | null {

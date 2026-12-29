@@ -32,7 +32,7 @@ import {
 } from "../helpers/pg";
 
 const FILES = readMigrations(MIGRATIONS);
-const RUNTIMES = ["app", "appB", "identity"] as const;
+const RUNTIMES = ["app", "appB", "identity", "verifier", "recovery"] as const;
 type Runtime = PolicyRuntime["role"];
 
 const monitors: PrivilegeMonitor[] = [];
@@ -409,6 +409,17 @@ describePgExclusive("drift of the cluster's roles (private cluster, run alone)",
   });
 
   const NAMES = Object.entries(ROLES) as [keyof typeof ROLES, string][];
+  /** One check; its connection ends with it: 45 per case would exceed a role's connection limit. */
+  const verifyOnce = async (role: Runtime) => {
+    const pool = db.rolePool(role, { max: 1 });
+    const monitor = new PrivilegeMonitor(pool, { role, migrations: FILES });
+    try {
+      return await monitor.verifyNow();
+    } finally {
+      monitor.stop();
+      await pool.end();
+    }
+  };
   it.each<[string, (role: string) => [string, string], PrivilegeReason]>([
     [
       "a membership",
@@ -442,14 +453,14 @@ describePgExclusive("drift of the cluster's roles (private cluster, run alone)",
       "parameter-grant",
     ],
   ])(
-    "O6-7: finds %s of each of the six roles, from every runtime login",
+    "O6-7: finds %s of each of the eight roles, from every runtime login",
     async (_n, change, reason) => {
       for (const [key, name] of NAMES) {
         const [make, undo] = change(name);
         await admin.query(make);
         try {
           for (const role of RUNTIMES) {
-            const outcome = await monitorOf(db, role).verifyNow();
+            const outcome = await verifyOnce(role);
             expect([key, role, outcome]).toMatchObject([key, role, { status: "drift" }]);
             if (outcome.status !== "drift") throw new Error(outcome.status);
             expect(outcome.drift.findings).toContainEqual({ reason, role: key });
@@ -459,7 +470,7 @@ describePgExclusive("drift of the cluster's roles (private cluster, run alone)",
         }
       }
       for (const role of RUNTIMES) {
-        expect(await monitorOf(db, role).verifyNow()).toEqual({ status: "pass" });
+        expect(await verifyOnce(role)).toEqual({ status: "pass" });
       }
     },
     120_000,

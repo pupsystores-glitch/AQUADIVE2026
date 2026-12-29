@@ -27,6 +27,7 @@ import {
   IdentityStartupError,
   identityRuntime,
   migrationState,
+  recordCredentials,
   serverMigrationsDir,
   startIdentityRuntime,
   verifyIdentityDatabase,
@@ -383,11 +384,11 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0012_p8_9_economy");
-    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0011_p8_9_holder_binding");
+    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0013_p8_9_verification_records");
+    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0012_p8_9_economy");
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
-    // A database migrated only through 0011 (before P8-9 Economy), 0010 (before Holder-Binding) or
-    // 0009 is behind, never current.
+    // A database migrated only through 0012 (before the verification records), 0011 (before
+    // P8-9 Economy) or 0010 is behind, never current.
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -1)))).toBe("behind");
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -2)))).toBe("behind");
     expect(migrationState(EXPECTED, appliedRows(EXPECTED.slice(0, -3)))).toBe("behind");
@@ -921,6 +922,28 @@ describe("startIdentityRuntime without a database", () => {
     expect(String((error as Error).message)).not.toContain(SECRET);
   });
 
+  it("B-1: refuses the verifier's and the recovery tool's credentials, by name only, before the URL is read", async () => {
+    for (const name of [
+      "AQUADIVE_VERIFIER_DATABASE_URL",
+      "AQUADIVE_VERIFIER_DB_PASSWORD",
+      "AQUADIVE_RECOVERY_DATABASE_URL",
+      "AQUADIVE_RECOVERY_DB_PASSWORD",
+    ]) {
+      process.env[name] = SECRET;
+      try {
+        const error = await startIdentityRuntime({ databaseUrl: "x" }).catch((e: unknown) => e);
+        expect(error).toMatchObject({ stage: "credentials", detail: name });
+        expect(String((error as Error).message)).not.toContain(SECRET);
+      } finally {
+        delete process.env[name];
+      }
+      expect(recordCredentials({ [name.toLowerCase()]: SECRET })).toEqual([name]);
+      expect(recordCredentials({ [name]: "" })).toEqual([]); // empty: none held
+    }
+    const own = { [IDENTITY_ENV.databaseUrl]: SECRET, [IDENTITY_ENV.enabled]: "true" };
+    expect(recordCredentials(own)).toEqual([]);
+  });
+
   it("refuses NODE_ENV=production even if the configuration was bypassed", async () => {
     const before = process.env.NODE_ENV;
     process.env.NODE_ENV = "production";
@@ -1298,6 +1321,31 @@ describe("entrypoint (src/main.ts) with runtime identity", () => {
     }
   });
 
+  it("B-1: a verifier or recovery credential, however its name is spelled: exit 1, never listens, no value", async () => {
+    const names = [
+      "AQUADIVE_VERIFIER_DATABASE_URL",
+      "AQUADIVE_RECOVERY_DB_PASSWORD",
+      "aquadive_recovery_database_url",
+      "Aquadive_Verifier_Db_Password",
+    ];
+    const identity = {
+      ...ENABLED,
+      [IDENTITY_ENV.databaseUrl]: `postgres://aquadive_identity:${SECRET}@127.0.0.1:1/d`,
+    };
+    await Promise.all(
+      names.flatMap((name) =>
+        [{}, identity].map(async (own) => {
+          const env = { AQUADIVE_SERVER_PORT: String(randomPort()), ...own, [name]: SECRET };
+          const run = await runMain(env).exited;
+          const { msg, errors } = fatal(run) as { msg: string; errors: string[] };
+          expect([msg, errors.length]).toEqual(["invalid configuration", 1]);
+          expect(errors[0]).toContain(`${name.toUpperCase()}: `);
+          expect(run.stderr + run.stdout).not.toContain(SECRET);
+        }),
+      ),
+    );
+  }, 40_000);
+
   it.each([
     [
       { ...ENABLED },
@@ -1417,13 +1465,15 @@ describePg("P8-8 runtime identity startup (PostgreSQL)", () => {
     expect(logs.join("\n")).not.toContain(rolePassword("identity"));
   });
 
-  it("O-3: refuses every other login (app, app_b, reader, auditor, migrator, superuser) with unexpected-role and leaves no connection open", async () => {
+  it("O-3: refuses every other login (app, app_b, reader, auditor, migrator, verifier, recovery, superuser) with unexpected-role and leaves no connection open", async () => {
     for (const url of [
       db.roleUrl("app"),
       db.roleUrl("appB"),
       db.roleUrl("reader"),
       db.roleUrl("auditor"),
       db.roleUrl("migrator"),
+      db.roleUrl("verifier"),
+      db.roleUrl("recovery"),
       db.url,
     ]) {
       const error = await startIdentityRuntime({ databaseUrl: url }).catch((e: unknown) => e);

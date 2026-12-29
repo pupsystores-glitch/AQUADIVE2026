@@ -4,26 +4,28 @@
 // never runs it and never holds the administrator URL.
 //
 //   1. creates or updates aquadive_migrator / aquadive_app / aquadive_app_b / aquadive_reader /
-//      aquadive_identity / aquadive_auditor (persistence/roles.ts) with the passwords given in the environment (never
-//      argv, never printed). AQUADIVE_PG_ADMIN_URL must be a SUPERUSER (P8-9 D-6: no automatic
+//      aquadive_identity / aquadive_auditor / aquadive_verifier / aquadive_recovery
+//      (persistence/roles.ts) with the passwords given in the environment (never argv, never printed). AQUADIVE_PG_ADMIN_URL must be a SUPERUSER (P8-9 D-6: no automatic
 //      role membership; roles.ts refuses any other administrator before it changes anything);
 //   2. creates the database if --create 1 and it does not exist (closed to every connection until
 //      PUBLIC has lost CONNECT);
 //   3. makes aquadive_migrator its owner and the owner of its `public` schema; PUBLIC loses
-//      CONNECT, TEMPORARY and CREATE; the six roles get CONNECT.
+//      CONNECT, TEMPORARY and CREATE; the eight roles get CONNECT.
 // Then apply the migrations as aquadive_migrator (dev/authority-pg-dev.cjs --migrate 1 with
-// AQUADIVE_MIGRATION_DATABASE_URL); migrations 0003, 0009 and 0011 grant the table
-// privileges.
+// AQUADIVE_MIGRATION_DATABASE_URL); migrations 0003, 0009, 0011 and 0013 grant the
+// table privileges.
 // aquadive_identity is the identity runtime's role; aquadive_auditor is the ledger reconciler's.
 // aquadive_app and aquadive_app_b are the Authority's two login slots (P8-9 Holder-Binding): their
-// passwords must differ (refused otherwise). Running this again with a new password rotates that
+// passwords must differ (refused otherwise). aquadive_verifier writes the ledger verification's records
+// (dev/ledger-verifier-dev.cjs) and aquadive_recovery the owner's clearances
+// (dev/ledger-recovery-dev.cjs); each needs a password no other role has. Running this again with a new password rotates that
 // role's credential; open sessions keep running until their process restarts.
 //
 // --isolate 1 is a SEPARATE action (P8-9 O-9, D-O9-3): it does none of the steps above and needs no
 // role password. On a cluster DEDICATED to AQUADIVE it removes CONNECT on every database but
 // --database (persistence/roles.ts `isolateCluster`), which both runtimes require at startup. Stop
 // every runtime first. It refuses, changing nothing, if there is a database it does not expect
-// (name each one with --also-isolate), another non-superuser login, or a session of the six roles
+// (name each one with --also-isolate), another non-superuser login, or a session of the eight roles
 // outside --database; it never ends a session. Before it commits it writes the previous privileges,
 // with the exact statements that restore them, to --acl-record (a new file; never overwritten).
 // Exit 3: isolated, but sessions opened meanwhile must be ended (or could not be checked).
@@ -32,6 +34,7 @@
 //   AQUADIVE_PG_ADMIN_URL=postgres://<admin>:…@127.0.0.1:55432/postgres \
 //   AQUADIVE_MIGRATOR_DB_PASSWORD=… AQUADIVE_APP_DB_PASSWORD=… AQUADIVE_APP_B_DB_PASSWORD=… \
 //   AQUADIVE_READER_DB_PASSWORD=… AQUADIVE_IDENTITY_DB_PASSWORD=… AQUADIVE_AUDITOR_DB_PASSWORD=… \
+//   AQUADIVE_VERIFIER_DB_PASSWORD=… AQUADIVE_RECOVERY_DB_PASSWORD=… \
 //   node dev/pg-roles-dev.cjs --database aquadive [--create 1] [--dist <build>]
 //   AQUADIVE_PG_ADMIN_URL=… node dev/pg-roles-dev.cjs --isolate 1 --database aquadive
 //     --acl-record <new file> [--also-isolate <database>]… [--dist <build>]
@@ -142,6 +145,8 @@ async function main() {
     reader: process.env.AQUADIVE_READER_DB_PASSWORD,
     identity: process.env.AQUADIVE_IDENTITY_DB_PASSWORD,
     auditor: process.env.AQUADIVE_AUDITOR_DB_PASSWORD,
+    verifier: process.env.AQUADIVE_VERIFIER_DB_PASSWORD,
+    recovery: process.env.AQUADIVE_RECOVERY_DB_PASSWORD,
   };
 
   const admin = new Client({ connectionString: adminUrl });

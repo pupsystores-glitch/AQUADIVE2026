@@ -54,7 +54,7 @@ function setup() {
   };
   const grants = () => store.snapshot().transactions.filter((t) => t.kind === "grant");
   /** After every test: the ledger reconciles. */
-  const healthy = () => expect(reconcile(store.snapshot()).findings).toEqual([]);
+  const healthy = () => expect(reconcile(store.timedSnapshot()).findings).toEqual([]);
   return { store, wallet, initial, replenish, stake, lose, balance, drainTo, grants, healthy };
 }
 const statuses = (rs: readonly { status: string }[]) => rs.map((r) => r.status).sort();
@@ -104,13 +104,32 @@ describe("the initial grant", () => {
 
   it("a historical grant of another amount stands: conflict, nothing credited; it counts as the initial one", async () => {
     const t = setup();
-    // The oracle does not mirror G2-2's amount rule, so this writes a row from before 0012.
     const historical = { playerId: P1, currency: AQC, amountMinor: 500n, authorityEpoch: 1n };
+    t.store.beforeEconomy = true; // a row from before migration 0012
     expect((await t.wallet.grant(historical)).status).toBe("ok");
+    t.store.beforeEconomy = false;
     expect(await t.initial()).toEqual({ status: "conflict", key: grantKey(P1) });
     expect(await t.balance()).toBe(500n);
     expect((await t.replenish()).status).toBe("ok");
     expect(await t.balance()).toBe(50_500n);
+    t.healthy();
+  });
+});
+
+describe("the oracle mirrors migration 0012", () => {
+  it("the generic grant cannot credit another initial AQC amount; another currency is not judged", async () => {
+    const t = setup();
+    const grant = (currency: string, amountMinor: bigint) =>
+      t.wallet.grant({ playerId: P1, currency, amountMinor, authorityEpoch: 1n });
+    for (const amount of [1n, INITIAL_GRANT_MINOR - 1n, INITIAL_GRANT_MINOR + 1n]) {
+      expect(await grant(AQC, amount)).toMatchObject({ status: "unavailable" });
+    }
+    expect(t.grants()).toHaveLength(0);
+    expect((await grant(AQC, INITIAL_GRANT_MINOR)).status).toBe("ok");
+    expect(
+      (await t.wallet.grant({ playerId: P2, currency: "XTS", amountMinor: 7n, authorityEpoch: 1n }))
+        .status,
+    ).toBe("ok");
     t.healthy();
   });
 });
@@ -133,6 +152,11 @@ describe("a replenishment", () => {
     const { betId } = await t.stake(1n);
     await refused("unresolved-bet", 999n); // the balance is low, the bet is open
     await t.lose(betId);
+    // An open bet is looked for last: with a balance that is not low it is not the reason named.
+    const other = await t.initial(P2);
+    expect(other.status).toBe("ok");
+    await t.stake(1n, P2);
+    expect(await t.replenish(R1, P2)).toMatchObject({ reason: "balance-not-low" });
     const r = await t.replenish(); // the clock never moved since the initial grant
     expect(r).toMatchObject({
       status: "ok",

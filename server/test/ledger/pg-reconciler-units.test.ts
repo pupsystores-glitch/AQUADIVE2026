@@ -90,6 +90,7 @@ function ledger(n: number) {
       amount_minor: "500",
       stake_minor: null,
       entry_count: "2",
+      created_us: `${1_800_000_000_000_000n + BigInt(i)}`,
     });
     grantEntries(playerId, "AQC", 500n).forEach((e, leg) =>
       entries.push({
@@ -406,7 +407,8 @@ interface OrderTerm {
   readonly sorts: "source" | "text-alias";
   readonly qualified: boolean;
 }
-const fromTable = (sql: string) => /\bFROM (\w+)/.exec(sql)![1]!;
+/** The table; the FROM inside `extract(epoch FROM …)` names none. */
+const fromTable = (sql: string) => /(?<!\(epoch )\bFROM (\w+)/.exec(sql)![1]!;
 const termsOf = (sql: string, list: string): OrderTerm[] =>
   list.split(",").map((raw) => {
     const t = raw.trim().replace(/ COLLATE "C"$/, "");
@@ -769,18 +771,20 @@ describe("schema gate", () => {
   const replaced = (i: number, row: { version: string; sha256: string }) =>
     all.map((r, j) => (j === i ? row : r));
   for (const [what, rows] of [
-    ["0012 missing (a database migrated only through 0011)", all.slice(0, 11)],
-    ["0011 and 0012 missing (a database migrated only through 0010)", all.slice(0, 10)],
-    ["0010 to 0012 missing (a database migrated only through 0009)", all.slice(0, 9)],
-    ["0009 to 0012 missing (a database migrated only through 0008)", all.slice(0, 8)],
-    ["0008 to 0012 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0013 missing (a database migrated only through 0012)", all.slice(0, 12)],
+    ["0012 and 0013 missing (a database migrated only through 0011)", all.slice(0, 11)],
+    ["0011 to 0013 missing (a database migrated only through 0010)", all.slice(0, 10)],
+    ["0010 to 0013 missing (a database migrated only through 0009)", all.slice(0, 9)],
+    ["0009 to 0013 missing (a database migrated only through 0008)", all.slice(0, 8)],
+    ["0008 to 0013 missing (a database migrated only through 0007)", all.slice(0, 7)],
+    ["0012 missing", without(11)],
     ["0011 missing", without(10)],
     ["0010 missing", without(9)],
     ["0009 missing", without(8)],
     ["0008 missing", without(7)],
     ["0007 missing", without(6)],
     ["0006 missing", without(5)],
-    ["an unexpected 0013", [...all, { version: "0013_x", sha256: "0".repeat(64) }]],
+    ["an unexpected 0014", [...all, { version: "0014_x", sha256: "0".repeat(64) }]],
     [
       "a foreign 0007 in place of 0007_p8_9d_fencing",
       replaced(6, { version: "0007_x", sha256: all[6]!.sha256 }),
@@ -804,6 +808,10 @@ describe("schema gate", () => {
     [
       "a foreign 0012 in place of 0012_p8_9_economy",
       replaced(11, { version: "0012_x", sha256: all[11]!.sha256 }),
+    ],
+    [
+      "a foreign 0013 in place of 0013_p8_9_verification_records",
+      replaced(12, { version: "0013_x", sha256: all[12]!.sha256 }),
     ],
     [
       "a changed 0006 checksum",
@@ -833,13 +841,18 @@ describe("schema gate", () => {
       "a changed 0012 checksum",
       all.map((r, i) => (i === 11 ? { ...r, sha256: "f".repeat(64) } : r)),
     ],
+    [
+      "a changed 0013 checksum",
+      all.map((r, i) => (i === 12 ? { ...r, sha256: "f".repeat(64) } : r)),
+    ],
     ["0006 and 0007 swapped (order)", [...all.slice(0, 5), all[6]!, all[5]!, ...all.slice(7)]],
     ["0007 and 0008 swapped (order)", [...all.slice(0, 6), all[7]!, all[6]!, ...all.slice(8)]],
     ["0008 and 0009 swapped (order)", [...all.slice(0, 7), all[8]!, all[7]!, ...all.slice(9)]],
     ["0009 and 0010 swapped (order)", [...all.slice(0, 8), all[9]!, all[8]!, ...all.slice(10)]],
-    ["0010 and 0011 swapped (order)", [...all.slice(0, 9), all[10]!, all[9]!, all[11]!]],
-    ["0011 and 0012 swapped (order)", [...all.slice(0, 10), all[11]!, all[10]!]],
-    ["a duplicated row", [...all, all[11]!]],
+    ["0010 and 0011 swapped (order)", [...all.slice(0, 9), all[10]!, all[9]!, ...all.slice(11)]],
+    ["0011 and 0012 swapped (order)", [...all.slice(0, 10), all[11]!, all[10]!, all[12]!]],
+    ["0012 and 0013 swapped (order)", [...all.slice(0, 11), all[12]!, all[11]!]],
+    ["a duplicated row", [...all, all[12]!]],
     ["nothing", []],
   ] as const) {
     it(`${what} → incomplete (schema-mismatch), before any count or row`, async () => {
@@ -865,8 +878,8 @@ describe("schema gate", () => {
     }
   });
 
-  it("the expected checksums are migrate()'s pins, 0001–0012 only, in version order", () => {
-    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(12);
+  it("the expected checksums are migrate()'s pins, 0001–0013 only, in version order", () => {
+    expect(Object.keys(EXPECTED_MIGRATIONS)).toHaveLength(13);
     expect(Object.keys(EXPECTED_MIGRATIONS)).toEqual(Object.keys(EXPECTED_MIGRATIONS).sort());
     expect(EXPECTED_MIGRATIONS["0005_p8_8_identity"]).toBe(
       "5dac575c360158ca34795bb77770b9ebeb269f27329d9fe0ec5ce88c17b2312c",
@@ -892,10 +905,13 @@ describe("schema gate", () => {
     expect(EXPECTED_MIGRATIONS["0012_p8_9_economy"]).toBe(
       "16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0",
     );
-    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0012_p8_9_economy");
+    expect(EXPECTED_MIGRATIONS["0013_p8_9_verification_records"]).toBe(
+      "61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e",
+    );
+    expect(Object.keys(EXPECTED_MIGRATIONS).at(-1)).toBe("0013_p8_9_verification_records");
   });
 
-  it("the exact inventory (0001–0012, in order) passes the schema gate", async () => {
+  it("the exact inventory (0001–0013, in order) passes the schema gate", async () => {
     const c = new FakeClient();
     c.override.schema = () => all as unknown as Row[];
     const r = await reconcile(c);

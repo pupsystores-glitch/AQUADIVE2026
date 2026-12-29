@@ -23,7 +23,7 @@ beforeEach(() => {
   wallet = new InternalLedgerWallet(store);
 });
 
-const balanceOf = async (playerId: string, currency = "AQC") => {
+const balanceOf = async (playerId: string, currency = "XTS") => {
   const r = await wallet.balance(playerId, currency);
   if (r.status !== "ok") throw new Error(`balance: ${r.status}`);
   return r.balance;
@@ -34,13 +34,13 @@ const expectConsistent = () => {
   expect(report.findings).toEqual([]);
   return report;
 };
-const grant = (playerId: string, amountMinor: bigint, currency = "AQC", authorityEpoch = 1n) =>
+const grant = (playerId: string, amountMinor: bigint, currency = "XTS", authorityEpoch = 1n) =>
   wallet.grant({ playerId, currency, amountMinor, authorityEpoch });
 const stake = (betId: string, playerId: string, stakeMinor: bigint, extra: object = {}) =>
   wallet.reserveStake({
     betId,
     playerId,
-    currency: "AQC",
+    currency: "XTS",
     stakeMinor,
     roundNumber: 1n,
     authorityEpoch: 1n,
@@ -51,7 +51,7 @@ const settle = (
   kind: TerminalKind,
   payoutMinor = 0n,
   epoch = 1n,
-  { playerId = P1, currency = "AQC" } = {},
+  { playerId = P1, currency = "XTS" } = {},
 ) => {
   const bet = { betId, playerId, currency, authorityEpoch: epoch };
   return kind === "cashout" || kind === "jackpot"
@@ -70,10 +70,10 @@ describe("grant (L-8: mechanism only, amount required, nothing calls it)", () =>
     expect(r.transaction.authorityEpoch).toBe(1n);
     expect(r.balance).toEqual({
       balanceMinor: 100_000n,
-      currency: "AQC",
+      currency: "XTS",
       ledgerSeq: r.transaction.seq,
     });
-    expect(derived("issuance:AQC")).toBe(-100_000n);
+    expect(derived("issuance:XTS")).toBe(-100_000n);
     expectConsistent();
   });
 
@@ -100,12 +100,12 @@ describe("grant (L-8: mechanism only, amount required, nothing calls it)", () =>
       expect(await grant(P1, amountMinor)).toEqual({ status: "invalid", reason: "amount" });
     }
     expect(
-      await wallet.grant({ playerId: "p1", currency: "AQC", amountMinor: 1n, authorityEpoch: 1n }),
+      await wallet.grant({ playerId: "p1", currency: "XTS", amountMinor: 1n, authorityEpoch: 1n }),
     ).toEqual({
       status: "invalid",
       reason: "player-id",
     });
-    expect(await grant(P1, 1n, "aqc")).toEqual({ status: "invalid", reason: "currency" });
+    expect(await grant(P1, 1n, "xts")).toEqual({ status: "invalid", reason: "currency" });
     expect(store.transactionCount).toBe(0);
     expect(store.commits + store.aborts).toBe(0);
   });
@@ -116,13 +116,13 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
 
   it("a missing, malformed or out-of-range epoch is invalid before the store is touched", async () => {
     for (const epoch of [undefined, null, 1, "1", true, {}, 0n, -1n, MAX_INT64 + 1n]) {
-      const command = { playerId: P1, currency: "AQC", amountMinor: 1n, authorityEpoch: epoch };
+      const command = { playerId: P1, currency: "XTS", amountMinor: 1n, authorityEpoch: epoch };
       expect(await wallet.grant(command as GrantCommand), String(epoch)).toEqual({
         status: "invalid",
         reason: "epoch",
       });
     }
-    const missing = { playerId: P1, currency: "AQC", amountMinor: 1n } as GrantCommand;
+    const missing = { playerId: P1, currency: "XTS", amountMinor: 1n } as GrantCommand;
     expect(await wallet.grant(missing)).toEqual({ status: "invalid", reason: "epoch" });
     expect(store.commits + store.aborts).toBe(0);
   });
@@ -133,11 +133,11 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
     for (const current of [2n, 3n]) {
       // 2: a restart, or B; 3: A again. Epoch 1 never becomes valid again.
       store.currentEpoch = current;
-      expect(await grant(P2, 5n, "AQC", 1n)).toEqual(STALE);
+      expect(await grant(P2, 5n, "XTS", 1n)).toEqual(STALE);
     }
-    expect(await grant(P2, 5n, "AQC", 4n)).toEqual(STALE);
+    expect(await grant(P2, 5n, "XTS", 4n)).toEqual(STALE);
     expect(store.snapshot()).toEqual(before);
-    const r = await grant(P2, 5n, "AQC", 3n);
+    const r = await grant(P2, 5n, "XTS", 3n);
     // The refusals took no sequence number either.
     expect(r).toMatchObject({ status: "ok", transaction: { authorityEpoch: 3n, seq: 2n } });
     expectConsistent();
@@ -150,12 +150,12 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
     const before = store.snapshot();
     // The new holder (7) and the stale one (1): one answer, the original transaction and epoch.
     for (const epoch of [7n, 1n]) {
-      expect(await grant(P1, 500n, "AQC", epoch)).toEqual({
+      expect(await grant(P1, 500n, "XTS", epoch)).toEqual({
         status: "replayed",
         transaction: first.transaction,
       });
       const conflict = { status: "conflict", key: first.transaction.key };
-      expect(await grant(P1, 501n, "AQC", epoch)).toEqual(conflict);
+      expect(await grant(P1, 501n, "XTS", epoch)).toEqual(conflict);
       expect(await grant(P1, 500n, "XQA", epoch)).toEqual(conflict);
     }
     expect(first.transaction.authorityEpoch).toBe(1n);
@@ -170,7 +170,7 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
       const old = store.currentEpoch;
       store.faults.push(fault);
       const units = store.commits + store.aborts;
-      expect(await grant(playerId, 40n, "AQC", old)).toEqual({
+      expect(await grant(playerId, 40n, "XTS", old)).toEqual({
         status: "unavailable",
         applied: "unknown",
         reason: "commit-indeterminate",
@@ -178,10 +178,10 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
       expect(store.commits + store.aborts).toBe(units + 1); // one unit: nothing was retried
       store.currentEpoch = old + 1n;
       const committed = fault === "indeterminate-committed";
-      expect((await grant(playerId, 40n, "AQC", old)).status).toBe(
+      expect((await grant(playerId, 40n, "XTS", old)).status).toBe(
         committed ? "replayed" : "stale-epoch",
       );
-      const next = await grant(playerId, 40n, "AQC", old + 1n);
+      const next = await grant(playerId, 40n, "XTS", old + 1n);
       expect(next).toMatchObject({
         status: committed ? "replayed" : "ok",
         transaction: { authorityEpoch: committed ? old : old + 1n },
@@ -192,7 +192,7 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
   });
 
   it("the command's epoch is the one it was called with, even if the object changes meanwhile", async () => {
-    const command = { playerId: P1, currency: "AQC", amountMinor: 5n, authorityEpoch: 1n };
+    const command = { playerId: P1, currency: "XTS", amountMinor: 5n, authorityEpoch: 1n };
     store.currentEpoch = 2n;
     const running = wallet.grant(command);
     Object.assign(command, { authorityEpoch: 2n, amountMinor: 9n });
@@ -216,7 +216,7 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
         }),
       playerAccount: () => Promise.resolve(null),
     });
-    const command = { playerId: P1, currency: "AQC", amountMinor: 500n, authorityEpoch: 9n };
+    const command = { playerId: P1, currency: "XTS", amountMinor: 500n, authorityEpoch: 9n };
     expect(await old.grant(command)).toEqual({ status: "replayed", transaction: historical });
     expect(await old.grant({ ...command, amountMinor: 1n })).toEqual({
       status: "conflict",
@@ -225,16 +225,20 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
   });
 
   it("the grant's key and digest are unchanged and do not depend on the epoch (fixed value)", async () => {
-    // SHA-256 of ["aquadive.ledger.v1","grant","<P1>","AQC","500"].
-    const DIGEST = "875992d09e070b4b77a10dab1ce2f5a8d0bfc27f13ea0e1fd65395710eb71d75";
-    expect(digestOf({ kind: "grant", playerId: P1, currency: "AQC", amountMinor: 500n })).toBe(
-      DIGEST,
-    );
+    // SHA-256 of ["aquadive.ledger.v1","grant","<P1>","<currency>","500"].
+    const AQC_DIGEST = "875992d09e070b4b77a10dab1ce2f5a8d0bfc27f13ea0e1fd65395710eb71d75";
+    const DIGEST = "6fe0cc997353cbad02dc22df1e015033efbbb78a17df1e423c718c8cde58aefe";
+    for (const [currency, digest] of [
+      ["AQC", AQC_DIGEST],
+      ["XTS", DIGEST],
+    ] as const) {
+      expect(digestOf({ kind: "grant", playerId: P1, currency, amountMinor: 500n })).toBe(digest);
+    }
     for (const epoch of [1n, 8n]) {
       store = new MemoryLedgerStore();
       wallet = new InternalLedgerWallet(store);
       store.currentEpoch = epoch;
-      expect(await grant(P1, 500n, "AQC", epoch)).toMatchObject({
+      expect(await grant(P1, 500n, "XTS", epoch)).toMatchObject({
         transaction: { key: `grant:${P1}:initial`, digest: DIGEST, authorityEpoch: epoch },
       });
     }
@@ -245,7 +249,7 @@ describe("grant: the authority epoch it was authorized under (Holder-Binding A.1
     const { seq: _seq, ...plan } = store.snapshot().transactions[0]!;
     store = new MemoryLedgerStore();
     const append = store.transact(async (scope) => {
-      await scope.lockPlayerAccount(P1, "AQC");
+      await scope.lockPlayerAccount(P1, "XTS");
       return scope.append({ ...plan, authorityEpoch: null });
     });
     await expect(append).rejects.toMatchObject({ failure: "rejected" });
@@ -262,7 +266,7 @@ describe("reserveStake (L-6)", () => {
     if (r.status !== "ok") return;
     expect(r.balance.balanceMinor).toBe(700n);
     expect(r.transaction.key).toBe(`stake:${bet}`);
-    expect(derived("escrow:AQC")).toBe(300n);
+    expect(derived("escrow:XTS")).toBe(300n);
     expectConsistent();
   });
 
@@ -272,7 +276,7 @@ describe("reserveStake (L-6)", () => {
     const r = await stake(newBet(), P1, 101n);
     expect(r).toEqual({
       status: "insufficient-funds",
-      balance: { balanceMinor: 100n, currency: "AQC", ledgerSeq: 1n },
+      balance: { balanceMinor: 100n, currency: "XTS", ledgerSeq: 1n },
     });
     expect(store.snapshot()).toEqual(before);
   });
@@ -281,9 +285,9 @@ describe("reserveStake (L-6)", () => {
     const r = await stake(newBet(), P2, 1n);
     expect(r).toEqual({
       status: "insufficient-funds",
-      balance: { balanceMinor: 0n, currency: "AQC", ledgerSeq: 0n },
+      balance: { balanceMinor: 0n, currency: "XTS", ledgerSeq: 0n },
     });
-    expect(store.snapshot()).toEqual({ transactions: [], playerAccounts: [] });
+    expect(store.snapshot()).toMatchObject({ transactions: [], playerAccounts: [] });
   });
 
   it("accepts a stake of exactly the balance, leaving zero", async () => {
@@ -317,7 +321,7 @@ describe("reserveStake (L-6)", () => {
     }
     expect(store.snapshot()).toEqual(before);
     // seq 1 = P1's grant, 2 = P2's grant, 3 = this stake.
-    expect(await balanceOf(P1)).toEqual({ balanceMinor: 900n, currency: "AQC", ledgerSeq: 3n });
+    expect(await balanceOf(P1)).toEqual({ balanceMinor: 900n, currency: "XTS", ledgerSeq: 3n });
   });
 
   it("refuses malformed commands", async () => {
@@ -349,8 +353,8 @@ describe("settlement (L-6, L-9)", () => {
     if (r.status !== "ok") return;
     expect(r.balance.balanceMinor).toBe(1_163n);
     expect(r.transaction).toMatchObject({ kind: "cashout", amountMinor: 263n, stakeMinor: 100n });
-    expect(derived("house:AQC")).toBe(-163n);
-    expect(derived("escrow:AQC")).toBe(0n);
+    expect(derived("house:XTS")).toBe(-163n);
+    expect(derived("escrow:XTS")).toBe(0n);
     expectConsistent();
   });
 
@@ -358,15 +362,15 @@ describe("settlement (L-6, L-9)", () => {
     const r = await settle(bet, "jackpot", 50_000n);
     expect(r.status === "ok" && r.transaction.key).toBe(`jackpot:${bet}`);
     expect(await balanceOf(P1)).toMatchObject({ balanceMinor: 50_900n });
-    expect(derived("house:AQC")).toBe(-49_900n);
-    expect(derived("escrow:AQC")).toBe(0n);
+    expect(derived("house:XTS")).toBe(-49_900n);
+    expect(derived("escrow:XTS")).toBe(0n);
     expectConsistent();
   });
 
   it("a win paying exactly the stake posts two legs", async () => {
     const r = await settle(bet, "cashout", 100n);
     expect(r.status === "ok" && r.transaction.entries.length).toBe(2);
-    expect(derived("house:AQC")).toBe(0n);
+    expect(derived("house:XTS")).toBe(0n);
     expect(await balanceOf(P1)).toMatchObject({ balanceMinor: 1_000n });
     expectConsistent();
   });
@@ -385,16 +389,16 @@ describe("settlement (L-6, L-9)", () => {
     const r = await settle(bet, "loss");
     expect(r.status).toBe("ok");
     expect(await balanceOf(P1)).toEqual(before);
-    expect(derived("house:AQC")).toBe(100n);
-    expect(derived("escrow:AQC")).toBe(0n);
+    expect(derived("house:XTS")).toBe(100n);
+    expect(derived("escrow:XTS")).toBe(0n);
     expectConsistent();
   });
 
   it("void: the stake returns to the player", async () => {
     const r = await settle(bet, "void");
     expect(r.status === "ok" && r.balance.balanceMinor).toBe(1_000n);
-    expect(derived("escrow:AQC")).toBe(0n);
-    expect(derived("house:AQC")).toBe(0n);
+    expect(derived("escrow:XTS")).toBe(0n);
+    expect(derived("house:XTS")).toBe(0n);
     expectConsistent();
   });
 
@@ -425,7 +429,7 @@ describe("settlement (L-6, L-9)", () => {
           expect(r2).toEqual({ status: "already-settled", betId: bet, settledBy: first });
         }
         expect(store.snapshot()).toEqual(before);
-        expect(derived("escrow:AQC")).toBe(0n);
+        expect(derived("escrow:XTS")).toBe(0n);
         expectConsistent();
       });
     }
@@ -469,7 +473,7 @@ describe("settlement (L-6, L-9)", () => {
         status: "invalid",
         reason: "player-id",
       });
-      expect(await settle(bet, kind, 150n, 1n, { currency: "aqc" })).toEqual({
+      expect(await settle(bet, kind, 150n, 1n, { currency: "xts" })).toEqual({
         status: "invalid",
         reason: "currency",
       });
@@ -481,7 +485,7 @@ describe("settlement (L-6, L-9)", () => {
     const r = await wallet.settleWin({
       betId: bet,
       playerId: P1,
-      currency: "AQC",
+      currency: "XTS",
       kind: "loss" as never,
       payoutMinor: 100n,
       authorityEpoch: 1n,
@@ -588,23 +592,23 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
     await grant(P1, 1_000n);
     const before = store.snapshot();
     const work = store.transact(async (scope) => {
-      await scope.lockPlayerAccount(P2, "AQC");
+      await scope.lockPlayerAccount(P2, "XTS");
       const r = await scope.append({
         kind: "grant",
         key: `grant:${P2}:initial`,
         digest: "0".repeat(64),
         playerId: P2,
-        currency: "AQC",
+        currency: "XTS",
         betId: null,
         roundNumber: null,
         authorityEpoch: 1n,
         amountMinor: 5n,
         stakeMinor: null,
         entries: [
-          { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: -5n },
+          { account: { owner: "issuance", currency: "XTS" }, currency: "XTS", amountMinor: -5n },
           {
-            account: { owner: "player", playerId: P2, currency: "AQC" },
-            currency: "AQC",
+            account: { owner: "player", playerId: P2, currency: "XTS" },
+            currency: "XTS",
             amountMinor: 5n,
           },
         ],
@@ -624,7 +628,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       key: `grant:${P2}:initial`,
       digest: "0".repeat(64),
       playerId: P2,
-      currency: "AQC",
+      currency: "XTS",
       betId: null,
       roundNumber: null,
       authorityEpoch: 1n,
@@ -632,14 +636,14 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       stakeMinor: null,
     };
     const unbalanced = store.transact(async (scope) => {
-      await scope.lockPlayerAccount(P2, "AQC");
+      await scope.lockPlayerAccount(P2, "XTS");
       return scope.append({
         ...plan,
         entries: [
-          { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: -4n },
+          { account: { owner: "issuance", currency: "XTS" }, currency: "XTS", amountMinor: -4n },
           {
-            account: { owner: "player", playerId: P2, currency: "AQC" },
-            currency: "AQC",
+            account: { owner: "player", playerId: P2, currency: "XTS" },
+            currency: "XTS",
             amountMinor: 5n,
           },
         ],
@@ -647,18 +651,18 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
     });
     await expect(unbalanced).rejects.toMatchObject({ failure: "rejected" });
     const overdraw = store.transact(async (scope) => {
-      await scope.lockPlayerAccount(P1, "AQC");
+      await scope.lockPlayerAccount(P1, "XTS");
       return scope.append({
         ...plan,
         key: `stake:${newBet()}`,
         playerId: P1,
         entries: [
           {
-            account: { owner: "player", playerId: P1, currency: "AQC" },
-            currency: "AQC",
+            account: { owner: "player", playerId: P1, currency: "XTS" },
+            currency: "XTS",
             amountMinor: -11n,
           },
-          { account: { owner: "house", currency: "AQC" }, currency: "AQC", amountMinor: 11n },
+          { account: { owner: "house", currency: "XTS" }, currency: "XTS", amountMinor: 11n },
         ],
       });
     });
@@ -675,14 +679,14 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       [(s) => s.append({} as PostingPlan), /must be locked first/],
       [
         async (s) => {
-          await s.lockPlayerAccount(P1, "AQC");
-          await s.lockPlayerAccount(P2, "AQC");
+          await s.lockPlayerAccount(P1, "XTS");
+          await s.lockPlayerAccount(P2, "XTS");
         },
         /one player account at most/,
       ],
       [
         async (s) => {
-          await s.lockPlayerAccount(P1, "AQC");
+          await s.lockPlayerAccount(P1, "XTS");
           await s.lockPlayerAccount(P1, "XQA");
         },
         /one player account at most/,
@@ -700,7 +704,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
     });
     const rejected = new InternalLedgerWallet(failing(new LedgerStoreError("rejected", "x")));
     expect(
-      await rejected.grant({ playerId: P1, currency: "AQC", amountMinor: 1n, authorityEpoch: 1n }),
+      await rejected.grant({ playerId: P1, currency: "XTS", amountMinor: 1n, authorityEpoch: 1n }),
     ).toEqual({
       status: "unavailable",
       applied: "no",
@@ -711,7 +715,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       await broken.settleLoss({
         betId: newBet(),
         playerId: P1,
-        currency: "AQC",
+        currency: "XTS",
         authorityEpoch: 1n,
       }),
     ).toEqual({
@@ -719,7 +723,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       applied: "unknown",
       reason: "internal-error",
     });
-    expect(await broken.balance(P1, "AQC")).toEqual({
+    expect(await broken.balance(P1, "XTS")).toEqual({
       status: "unavailable",
       applied: "no",
       reason: "internal-error",
@@ -735,7 +739,7 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       key: `stake:${betId}`,
       digest: "0".repeat(64),
       playerId: P1,
-      currency: "AQC",
+      currency: "XTS",
       betId,
       roundNumber: 1n,
       authorityEpoch: epoch,
@@ -743,19 +747,19 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
       stakeMinor: 1n,
       entries: [
         {
-          account: { owner: "player" as const, playerId: P1, currency: "AQC" },
-          currency: "AQC",
+          account: { owner: "player" as const, playerId: P1, currency: "XTS" },
+          currency: "XTS",
           amountMinor: -1n,
         },
         {
-          account: { owner: "escrow" as const, currency: "AQC" },
-          currency: "AQC",
+          account: { owner: "escrow" as const, currency: "XTS" },
+          currency: "XTS",
           amountMinor: 1n,
         },
       ],
     });
     const result = await store.transact(async (scope) => {
-      await scope.lockPlayerAccount(P1, "AQC");
+      await scope.lockPlayerAccount(P1, "XTS");
       expect((await scope.append(stakeTx(newBet(), 5n))).status).toBe("appended");
       return scope.append(stakeTx(newBet(), 4n));
     });
@@ -765,12 +769,12 @@ describe("atomicity and store failures (A9: unavailable is indeterminate)", () =
 
   it("balance reads report unavailable on a read failure", async () => {
     store.failReads = true;
-    expect(await wallet.balance(P1, "AQC")).toEqual({
+    expect(await wallet.balance(P1, "XTS")).toEqual({
       status: "unavailable",
       applied: "no",
       reason: "store-unavailable",
     });
-    expect(await wallet.balance("x", "AQC")).toEqual({ status: "invalid", reason: "player-id" });
+    expect(await wallet.balance("x", "XTS")).toEqual({ status: "invalid", reason: "player-id" });
     expect(await wallet.balance(P1, "a")).toEqual({ status: "invalid", reason: "currency" });
   });
 
@@ -820,7 +824,7 @@ describe("representability bound (L-1: not an economic limit)", () => {
     };
     const guarded = new InternalLedgerWallet(existing);
     const g = (amountMinor: bigint) =>
-      guarded.grant({ playerId: P1, currency: "AQC", amountMinor, authorityEpoch: 1n });
+      guarded.grant({ playerId: P1, currency: "XTS", amountMinor, authorityEpoch: 1n });
     expect(await g(6n)).toEqual({ status: "not-representable" });
     expect(appended).toEqual([]);
     expect(await g(5n)).toMatchObject({ status: "unavailable" }); // reaches append: within bound
@@ -860,13 +864,13 @@ describe("interleaved asynchronous operations (model only; not PostgreSQL eviden
     );
     const report = expectConsistent();
     expect(report.settledBets).toBe(1);
-    expect(derived("escrow:AQC")).toBe(0n);
+    expect(derived("escrow:XTS")).toBe(0n);
   });
 });
 
 describe("currencies are preserved per account (L-1, L-3)", () => {
   it("each bet settles in its own currency and each currency balances", async () => {
-    await grant(P1, 1_000n, "AQC");
+    await grant(P1, 1_000n, "XTS");
     await grant(P2, 1_000n, "XQA");
     const a = newBet();
     const b = newBet();
@@ -882,7 +886,7 @@ describe("currencies are preserved per account (L-1, L-3)", () => {
       }
     }
     const report = expectConsistent();
-    expect(report.balances.get("house:AQC")).toBe(-200n);
+    expect(report.balances.get("house:XTS")).toBe(-200n);
     expect(report.balances.get("house:XQA")).toBe(100n);
     expect(await balanceOf(P1, "XQA")).toEqual({
       balanceMinor: 0n,
@@ -903,9 +907,9 @@ describe("conservation over every path", () => {
     await settle(bets[2]!, "loss");
     await settle(bets[3]!, "void", 0n, 1n, { playerId: P2 });
     const report = expectConsistent();
-    expect(report.balances.get("issuance:AQC")).toBe(-20_000n);
-    expect(report.balances.get("escrow:AQC")).toBe(1_000n); // bets[4] is open
-    expect(report.balances.get("house:AQC")).toBe(1_000n - 1_500n - 39_000n);
+    expect(report.balances.get("issuance:XTS")).toBe(-20_000n);
+    expect(report.balances.get("escrow:XTS")).toBe(1_000n); // bets[4] is open
+    expect(report.balances.get("house:XTS")).toBe(1_000n - 1_500n - 39_000n);
     let total = 0n;
     for (const v of report.balances.values()) total += v;
     expect(total).toBe(0n);

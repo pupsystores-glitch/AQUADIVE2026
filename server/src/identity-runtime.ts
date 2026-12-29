@@ -3,6 +3,8 @@
 // (config.ts `parseIdentityConfig`).
 //
 // Startup fails closed: the process does not listen unless every check passes.
+//   credentials   the environment holds no credential of the ledger verifier or of the recovery tool
+//                 (P8-9 B-1; `recordCredentials`). Checked first, before the URL is even parsed;
 //   database-url  the URL must pass persistence/db.ts (postgres://, loopback host, no host
 //                 override, not NODE_ENV=production);
 //   database      the database answers (bounded by the pool's 5 s connect and statement timeouts);
@@ -57,6 +59,7 @@ import { PrivilegeMonitor, type PrivilegeEvent } from "./persistence/privilege-m
 import {
   AdvisoryPrivilegeError,
   DatabaseIsolationError,
+  forbiddenCredentials,
   IdentityRoleError,
   verifyAdvisoryPrivileges,
   verifyDatabaseIsolation,
@@ -68,7 +71,13 @@ import {
 type Pool = ReturnType<typeof createPool>;
 
 export type IdentityStartupStage =
-  "migrations-directory" | "database-url" | "database" | "migrations" | "role" | "privileges";
+  | "credentials"
+  | "migrations-directory"
+  | "database-url"
+  | "database"
+  | "migrations"
+  | "role"
+  | "privileges";
 
 export class IdentityStartupError extends Error {
   constructor(
@@ -230,11 +239,24 @@ export function identityRuntime(pool: Pool, monitor?: PrivilegeMonitor): Identit
   });
 }
 
+/**
+ * The names (never the values) of the verifier's and the recovery tool's credentials in `env`, in any
+ * case: Windows reads a variable by any spelling, and config.ts refuses only the exact one. Neither
+ * the identity runtime nor the server may hold them (P8-9 B-1, README §39.10).
+ */
+export function recordCredentials(env: Readonly<Record<string, string | undefined>>): string[] {
+  return forbiddenCredentials(env, "authority").filter((name) =>
+    /^AQUADIVE_(VERIFIER|RECOVERY)_/.test(name),
+  );
+}
+
 /** Opens and checks the identity database (fails closed, see the file comment). */
 export async function startIdentityRuntime(
   config: IdentityRuntimeConfig,
   migrationsDir: string = serverMigrationsDir(),
 ): Promise<IdentityRuntime> {
+  const foreign = recordCredentials(process.env);
+  if (foreign.length > 0) throw new IdentityStartupError("credentials", foreign.join(" "));
   let expected: MigrationFile[];
   try {
     expected = readMigrations(migrationsDir);

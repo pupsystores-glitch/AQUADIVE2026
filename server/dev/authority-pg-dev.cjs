@@ -21,7 +21,7 @@
 //      (D-O9-3, `verifyDatabaseIsolation`, again for both roles; isolate it with
 //      dev/pg-roles-dev.cjs --isolate 1), migrations that are not current, and login slots a and b that
 //      are not configured alike (P8-9 HB-2, `verifyAuthoritySlots`), or a database that differs
-//      from the exact privilege policy of all six roles (P8-9 O-6, persistence/privilege-policy.ts).
+//      from the exact privilege policy of all eight roles (P8-9 O-6, persistence/privilege-policy.ts).
 //      A refusal prints a fixed stage and detail;
 //   2. STANDBY: listen (GET /health/ready → 200 {"status":"standby"}), poll the lease every
 //      --poll-ms until acquired (prints {"standby":true,…} once). A lease that was not released is
@@ -60,6 +60,20 @@
 //      released and expires. Between checks drift is not seen. Nothing is repaired; do not restart
 //      after exit 8 before the database is corrected.
 //
+//   9. ledger verification (P8-9 Economy, Checkpoint 2, Correction B-1; only with --reconcile 1): this
+//      process verifies NOTHING itself. It reads the records of the independent verifier
+//      (dev/ledger-verifier-dev.cjs, a program of its own that you start separately) with its own
+//      login, every second (persistence/verification-admission.ts), and cannot write them. After the
+//      acquisition it waits, as the lease holder, until that verifier has verified the whole ledger
+//      in the NEW epoch: without a verifier it waits for ever and opens no round. Once a new round is
+//      no longer allowed, the planned drain of 7 follows: the open round completes, none opens after
+//      it, the lease is released, exit 9. Without the flag nothing is checked. A test of the signal,
+//      not a betting integration (P8-10). A discrepancy is cleared with dev/ledger-recovery-dev.cjs.
+//
+// Credentials (B-1): with a credential of the auditor, the verifier, the recovery role, the
+// administrator or another role in its environment it refuses to start (exit 2). The migrator's is
+// accepted only with --migrate 1, and dropped once the migrations are applied.
+//
 //   http://127.0.0.1:<port>/dev/spectate        spectator HUD (as spectate-dev.cjs)
 //   ws://127.0.0.1:<port>/dev/spectate/ws       send-only public frames
 //   http://127.0.0.1:<port>/dev/rounds          durable public round history with reveals (JSON)
@@ -72,6 +86,7 @@
 //     [--slot a|b] [--port 8796] [--chain random|vectors-A|vectors-B] [--dist <build>] [--migrate 1]
 //     [--ttl-ms 5000 --renew-ms 1000 --fence-ms 3000 --poll-ms 1000] [--stop-on-stdin-end 1]
 //     [--drain-max-ms 45000 --drain-halt-ms 5000]
+//     [--reconcile 1]
 //     [--debug-commands 1] [--allow-origin http://127.0.0.1:<vite port>]…
 //
 // --debug-commands 1 (tests): stdin lines `pause <ms>` block this process's event loop for <ms>
@@ -116,6 +131,7 @@ function parseArgs(argv) {
     drainHaltMs: 5000,
     stdinStop: false,
     debug: false,
+    reconcile: false,
     extraOrigins: [],
   };
   const int = (v, min, max, f) => {
@@ -140,6 +156,7 @@ function parseArgs(argv) {
     else if (flag === "--drain-max-ms") a.drainMaxMs = int(value, 100, 600000, flag);
     else if (flag === "--drain-halt-ms") a.drainHaltMs = int(value, 100, 600000, flag);
     else if (flag === "--stop-on-stdin-end") a.stdinStop = value === "1" ? true : fail("bad flag");
+    else if (flag === "--reconcile") a.reconcile = value === "1" ? true : fail("bad --reconcile");
     else if (flag === "--debug-commands") a.debug = value === "1" ? true : fail("bad flag");
     else if (flag === "--allow-origin") {
       if (!/^http:\/\/(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})$/.test(value)) {
@@ -179,6 +196,7 @@ async function main() {
     AUTHORITY_SLOTS,
     AuthoritySlotError,
     DatabaseIsolationError,
+    forbiddenCredentials,
     verifyAdvisoryPrivileges,
     verifyAuthoritySlots,
     verifyDatabaseIsolation,
@@ -186,9 +204,19 @@ async function main() {
   const { authorityAction, PRIVILEGE_DRIFT_EXIT_CODE, PrivilegeMonitor } = p(
     "persistence/privilege-monitor.js",
   );
+  const { RECONCILIATION_STOP_EXIT_CODE, readAdmissionRecords } = p(
+    "persistence/verification-records.js",
+  );
+  const { VerificationAdmission } = p("persistence/verification-admission.js");
   const { PersistenceReadiness } = p("persistence/readiness.js");
   const { renderMetrics } = p("persistence/metrics.js");
   const { DrainController } = p("persistence/drain.js");
+  // Names only, never a value.
+  const foreign = forbiddenCredentials(
+    process.env,
+    args.migrate ? "authority-migrating" : "authority",
+  );
+  if (foreign.length > 0) refuse("credentials", foreign.join(" "));
 
   const migrations = join(__dirname, "..", "migrations");
   const expected = readMigrations(migrations);
@@ -222,6 +250,7 @@ async function main() {
       await migrate(mp, migrations);
     } finally {
       await mp.end().catch(() => undefined);
+      delete process.env.AQUADIVE_MIGRATION_DATABASE_URL;
     }
   }
 
@@ -270,6 +299,7 @@ async function main() {
   let drain = null;
   let chain = null;
   let draining = false;
+  let roundsStopped = false; // the ledger verification allows no new round
   let staleDrain = false; // the drain began because no privilege check passed any more
   // OD-18.10: destroys every spectator socket at once (no close frame; bytes still buffered in
   // this process are discarded, never sent).
@@ -289,6 +319,7 @@ async function main() {
     if (ending) return;
     ending = true;
     if (code === 0 && staleDrain) code = 3;
+    if (code === 0 && roundsStopped) code = RECONCILIATION_STOP_EXIT_CODE;
     // Confirmed drift is final, whatever ends the process and whenever it is found.
     const exitCode = () => (monitor.stats().state === "drift" ? PRIVILEGE_DRIFT_EXIT_CODE : code);
     const say = (msg) =>
@@ -298,6 +329,7 @@ async function main() {
     // While the lease is still to be handed over the checks go on (the subscriber below).
     const handover = release !== null && lease.state === "held";
     if (!handover) monitor.stop();
+    admission?.stop();
     if (reason) say(reason);
     // Synchronous part first: nothing more is broadcast from here on.
     readiness?.markDraining();
@@ -356,6 +388,11 @@ async function main() {
     },
   });
   const probe = new PersistenceReadiness(dataPool, lease, expected, { privileges: monitor });
+
+  // Ledger verification: only what the independent verifier has on record, read as this slot.
+  const admission = args.reconcile
+    ? new VerificationAdmission((of) => readAdmissionRecords(dataPool, of), lease)
+    : null;
 
   // Planned stop: drain when this process is the publishing authority, else stop at once.
   // Idempotent: a repeated request during a drain changes nothing (OD-18.10).
@@ -419,6 +456,15 @@ async function main() {
       ...detail,
       ...(drift ? { response: drift.response, findings: drift.findings } : {}),
     });
+  });
+
+  // Fixed words and SQLSTATEs only (verification-admission.ts). Acts first, then reports.
+  admission?.subscribe(({ type, ...detail }) => {
+    if (type === "stop" && detail.reason !== "stopped" && broadcaster?.state === "running") {
+      if (!draining) roundsStopped = true;
+      void planned();
+    }
+    out({ reconciliation: type, ...detail });
   });
 
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => void planned());
@@ -486,6 +532,7 @@ async function main() {
     readiness: probe.detail(),
     lease: lease.stats(),
     privileges: monitor.stats(),
+    reconciliation: admission ? admission.stats() : null,
     stats: source ? source.stats : null,
     gate: gate ? gate.stats() : null,
     drain: drain ? (drain.report ?? drain.state) : null,
@@ -521,6 +568,16 @@ async function main() {
   const store = new RoundStore(lease);
   const recovery = await store.recover();
   if (ending) return;
+  // The ledger is verified, in this epoch and by the independent verifier, before any round can open.
+  if (admission) {
+    admission.start();
+    const allowed = await admission.settled();
+    if (ending) return;
+    if (!allowed) {
+      const { reason } = admission.stats();
+      return end(RECONCILIATION_STOP_EXIT_CODE, `no new round: ${reason}`, {});
+    }
+  }
 
   // 4. The Authority and its durable chain commitment.
   const launched = await AuthorityRelay.launch();
@@ -530,6 +587,11 @@ async function main() {
     .exited()
     .then(() => void end(3, "authority exited"))
     .catch(() => undefined);
+  // Asked synchronously right before the scheduler, which opens the rounds, is started.
+  if (admission && !admission.mayOpenRound()) {
+    const { reason } = admission.stats();
+    return end(RECONCILIATION_STOP_EXIT_CODE, `no new round: ${reason}`, {});
+  }
   const vectors = args.chain !== "random";
   const started = await relay.start({
     mode: process.env.NODE_ENV === "test" ? "test" : "development",
@@ -550,6 +612,10 @@ async function main() {
   });
   if (!lease.canPublish()) return end(5, `self-fenced: ${lease.lostReason}`);
   broadcaster.start();
+  if (admission && !admission.mayOpenRound()) {
+    roundsStopped = true; // changed since the scheduler was started
+    return void planned();
+  }
   out({
     ready: true,
     role: "authority",

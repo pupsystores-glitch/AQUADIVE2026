@@ -22,8 +22,10 @@
 //     `stale-epoch` and poisons the unit (PostgreSQL aborts the transaction on AQ001), so nothing
 //     in it commits;
 //   - a replenishment (economy.ts) of an account that may not have one, or of another amount, is
-//     refused as migration 0012 does (AQ043). NOT mirrored: the exact amount of an initial AQC grant
-//     (0012 and PgLedgerStore enforce it), because the P8-9a tests grant any amount;
+//     refused as migration 0012 does (AQ043), and so is an initial AQC grant of another amount than
+//     the economy's. Tests that need other amounts use another currency;
+//   - an open bet is looked for only if the balance is low and the 24 hours are over, as in
+//     PgLedgerStore: of several reasons to refuse, that one is named last;
 //   - `seq` comes from a counter that is never rolled back, like a database sequence: aborted units
 //     leave gaps; committed seqs strictly increase.
 //
@@ -31,15 +33,19 @@
 //   currentEpoch        the lease epoch the fence accepts (default 1n).
 //   nowMs               the store's clock, in ms (default 0n; it moves only when a test sets it): the
 //                       creation time of every transaction and the replenishment cooldown.
+//   beforeEconomy       true: an initial AQC grant of any amount is accepted, as before migration 0012.
 //   faults              faults for the next units, consumed one per unit, in order:
 //     "unavailable-before"         the unit never starts (nothing applied; `work` never runs);
 //     "unavailable-before-commit"  `work` runs, the connection drops before COMMIT (rolled back);
 //     "indeterminate-lost"         COMMIT sent, the unit did NOT commit, no answer arrives;
 //     "indeterminate-committed"    COMMIT sent, the unit DID commit, the answer is lost.
 //   failReads           playerAccount() throws LedgerStoreError "unavailable".
-//   snapshot()          a consistent copy of every committed transaction and player account.
+//   snapshot()          a consistent copy of every committed transaction and player account, as
+//                       PgLedgerStore.snapshot() returns it: without creation times.
+//   timedSnapshot()     the same with the creation times: reconcile() then checks the 24 hours too.
 import {
   isGrantAmountAllowed,
+  REPLENISHMENT_BALANCE_BELOW_MINOR,
   REPLENISHMENT_COOLDOWN_MS,
   replenishmentRefusal,
   type ReplenishmentState,
@@ -141,9 +147,12 @@ class Unit {
       const left = this.store.createdAt(t.seq) + REPLENISHMENT_COOLDOWN_MS - this.store.nowMs;
       if (left > cooldownMs) cooldownMs = left;
     }
+    const low =
+      (this.account(playerId, currency)?.balanceMinor ?? 0n) < REPLENISHMENT_BALANCE_BELOW_MINOR;
     return {
       initialGrant: own.some((t) => t.key === grantKey(playerId)),
-      unresolvedBet: own.some((t) => t.kind === "stake" && !settled.has(t.betId)),
+      unresolvedBet:
+        low && cooldownMs === 0n && own.some((t) => t.kind === "stake" && !settled.has(t.betId)),
       cooldownMs,
     };
   }
@@ -201,6 +210,12 @@ class Unit {
             )
           : "amount";
         if (refusal !== null) throw reject(`${plan.key}: replenishment refused (${refusal})`);
+      } else if (
+        plan.kind === "grant" &&
+        !this.store.beforeEconomy &&
+        !isGrantAmountAllowed("initial", plan.currency, plan.amountMinor)
+      ) {
+        throw reject(`${plan.key}: initial grant refused (amount)`);
       }
       if (isTerminalKind(plan.kind)) {
         const stake = plan.betId === null ? null : this.find(`stake:${plan.betId}`);
@@ -259,6 +274,7 @@ class Unit {
 export class MemoryLedgerStore implements EconomyStore {
   currentEpoch = 1n;
   nowMs = 0n;
+  beforeEconomy = false;
   readonly faults: LedgerFault[] = [];
   failReads = false;
   commits = 0;
@@ -320,6 +336,13 @@ export class MemoryLedgerStore implements EconomyStore {
     return {
       transactions: [...this.transactions],
       playerAccounts: [...this.accounts.values()],
+    };
+  }
+
+  timedSnapshot(): LedgerSnapshot & Required<Pick<LedgerSnapshot, "createdAtUs">> {
+    return {
+      ...this.snapshot(),
+      createdAtUs: new Map(this.transactions.map((t) => [t.seq, this.createdAt(t.seq) * 1_000n])),
     };
   }
 

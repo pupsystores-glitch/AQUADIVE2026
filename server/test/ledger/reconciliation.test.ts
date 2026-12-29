@@ -33,8 +33,8 @@ const PLAYERS = [1, 2, 3, 4].map((n) => id("a", n));
 const bet = (n: number) => id("b", n);
 
 /** The raw rows of a memory-oracle snapshot, as the reader would load them. */
-function datasetOf(store: MemoryLedgerStore, currencies = ["AQC"]): MutableDataset {
-  const snap = store.snapshot();
+function datasetOf(store: MemoryLedgerStore, currencies = ["XTS"]): MutableDataset {
+  const snap = store.timedSnapshot();
   const accounts: Row[] = [];
   const ids = new Map<string, string>();
   let next = 1;
@@ -66,7 +66,7 @@ function datasetOf(store: MemoryLedgerStore, currencies = ["AQC"]): MutableDatas
   const entries: Row[] = [];
   const rounds = new Set<string>();
   for (const t of snap.transactions) {
-    transactions.push(txRow(t));
+    transactions.push(txRow(t, snap.createdAtUs.get(t.seq)!));
     if (t.roundNumber !== null) rounds.add(t.roundNumber.toString());
     t.entries.forEach((e, i) =>
       entries.push({
@@ -89,7 +89,7 @@ function datasetOf(store: MemoryLedgerStore, currencies = ["AQC"]): MutableDatas
   };
 }
 
-function txRow(t: LedgerTransaction): Row {
+function txRow(t: LedgerTransaction, createdUs: bigint): Row {
   const s = (v: bigint | null) => (v === null ? null : v.toString());
   return {
     seq: t.seq.toString(),
@@ -104,11 +104,12 @@ function txRow(t: LedgerTransaction): Row {
     amount_minor: t.amountMinor.toString(),
     stake_minor: s(t.stakeMinor),
     entry_count: `${t.entries.length}`,
+    created_us: createdUs.toString(),
   };
 }
 
 /** Grants, an open stake and one of every settlement kind, in one currency (or two). */
-async function workload(currencies = ["AQC"]): Promise<MemoryLedgerStore> {
+async function workload(currencies = ["XTS"]): Promise<MemoryLedgerStore> {
   const store = new MemoryLedgerStore();
   const w = new InternalLedgerWallet(store);
   for (const [ci, currency] of currencies.entries()) {
@@ -216,7 +217,7 @@ describe("reconcileDataset: consistent data", () => {
   });
 
   it("two currencies reconcile independently and consistently", async () => {
-    const r = run(datasetOf(await workload(["AQC", "AQD"]), ["AQC", "AQD"]));
+    const r = run(datasetOf(await workload(["XTS", "XTU"]), ["XTS", "XTU"]));
     expect(r.discrepancies).toEqual([]);
     expect(r.totals.openBets).toBe(4);
     expect(r.totals.settledBets).toBe(8);
@@ -317,7 +318,7 @@ describe("reconcileDataset: completeness and structure", () => {
           tx_seq: t.seq,
           leg: "3",
           account_id: accountOf(d, "issuance").id,
-          currency: "AQC",
+          currency: "XTS",
           amount_minor: "7",
         });
       },
@@ -374,12 +375,12 @@ describe("reconcileDataset: completeness and structure", () => {
   });
 
   it("a duplicate idempotency key is found across currencies", async () => {
-    const d = datasetOf(await workload(["AQC", "AQD"]), ["AQC", "AQD"]);
-    const aqd = d.transactions.find((t) => t.currency === "AQD" && t.kind === "grant")!;
-    aqd.key = d.transactions.find((t) => t.currency === "AQC" && t.kind === "grant")!.key;
+    const d = datasetOf(await workload(["XTS", "XTU"]), ["XTS", "XTU"]);
+    const aqd = d.transactions.find((t) => t.currency === "XTU" && t.kind === "grant")!;
+    aqd.key = d.transactions.find((t) => t.currency === "XTS" && t.kind === "grant")!.key;
     const r = run(d);
     expect(codes(r)).toContain("duplicate-key");
-    expect(find(r, "duplicate-key")!.currency).toBe("AQD");
+    expect(find(r, "duplicate-key")!.currency).toBe("XTU");
   });
 });
 
@@ -437,7 +438,7 @@ describe("reconcileDataset: currencies and accounts", () => {
   it("entry, transaction and account currencies that disagree or are unknown", async () => {
     await expectFinding(
       (d) => {
-        legsOf(d, txOf(d, "grant").seq)[0]!.currency = "AQD";
+        legsOf(d, txOf(d, "grant").seq)[0]!.currency = "XTU";
         txOf(d, "grant", 1).currency = "ZZZ";
         accountOf(d, "player", PLAYERS[3]).currency = "QQQ";
       },
@@ -482,7 +483,7 @@ describe("reconcileDataset: currencies and accounts", () => {
     await expectFinding(
       (d) => {
         d.currencies[0]!.is_play_money = false;
-        d.currencies.push({ code: "AQD", minor_exponent: "19", is_play_money: true });
+        d.currencies.push({ code: "XTU", minor_exponent: "19", is_play_money: true });
       },
       ["currency-invalid"],
     );

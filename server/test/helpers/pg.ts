@@ -3,7 +3,7 @@
 // Set AQUADIVE_PG_TEST_URL to a LOOPBACK superuser URL (e.g. postgres://aquadive:…@127.0.0.1:55432/postgres).
 // Without it the PostgreSQL suites are skipped (reported as skipped, never as passed). Each call of
 // `freshDatabase()` creates its own database, applies server/migrations AS aquadive_migrator (the
-// least-privilege roles of migrations 0003, 0009 and 0011, bootstrapped once per cluster by the
+// least-privilege roles of migrations 0003, 0009, 0011 and 0013, bootstrapped once per cluster by the
 // superuser of the test URL, as P8-9 D-6 requires), and drops it in `drop()`.
 //
 // Role passwords for the test cluster are derived from the administrator password with HMAC, so
@@ -73,7 +73,7 @@ export function roleUrl(url: string, role: RoleKey): string {
 }
 
 let rolesReady: Promise<void> | null = null;
-/** Creates / updates the six roles once per worker (serialized cluster-wide by roles.ts). */
+/** Creates / updates the eight roles once per worker (serialized cluster-wide by roles.ts). */
 export function ensureRoles(): Promise<void> {
   rolesReady ??= (async () => {
     const admin = new Client({ connectionString: PG_URL });
@@ -90,8 +90,19 @@ export function ensureRoles(): Promise<void> {
           reader: rolePassword("reader"),
           identity: rolePassword("identity"),
           auditor: rolePassword("auditor"),
+          verifier: rolePassword("verifier"),
+          recovery: rolePassword("recovery"),
         },
-        { migrator: 32, app: 180, appB: 64, reader: 32, identity: 64, auditor: 32 },
+        {
+          migrator: 32,
+          app: 180,
+          appB: 64,
+          reader: 32,
+          identity: 64,
+          auditor: 32,
+          verifier: 32, // 1 in operation: 0013's rules rely on it
+          recovery: 8,
+        },
       );
     } finally {
       await admin.end();

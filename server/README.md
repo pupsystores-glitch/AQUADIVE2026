@@ -2188,7 +2188,7 @@ If a step changes production source, a migration or the policy, the steps that d
 
 ## 38. AquaCoin economy: migration 0012, Checkpoint 1 (2026-12-29)
 
-**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun (§38.6).** The full regression was **not** run: it is deferred to the consolidated qualification after the remaining checkpoints. This is Windows development evidence, not Linux qualification and not production readiness. Nothing in the server calls the ledger or this economy yet. Local on top of `041d2a0`; uncommitted at the time of writing. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun (§38.6).** The full regression was **not** run: it is deferred to the consolidated qualification after the remaining checkpoints. This is Windows development evidence, not Linux qualification and not production readiness. Nothing in the server calls the ledger or this economy yet. Local on top of `041d2a0`; uncommitted at the time of writing (since committed locally as `08c7273`). **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 **Play money only:** AQC has no real-money value. It cannot be deposited, withdrawn, converted or transferred between players.
 
@@ -2288,6 +2288,8 @@ Some of these files are unit tests that need no database. 65 of the 88 server te
 
 ### 38.7 Limitations and deferred work
 
+**Update, Checkpoint 2 (§39), 2026-12-29:** the test oracle now enforces the initial AQC amount; reconciliation checks the 24 hours; the open-bet query runs only for an account with a low balance whose 24 hours are over; scheduled reconciliation and its stop signal exist but are **not PostgreSQL-qualified**. The text below describes Checkpoint 1.
+
 **Known limitations:**
 
 - **Test oracle:** `MemoryLedgerStore` accepts any initial AQC amount, because older tests grant arbitrary ones. A correction in the helper needs changes in six test files, three of them outside this checkpoint. No product path is affected.
@@ -2303,3 +2305,375 @@ Some of these files are unit tests that need no database. 65 of the 88 server te
 - Full regression, then Linux qualification: the consolidated qualification.
 
 **Unverified:** Linux; behaviour with long account histories; rollback of 0012; an older build against a 0012 database.
+
+## 39. Scheduled ledger verification and the stop signal, Checkpoint 2 (2026-12-29)
+
+**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed (§39.9). **Correction B-1 (§39.10): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, migration 0013 unchanged).** **Blocker before P8-10 integration: D-6**, the gap between a record and the Authority's next read. §39.2 to §39.8 describe the code with B-1; the test results of Stages B to D are from before it. The full regression was not run. Uncommitted, on top of `08c7273`. **Not connected to live play:** only the development harness uses it, and only with `--reconcile 1`. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 39.1 Owner decisions
+
+| Decision           | Content                                                                                                                                                                                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **R-1**            | An incremental check every 60 seconds. Its evidence is valid for at most 3 minutes, counted from the beginning of the check                                                                                                                                                                       |
+| **R-2**            | A full check: alert when the last completed one is older than 24 hours, no new round when it is older than 72 hours                                                                                                                                                                               |
+| **R-3**            | A discrepancy is cleared manually, with the owner's approval, on record, for exactly that finding, **and only after a new verification of the whole ledger finds nothing.** There is no bypass                                                                                                    |
+| **Correction A**   | No round before the running process has itself verified the whole ledger. Repeated after a restart, a takeover or a change of the lease epoch. No record on file and no time limit replaces it                                                                                                    |
+| **Correction B-1** | Architecture approved in principle (2026-12-29): an independent verifier, records the Authority's login cannot write, a separate recovery login. Design, migration 0013 and the 32 paths approved the same day (D-1 to D-5, §39.10). Implemented; focused Windows PostgreSQL qualification passed |
+| **Correction B-2** | Signed evidence under another administrator is required before any deployment beyond isolated local play-money development. Not required to begin local P8-10 work                                                                                                                                |
+| **R-2, clarified** | A failed or incomplete full check stops new rounds at once. The 72 hours bound only a check that makes normal progress; they are never a grace period                                                                                                                                             |
+| **S-4**            | **Not approved.** Correction A is not relaxed                                                                                                                                                                                                                                                     |
+| **P8-10**          | A database rule that refuses to open a round without valid evidence must be evaluated as a mandatory design decision before live integration                                                                                                                                                      |
+
+The code accepts stricter values for R-1 and R-2, never looser ones.
+
+**Consequence of R-3:** a finding that is still in the ledger cannot be cleared, whoever approves it. The ledger is append-only, so a bad row that cannot be corrected by an approved repair stops new rounds permanently.
+
+### 39.2 Parts
+
+| File                                            | Role                                                                                                                            |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `src/ledger/verification.ts`                    | Pure: the ledger in consecutive parts, the hash chain, the position on record as a condition                                    |
+| `src/persistence/ledger-verifier.ts`            | Reads one part as `aquadive_auditor`, in a verified read-only snapshot                                                          |
+| `src/persistence/reconciliation-monitor.ts`     | The verifier's schedule: one monitor per lease epoch                                                                            |
+| `src/persistence/verification-records.ts`       | Writes the records as `aquadive_verifier`; reads them; the clearance as `aquadive_recovery`                                     |
+| `src/persistence/verification-admission.ts`     | The Authority's signal `mayOpenRound()`, from the records only                                                                  |
+| `migrations/0013_p8_9_verification_records.sql` | The three protected tables, their guards and grants, the import of old discrepancies                                            |
+| `dev/ledger-verifier-dev.cjs`                   | The verifier process                                                                                                            |
+| `dev/ledger-recovery-dev.cjs`                   | The recovery tool, run by hand                                                                                                  |
+| `dev/authority-pg-dev.cjs`                      | `--reconcile 1`: wait until the records allow a round, then play; when the signal goes false, the planned drain and exit code 9 |
+
+### 39.3 Checks
+
+The verifier process makes all of them; the Authority makes none.
+
+- **Size:** a part holds at most 20,000 transactions; the ledger may hold any number.
+- **At every start, and for every new lease epoch:** read the records, verify the whole ledger from its first transaction and compare its history at the position on record, then verify what came meanwhile. Only then can a round open.
+- **Incremental check:** continues from the last verified position. It compares the stored balance of every account it touched, and the sum of all balances per currency. PostgreSQL computes the stored sum over every account each time; the derived sum is a running total. A full check also adds up the derived balances again and compares them with that total.
+- **Full check:** starts from the first transaction, compares every account, and must have the same history (position, count, hash chain, totals, open stakes) as the incremental check at its position. After the one at the start, another begins every 12 hours, in the background. Its progress is not saved: after a restart **or a failure** it begins again from the first transaction, as a new run.
+- **Late commits:** a lower `seq` can commit after a higher one. The reader takes the highest visible `seq`, then waits until every transaction that was writing to the ledger at that moment has ended, at most 5 seconds. Otherwise the check is incomplete.
+- **24 hours:** `reconcile()` checks them to the microsecond, also when the earlier replenishment lies in an earlier part.
+- **Initial AQC grant:** a wrong amount is a discrepancy. A grant from before migration 0012 was applied is historical and keeps its amount.
+- **Position on record:** the newest consistent result. For a new verifier or epoch it is only a condition: the full check stops exactly there and must have the same count and chain, however many accounts changed since. No state is made from it. It stays a condition until a full check is complete, also after failures. A ledger that contradicts it, or does not reach it, is a discrepancy that can never be cleared (D-3).
+
+The 12 hours, 5 seconds and exit code 9 are implementation choices, not owner decisions.
+
+### 39.4 The signal
+
+The Authority reads the records every second, in one query. `mayOpenRound()` is synchronous, sends no query, and is `false` unless all six conditions of §39.10 ("What the Authority does") hold. Ages come from the database's clock and count from the **beginning** of a check.
+
+- **A discrepancy, or a check that failed or was incomplete,** stops new rounds at the next read, however fresh the last evidence is. Only a later completed check of the same kind restores the signal; a discrepancy is final for the process.
+- **Records that cannot be read** stop new rounds at the first failed read (`records-unavailable`).
+- **Silence** (the verifier ended, hangs, or cannot write its records) stops them when the last incremental evidence is 180 seconds old. Retries, restarts and failed checks never extend evidence.
+- **A full check that makes normal progress** does not stop anything: a warning when the last completed one is older than 24 hours, a stop when it is older than 72 hours.
+- **A lost lease or another epoch** is final for the process (`authority-changed`), also for an answer that arrives afterwards. The successor begins from nothing.
+- **The open round** is not touched. The harness lets it finish and releases the lease.
+- **Clocks:** the time since a read is taken from the monotonic and the wall clock, and the larger one counts. If the two move apart by 1 second or more, the last read is void and rounds wait for a new one.
+
+### 39.5 Records
+
+The verifier records each check when it begins, **before** it reads the ledger, and when it ends (`verification_runs`, `verification_results`, §39.10). The database stamps time and login. A finding holds codes, currencies, counts and up to 20 transaction seqs per code; no player and no amount.
+
+The `reconciliation.*` rows that Stages B to D wrote to `audit_log` are history. Migration 0013 imports every discrepancy among them as open. Nothing reads them for a decision and nothing writes them any more.
+
+### 39.6 Clearing a discrepancy (R-3)
+
+1. Stop every Authority. Investigate and, if approved, repair.
+2. Restart the verifier and wait for its full check. If the finding is still there, it is recorded again and the verifier exits 9.
+3. `node dev/ledger-recovery-dev.cjs --list 1` shows the open discrepancies and the newest full result.
+4. `node dev/ledger-recovery-dev.cjs --clear <result>:<fingerprint> --evidence-run <run> --approval <reference>`. The reference names a document or ticket, not a person.
+5. Exit 0: cleared. Exit 9: refused, nothing changed. Exit 2: not started. Exit 1: failed; look with `--list 1`.
+
+One command clears one discrepancy; every other open one still stops. Do not restart the verifier in a loop: each start records a persisting finding again, and each record needs its own clearance. Lost or rewritten history cannot be cleared at all.
+
+### 39.7 Corrections to Checkpoint 1
+
+- **Open-bet query:** the store now looks for an open bet only if the balance is low and the 24 hours are over. If several reasons apply, a refusal therefore names the open bet last.
+- **Test oracle:** `MemoryLedgerStore` enforces the initial AQC amount. Older tests that grant other amounts use a test currency.
+
+### 39.8 Limitations
+
+- **A stolen Authority login** can no longer write a record that counts: this closes the gap of Stages B to D, in which a false journal could hide that the newest history was deleted. Shown on PostgreSQL in Stage B (§39.10).
+- **The Authority process** evaluates the signal itself. Whoever controls that process can ignore it, until a rule in the database refuses the round (P8-10). It no longer holds the auditor's login.
+- **Without `--reconcile 1`** the harness checks nothing.
+- **Start:** its duration grows with the whole ledger and was not measured. The Authority holds its lease and waits meanwhile.
+- **A transient failure in a full check** keeps new rounds closed until a new one, from the first transaction, is complete, which on a large ledger can take long. A single failed read of the records is enough for a playing harness to drain and exit 9.
+- **Memory** grows with the number of accounts (§39.11, S-2).
+- **The clock** is the database's: a jump forward deceives the store and the check alike.
+- **A second settlement** of a bet that was settled in an earlier part is reported as `stake-missing`.
+
+### 39.9 Stages B, C and D (2026-12-29)
+
+History: the state **before** Correction B-1. The journal, the cursor and the harness's clearing described here no longer exist. Tests of B-1: §39.10.
+
+**Stage B, defects fixed.** In production code:
+
+1. An incomplete incremental check did not stop new rounds until the last evidence expired. It now stops them at once.
+2. A wrong initial AQC grant was not found. It is now, except for grants from before migration 0012.
+
+In tests: two cases expected one clearance to be enough; the server ended an idle test writer after 2 seconds (the default in `persistence/db.ts`), before the 5-second wait under test was over; a mock made the full check loop; the in-memory ledger's snapshot had creation times that the PostgreSQL one lacks.
+
+**Stage C, Correction A** (`src/persistence/reconciliation-monitor.ts`):
+
+- Admission needs a full check completed by this process, at every start. The recorded age no longer counts.
+- The state built from the cursor is replaced by the full check's own before the first incremental check.
+- Everything is bound to the lease epoch; loss or change is final, also for results that are still under way.
+- A cursor that could not be compared was dropped at the next attempt. It is now compared again.
+
+**Stage C, tests** (o9 cluster, disposable databases):
+
+| Files                                                       | Distinct cases | Passed |
+| ----------------------------------------------------------- | -------------- | ------ |
+| `reconciliation-monitor.test.ts` (no database)              | 49             | 49     |
+| `verification.test.ts` (no database)                        | 25             | 25     |
+| `boundaries.test.ts` (no database)                          | 24             | 24     |
+| `pg-verifier.test.ts`                                       | 22             | 22     |
+| `authority-e2e.test.ts`, the ledger-verification cases only | 8              | 8      |
+
+One end-to-end case failed once and passed after a change to the test. It counted a round that was admitted but never opened as interrupted; a drain withdraws such a round by design. The other 43 end-to-end cases were not run in Stage C. Eight deliberate defects were inserted in memory: seven failed assertions of the monitor tests, and one made the run crash. A probe repeated the Stage B attack: on a damaged ledger, false records allowed a round for 0 ms, and also not when the full check never completes (checked up to 73 hours). The loss of the newest history could still be hidden.
+
+**Stage D, corrections:**
+
+1. **S-1:** the state is no longer rebuilt from the cursor. `resume()`, its three queries and its limit of 20,000 changed accounts are gone; the full check reaches the cursor's position and compares every field there. A repeated start also reads a new horizon; with the old one, a start that failed after more than 20,000 further changes could have stayed closed.
+2. **S-3, in memory:** running totals; the balance maps of successive parts share their unchanged part instead of being copied. The SQL sum stays.
+3. **R-2:** a failed or incomplete full check stops at once (§39.4).
+
+**Stage D, tests** (o9 cluster, disposable databases):
+
+| Files                                                                                                 | Distinct cases | Passed |
+| ----------------------------------------------------------------------------------------------------- | -------------- | ------ |
+| `pg-verifier.test.ts`                                                                                 | 24             | 24     |
+| `pg-reconciler.test.ts`                                                                               | 34             | 34     |
+| `authority-e2e.test.ts`, the ledger-verification case only                                            | 1              | 1      |
+| `reconciliation-monitor.test.ts` (no database)                                                        | 57             | 57     |
+| `verification.test.ts` (no database)                                                                  | 27             | 27     |
+| `boundaries`, `economy`, `pg-reconciler-units`, `reconcile`, `reconciliation`, `wallet` (no database) | 278            | 278    |
+| `property.test.ts` (no database)                                                                      | 4              | 4      |
+
+The new case for a restart behind a stale cursor failed once and passed after a change to the test, which had counted the stop of its own `close()`. It opens behind 20,000 and behind 20,001 changed accounts, and stays closed when a row from before the cursor was changed. Thirteen deliberate defects were inserted in memory. Twelve were found; the other one led to a new case, which finds it.
+
+**Deferred:** S-2, any measurement on a large ledger, the full regression, large property runs, Linux.
+
+### 39.10 Correction B-1: independent verification records
+
+**Status: IMPLEMENTED LOCALLY, uncommitted, on top of `08c7273`; focused Windows PostgreSQL 16.16 qualification PASSED (Stage B, 2026-12-29, disposable databases); not finally accepted.** Full regression, Linux and any large ledger: NOT RUN. **Goal:** no Authority login can create, change, delete or approve verification evidence, and no Authority process can start, stop or steer the verifier.
+
+Two changes against the earlier proposal. Each run is recorded when it **begins** as well as when it ends, so that a failed or abandoned one is visible. The cursor is no longer stored as a document: since S-1 a position, a count and a chain are enough.
+
+#### Processes and credentials
+
+| Process                                                        | Database logins                                                             | Must not hold                             |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------- |
+| **Authority** (slot a or b)                                    | `aquadive_app` or `aquadive_app_b`                                          | auditor, verifier, recovery, migrator     |
+| **Verifier** (`dev/ledger-verifier-dev.cjs`)                   | `aquadive_auditor` to read the ledger; `aquadive_verifier` to write records | either Authority slot, recovery, migrator |
+| **Recovery tool** (`dev/ledger-recovery-dev.cjs`), run by hand | `aquadive_recovery`                                                         | everything else                           |
+
+- Each program refuses to start (exit 2) if the environment holds a credential from its right-hand column. `AQUADIVE_AUDITOR_DATABASE_URL` is removed from the Authority.
+- The server (`src/main.ts`) and the identity runtime refuse the verifier's and the recovery tool's credentials, by name and in any spelling, before they connect (exit 1). Windows reads a variable whatever its case; the check for unknown variables only knew the exact names.
+- The Authority does not launch, signal or configure the verifier. There is no socket, pipe, file or request row between them. The verifier finds a new epoch by reading the lease row every second.
+- **Limit:** two processes under one operating-system account can read each other's environment and end each other. On the isolated development machine this is accepted. Anything beyond it needs separate accounts or hosts (decision D-4).
+
+#### Migration 0013 and the tables
+
+One file, `0013_p8_9_verification_records.sql`: three tables, two guard functions with their triggers, the existing `append_only` triggers, indexes, exact grants, the import of old discrepancies, a self-check. It changes no existing table, trigger, function or index, and does not touch the round tables. It refuses to run without the two new roles.
+
+| Table                     | One row is                                                                                     | Important rules (enforced by the database)                                                                                                                                                                                                                                                                                            |
+| ------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verification_runs`       | the **beginning** of a check: verifier instance, kind (`full`, `incremental`), authority epoch | time and login are stamped; the epoch must be the current one; an incremental run needs an earlier consistent full run of the same instance and epoch                                                                                                                                                                                 |
+| `verification_results`    | the **end** of one run, at most one per run: `consistent`, `discrepancy` or `incomplete`       | `consistent` needs position, count and chain; `discrepancy` needs fingerprint and findings (codes, currencies, counts, seqs; no player, no amount); `incomplete` needs a fixed word; the epoch must still be current; a consistent position is never lower than an earlier one, and at the same position count and chain are the same |
+| `verification_clearances` | the owner's clearance of **one** discrepancy                                                   | at most one per discrepancy; names a consistent **full** run that began after the discrepancy was recorded and is the newest full result; approval reference required                                                                                                                                                                 |
+
+All three are append-only: no UPDATE, DELETE or TRUNCATE for anyone but an administrator who disables the triggers.
+
+Migration 0013, SHA-256: `61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e`. SQLSTATEs: `AQ050` run refused, `AQ051` result refused, `AQ052` clearance refused, `AQ010` precondition, `AQ011` self-check, `AQ002` append-only.
+
+#### Where the implementation differs from the approved design
+
+Points 2 to 5 are stricter than the design; the others are clarifications or consequences.
+
+1. A `discrepancy` or `incomplete` result is accepted also after the epoch has changed, so that a finding is not lost. Only `consistent` needs the current epoch.
+2. `consistent` is refused if a later run of the same kind, or a run of another instance, has begun since.
+3. An instance that recorded a discrepancy may begin no further run of any kind.
+4. A clearance is refused also after any **later** discrepancy, and must repeat the fingerprint.
+5. **D-3:** `cursor-ledger-mismatch`, `history-chain-mismatch` and `legacy-record-malformed` can never be cleared, not even after the original rows were restored. The design had allowed that last case. Imported journal rows with these codes, which an Authority login could have forged, are permanent stops too.
+6. An imported journal row that cannot be read becomes `legacy-record-malformed`; none is dropped.
+7. A failed full check begins again from the first transaction. Before, the verified parts stood; on a large ledger a failure now costs the whole duration.
+8. The order of the guard checks relies on the connection limit of 1 of `aquadive_verifier`, not on a lock.
+
+#### Privileges
+
+| Role                                                               | `runs`                                 | `results`                                    | `clearances`                                              | Other new privileges                                                                      |
+| ------------------------------------------------------------------ | -------------------------------------- | -------------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `aquadive_verifier` (new)                                          | SELECT, INSERT (instance, kind, epoch) | SELECT, INSERT (all but the stamped columns) | SELECT                                                    | SELECT `authority_lease (game, epoch)`, `schema_migrations (version, sha256, applied_at)` |
+| `aquadive_recovery` (new)                                          | SELECT                                 | SELECT                                       | SELECT, INSERT (result, fingerprint, clean run, approval) | SELECT `schema_migrations (version, sha256)`                                              |
+| `aquadive_app`, `aquadive_app_b`                                   | SELECT                                 | SELECT                                       | SELECT                                                    | none                                                                                      |
+| `aquadive_auditor`, `aquadive_reader`, `aquadive_identity`, PUBLIC | none                                   | none                                         | none                                                      | none                                                                                      |
+
+- Both new roles: LOGIN, NOINHERIT, no elevated attribute, no membership, no ownership, CONNECT on this database only, no advisory-lock function. Each may execute only the guard functions that its own inserts fire, as in every earlier migration.
+- Neither can read the ledger, a player or a session. Only the auditor reads the ledger, and it stays a role that can write nothing.
+- `aquadive_verifier` gets a connection limit of 1: a second verifier cannot connect.
+- The exact privilege policy (O-6) grows from six to eight roles and covers the new tables, triggers and functions. The verifier runs the same monitor on itself and stops on drift.
+
+#### Verifier life cycle
+
+Exit codes: 2 start refused; 9 a discrepancy is on record; 8 privilege drift; 3 no privilege check for 30 seconds; 0 stopped by SIGINT, SIGTERM or, with `--stop-on-stdin-end 1`, the end of stdin.
+
+1. **Start:** environment check, role and privilege check, migrations check. Any failure: exit, nothing written.
+2. **New instance id.** Nothing is taken over from an earlier instance except the condition in step 4.
+3. **Wait for an epoch** above 0. For each new epoch: a full check from the first transaction, begun under that epoch, then an incremental one. This keeps Correction A: every restart, takeover or change of epoch repeats the whole verification.
+4. **Condition:** the full check must have the recorded count and chain at the newest consistent position on record, and the ledger must reach it.
+5. **Periodic:** incremental every 60 seconds, full every 12 hours, as in §39.3. Every run is recorded at its beginning and its end.
+6. **Discrepancy:** recorded; the instance makes no further run and exits.
+7. **Failure:** recorded as `incomplete` and repeated. If the record cannot be written, the evidence expires.
+
+#### What the Authority does
+
+It reads the records every second in one query, with ages by the database's clock, and adds the time since that query **began**. `mayOpenRound()` stays synchronous and is `false` unless all of this holds:
+
+1. No discrepancy without a clearance, in any epoch.
+2. The newest finished full run of the **own** epoch is consistent and began at most 72 hours ago (warning from 24 hours).
+3. The newest finished incremental run of the own epoch is consistent, began at most 180 seconds ago, and is of the same instance as that full run.
+4. No run after them was abandoned: begun, without a result, and followed by another one of its kind or by another instance.
+5. The last read succeeded and is at most 5 seconds old.
+6. The lease is held in that epoch.
+
+| Situation                                             | New rounds stop                                                                               |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Discrepancy, or a failed or incomplete run on record  | at the next read: about 1 second                                                              |
+| Records cannot be read (database, network, privilege) | at the first failed read; at the latest 5 seconds after the last good one                     |
+| Verifier ends, hangs or cannot write                  | when its last incremental evidence is 180 seconds old                                         |
+| Verifier restarts                                     | when the new instance begins its first run. For a playing harness that means drain and exit 9 |
+| Verifier was never started, or the epoch is new       | nothing opens at all                                                                          |
+| Full check runs normally but long                     | warning at 24 hours, stop at 72 hours                                                         |
+
+An open round completes, as today. Between a discrepancy and the next read a round can still open (about 1 second). Only a rule in the database closes that gap and the case of an Authority that ignores the signal; that is the mandatory P8-10 decision. The tables are indexed so that such a rule can read them cheaply. 0013 does not contain it.
+
+#### Evidence and position
+
+- Evidence counts only from the row's **beginning**, stamped by the database, never from a time a process reports.
+- The trusted position is the newest consistent result. Only the verifier login can write it, it cannot move backwards, and it is a condition for the next full check, never a replacement for it.
+- The `reconciliation.*` rows in `audit_log` stay as history and are no longer read for any decision.
+
+#### Manual recovery
+
+1. Stop every Authority. Investigate; repair only with approval.
+2. The verifier, restarted, makes a full check. It can do so without an Authority: the last epoch stays the current one.
+3. If that run is consistent, the owner runs the recovery tool with the discrepancy, its fingerprint and the approval reference. The database checks the conditions in the table above.
+4. The next Authority start is a new epoch and needs a new full check.
+
+The verifier can prove but not clear; the recovery login can clear but not prove; the Authority can do neither. **R-3 is unchanged:** a finding that is still in the ledger cannot be cleared. Lost or rewritten history does not match the recorded position and is a permanent stop, whatever is restored later (decision D-3).
+
+#### Compatibility and rollback
+
+- **Order, with no Authority, identity runtime or verifier running:** verified backup; role bootstrap with the two new passwords; migration 0013; new build; new credentials; start the verifier, then the Authority. Between bootstrap and migration no older runtime may start: its privilege policy refuses the new roles, as intended.
+- **Old code on a 0013 database** and **new code on a 0012 database** both refuse to start (migration check).
+- **Import:** every `reconciliation.discrepancy` on record becomes an open discrepancy, including those cleared earlier, because an Authority login could have forged the clearance. Cursors, full-check records and clearances are not imported.
+- **Failure of the migration** applies nothing: it is one transaction with a self-check.
+- **Rollback:** the verified backup from before 0013, or an approved forward migration that removes the tables, grants and policy entries. Reverting the code is not enough. The two roles belong to the cluster; removing them is a separate step.
+- **Growth:** two small rows per minute, about one million a year. No deletion is designed.
+
+#### Exact file allowlist (B-1, approved)
+
+**Production and tools**
+
+- New (5): `migrations/0013_p8_9_verification_records.sql`, `src/persistence/verification-records.ts` (writes and reads the records), `src/persistence/verification-admission.ts` (the Authority's signal), `dev/ledger-verifier-dev.cjs`, `dev/ledger-recovery-dev.cjs`
+- Changed (7): `src/ledger/verification.ts` (the cursor document goes), `src/persistence/reconciliation-monitor.ts` (records instead of the journal; clearing goes), `src/persistence/ledger-reconciler.ts` (expected migrations only), `src/persistence/roles.ts`, `src/persistence/privilege-policy.ts`, `dev/authority-pg-dev.cjs`, `dev/pg-roles-dev.cjs`
+
+**Tests**
+
+- New (3): `test/persistence/verification-admission.test.ts` (no database), `test/ledger/pg-verification-records.test.ts`, `test/persistence/verifier-e2e.test.ts`
+- Changed (15): `test/helpers/pg.ts`, `test/identity/runtime.test.ts`, `test/ledger/{boundaries,pg-economy,pg-reconciler-units,pg-verifier,verification}.test.ts`, `test/persistence/{authority-e2e,hardening,holder-binding,lease,privilege-drift,privilege-policy,reconciliation-monitor,security-roles}.test.ts`
+
+**Documentation (2):** this file and `docs/09_BACKEND_ARCHITECTURE.md`. Total: 32 paths.
+
+**Added for Stage B (2, approved 2026-12-29), only to refuse credentials:** `src/identity-runtime.ts` and `src/main.ts`.
+
+Each changed test was checked for what it pins: the list of migrations, the roles, the exact grants of `aquadive_app`, the auditor's URL, or the removed journal. No longer on the list, because they pin none of these: `pg-ledger.ts`, `pg-fence-race`, `pg-reconciler`, `pg-schema`. A further file needs a new approval.
+
+#### Tests of Stage A (no database)
+
+| Files                                     | Passed | Skipped (need PostgreSQL) |
+| ----------------------------------------- | ------ | ------------------------- |
+| `test/ledger` and `identity/runtime`      | 536    | 131                       |
+| `test/persistence`, without the two below | 408    | 138                       |
+| `verifier-e2e.test.ts`                    | 20     | 3                         |
+| `authority-e2e.test.ts`                   | 42     | 8                         |
+
+None failed. Of 24 deliberate defects inserted in memory, 23 were found; three of them only after a test was sharpened. The other one changes nothing: the next line repeats the check.
+
+#### Focused qualification plan (B-1)
+
+Points 1 to 8 are done (results below). Point 9 needs its own authorization.
+
+1. **Without a database:** each admission rule and each row of the failure table; clocks; a late answer after the lease was lost.
+2. **Migration:** first run, repetition, refusal without the roles, upgrade from 0012 with open, cleared and false journal records, exact grants, each self-check.
+3. **Privileges:** every role against every table with insert, update, delete and truncate; stamped columns supplied by the caller; a stale and a future epoch.
+4. **Guards:** result without a run, second result, lower position, another chain at the same position, incremental without a full run, clearance without a later clean run, twice, by the verifier, by an Authority login.
+5. **Attacks:** the Stage B and C probes again, the hidden loss of the newest history included, now with the Authority's login and lease.
+6. **End to end, separate processes:** verifier never started, killed during each kind of run, restarted, started twice; Authority restart and takeover; a discrepancy during a round; recovery.
+7. **Drift:** privilege policy and monitor for eight roles, and for the new triggers.
+8. **Backup and restore** of a disposable database.
+9. Afterwards, with separate authorization: the consolidated full regression, which a migration requires, then Linux.
+
+#### Results of Stage B (Windows, PostgreSQL 16.16, 2026-12-29)
+
+1,192 distinct cases in 26 test files: 1,192 passed, 0 failed, 0 skipped. Two of them failed first, both through the test, and passed after its correction:
+
+1. `lease.test.ts` did not expect the verifier's SELECT on `authority_lease (game, epoch)`, which 0013 grants on purpose.
+2. `privilege-drift.test.ts` left one connection open per check and ran into the recovery role's connection limit of the test cluster.
+
+Production code of B-1 and migration 0013 needed no correction. Beyond the test files, probes with real programs showed:
+
+- **Migration:** on a populated 0012 database every old row, object and sequence stays the same. Only the verifier's lease read and USAGE on the schema for the two roles are added. A killed connection, a lock timeout and two failed self-checks each left nothing behind. Of two concurrent first runs one applies everything, the other nothing.
+- **Verifier:** on a takeover the running verifier verifies the new epoch from the beginning, and the successor waits for it. A full check that spans a change of the epoch is recorded as incomplete (`AQ051`). A verifier that was killed leaves a run without a result.
+- **Records that cannot be written or read:** without published results no round opens. When reads hung, a playing Authority stopped after 2.4 seconds (limit: 5), let its round finish and ended with exit 9.
+- **Recovery:** every wrong clearance was refused. After lost history was put back exactly and verified completely, the clearance was still refused and the Authority still ended with exit 9 (D-3).
+- **Backup and restore** (`pg_dump -Fc`, `pg_restore` into a new, prepared, empty database): rows, objects, privileges and sequences identical; open findings stay open; no round before a new full check in a new epoch. The original was not changed. A finding recorded **after** the backup is missing from the restored copy: B-2.
+
+Known, not changed: `src/persistence/migrate.ts` does not listen for an error on its connection. If the server cuts it during a migration, nothing is applied, but the calling program can end with a raw Node error. The file is not on the list and the behaviour is older than B-1.
+
+#### Repeated findings: proposed design (NOT IMPLEMENTED, needs approval)
+
+Three starts of the verifier on one damaged ledger gave three records with the same fingerprint and the same findings, and so three clearances by hand. The records are correct: each is one observation. Only the work multiplies.
+
+- **Proposal:** the recovery tool gets a second form of `--clear` for **one** named finding and every open record **identical** to it, with the same fingerprint **and** the same findings. It writes one clearance per record, all in one transaction, all naming the same approval and the same clean full run.
+- **Nothing is weakened:** the unchanged guard of 0013 judges every single row, the clean run must be later than the last of the records, permanent findings stay permanent, and one refusal rolls everything back. No record is merged, hidden or left out. No migration and no change to the Authority.
+- **Shown by a probe:** three identical records were cleared this way; with a different finding among them nothing was cleared.
+- **Not proposed:** leaving out the repeated record. The verifier would then have to decide which finding is new, and the newest evidence of a finding would be missing.
+- A finding whose counts or samples changed has another fingerprint and stays a case of its own.
+
+#### Owner decisions (2026-12-29)
+
+| No.     | Decision                                                                                                                                                       |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **D-1** | **Approved:** this design, migration 0013 and exactly the 32 paths                                                                                             |
+| **D-2** | **Approved:** every old discrepancy is imported as open, cleared ones included. An old clearance is not trusted evidence                                       |
+| **D-3** | **Approved:** confirmed loss or rewriting of history is a permanent stop. A way to accept a new history needs its own approved design and independent evidence |
+| **D-4** | **Approved:** separate operating-system accounts are deferred for isolated local development only. They and B-2 are mandatory before anything beyond it        |
+| **D-5** | **Approved for local qualification:** at most 180 seconds until a silent verifier stops new rounds. Known failures and unreadable records stop at once         |
+| **D-6** | **OPEN: mandatory blocker before any P8-10 integration.** The database rule for opening a round. Admission is not instantaneous (below)                        |
+
+#### What remains even with B-1
+
+- The schema owner, a superuser, or the restore of an old backup can change ledger and records together. B-2 answers this: after each full run the verifier signs position, count, chain and run id with a key that is not in the database, and appends them to a store under another administrator's control. At every start a ledger behind that store is a discrepancy.
+- A stolen verifier login can write false runs. It cannot clear, move the position back or change the ledger.
+- An error in the verifier's own rules is not found by it. Both programs come from the same source tree.
+- An Authority can block verification, for example with a transaction that does not end. That stops new rounds; it never opens one.
+- **D-6, unresolved, blocks P8-10 integration:** admission is not instantaneous. The Authority reads once per second, so a round can still open for about one second after a stop is on record. If a read hangs instead of failing, the last good one counts for up to 5 seconds.
+- Under one operating-system account a process can read another one's environment or end it (D-4).
+- A large jump forward of the clock can end the full evidence until the next full check.
+
+### 39.11 Scalability (nothing was measured)
+
+**State after Stage D:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **deferred** to a stage of its own. S-4 is **not approved**. The table keeps the original analysis.
+
+| Problem                                                                                                                                | Proposed correction                                                                                                                                                                                                                                                                                                                                                                                                                                    | Needs                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| **S-1. A start stays closed when more than 20,000 accounts changed since the cursor.** `resume()` reads all of them to rebuild a state | Do not rebuild it. Since Correction A the full check yields the state, and the cursor only has to be reached: position, transaction count and chain. The query and its limit disappear. The full check already compares everything `resume()` did; a contradiction is found at the end of the start instead of its beginning, with admission closed meanwhile                                                                                          | No migration                           |
+| **S-2. All balances are held in memory**, twice during a full check, and `reconcile()` copies them for every part                      | Two passes with bounded memory. By `seq`: digests, postings, chain, order, open stakes, system totals. By account, in pages over the existing index `(account_id, tx_seq)`: each account's own history in order, with running balance, range, 24-hour rule and the comparison with the stored balance. Both passes compute a checksum of all entries up to the horizon, keyed with a random value of the run, so that they provably read the same rows | No migration; new rules to qualify     |
+| **S-3. Every 60 seconds the sum of all balances is computed**, in SQL and again in memory, and all balances are copied                 | In memory: keep running totals and write only the changed accounts after a part has passed. **Keep the SQL sum:** it alone shows within a minute that an account nobody used was changed. Making it rarer would weaken a guarantee, so measure it first and bring the figures to the owner                                                                                                                                                             | No migration                           |
+| **S-4. The start takes as long as a full check** (Correction A)                                                                        | First S-2, whose passes can be divided among connections. Then, only with Correction B: completed segments stored in the verifier's own protected table, so that an interrupted full check continues, and a full check that a standby's verifier makes **before** the takeover, followed by the catch-up in the new epoch                                                                                                                              | Correction B **and** an owner decision |
+
+- **Why S-4 was refused:** both ideas change "a fresh full check after every restart and takeover". A resumed or earlier full check does not see a row that was changed after its segment was verified. Every start verifies everything.
+- **What still grows with the ledger:** the duration of a full check, and so of every start; the SQL sum over all accounts, every 60 seconds; the comparison of every account at the end of a full check, in one snapshot of at most 30 seconds. If that part does not fit, the check is incomplete and no round opens.
+- **What still grows with the number of accounts:** memory, about twice during a full check (S-2).
+- **Order:** S-2 with a differential test against today's rules, then measurement, then the decision whether the SQL sum can be replaced.

@@ -26,16 +26,16 @@ beforeAll(async () => {
   const wallet = new InternalLedgerWallet(store);
   const ok = (r: { status: string }) => expect(r.status).toBe("ok");
   ok(
-    await wallet.grant({ playerId: P1, currency: "AQC", amountMinor: 10_000n, authorityEpoch: 1n }),
+    await wallet.grant({ playerId: P1, currency: "XTS", amountMinor: 10_000n, authorityEpoch: 1n }),
   );
   ok(
-    await wallet.grant({ playerId: P2, currency: "AQC", amountMinor: 5_000n, authorityEpoch: 1n }),
+    await wallet.grant({ playerId: P2, currency: "XTS", amountMinor: 5_000n, authorityEpoch: 1n }),
   );
   const place = (betId: string, playerId: string, stakeMinor: bigint) =>
     wallet.reserveStake({
       betId,
       playerId,
-      currency: "AQC",
+      currency: "XTS",
       stakeMinor,
       roundNumber: 3n,
       authorityEpoch: 1n,
@@ -49,19 +49,19 @@ beforeAll(async () => {
     await wallet.settleWin({
       betId: B1,
       playerId: P1,
-      currency: "AQC",
+      currency: "XTS",
       kind: "cashout",
       payoutMinor: 2_500n,
       authorityEpoch: 1n,
     }),
   );
-  ok(await wallet.settleLoss({ betId: B2, playerId: P1, currency: "AQC", authorityEpoch: 1n }));
-  ok(await wallet.voidBet({ betId: B3, playerId: P2, currency: "AQC", authorityEpoch: 1n }));
+  ok(await wallet.settleLoss({ betId: B2, playerId: P1, currency: "XTS", authorityEpoch: 1n }));
+  ok(await wallet.voidBet({ betId: B3, playerId: P2, currency: "XTS", authorityEpoch: 1n }));
   ok(
     await wallet.settleWin({
       betId: B4,
       playerId: P2,
-      currency: "AQC",
+      currency: "XTS",
       kind: "jackpot",
       payoutMinor: 9_000n,
       authorityEpoch: 1n,
@@ -112,11 +112,11 @@ describe("a healthy ledger", () => {
 
   it("derives every account balance exactly", () => {
     const b = reconcile(healthy).balances;
-    expect(b.get(`player:${P1}:AQC`)).toBe(10_000n - 1_000n - 500n - 200n + 2_500n);
-    expect(b.get(`player:${P2}:AQC`)).toBe(5_000n - 700n - 300n + 700n + 9_000n);
-    expect(b.get("issuance:AQC")).toBe(-15_000n);
-    expect(b.get("escrow:AQC")).toBe(200n);
-    expect(b.get("house:AQC")).toBe(-1_500n + 500n - 8_700n);
+    expect(b.get(`player:${P1}:XTS`)).toBe(10_000n - 1_000n - 500n - 200n + 2_500n);
+    expect(b.get(`player:${P2}:XTS`)).toBe(5_000n - 700n - 300n + 700n + 9_000n);
+    expect(b.get("issuance:XTS")).toBe(-15_000n);
+    expect(b.get("escrow:XTS")).toBe(200n);
+    expect(b.get("house:XTS")).toBe(-1_500n + 500n - 8_700n);
   });
 
   it("an empty ledger reconciles", () => {
@@ -230,13 +230,13 @@ describe("intentional corruption is detected", () => {
       key: `loss:${B1}`,
       digest: digestOf({ kind: "loss", betId: B1 }),
       playerId: P1,
-      currency: "AQC",
+      currency: "XTS",
       betId: B1,
       roundNumber: 3n,
       authorityEpoch: 1n,
       amountMinor: 1_000n,
       stakeMinor: 1_000n,
-      entries: lossEntries("AQC", 1_000n),
+      entries: lossEntries("XTS", 1_000n),
       seq: last.seq + 1n,
     });
     const snap = { ...healthy, transactions: [...healthy.transactions, second] };
@@ -251,7 +251,7 @@ describe("intentional corruption is detected", () => {
     const snap = patchTx(healthy, `loss:${B2}`, () => ({
       amountMinor: 400n,
       stakeMinor: 400n,
-      entries: lossEntries("AQC", 400n),
+      entries: lossEntries("XTS", 400n),
     }));
     expectFindings(snap, [
       "terminal-stake-mismatch",
@@ -263,7 +263,7 @@ describe("intentional corruption is detected", () => {
   it("a balanced posting that breaks its rule (the win credited to another player)", () => {
     const snap = patchTx(healthy, `cashout:${B1}`, (tx) =>
       mapEntries(tx, (e) =>
-        isPlayer(e) ? { ...e, account: { owner: "player", playerId: P2, currency: "AQC" } } : e,
+        isPlayer(e) ? { ...e, account: { owner: "player", playerId: P2, currency: "XTS" } } : e,
       ),
     );
     expectFindings(snap, ["posting-rule-mismatch", "player-balance-mismatch"]);
@@ -272,7 +272,7 @@ describe("intentional corruption is detected", () => {
   it("a stake whose escrow leg was redirected to the house", () => {
     const snap = patchTx(healthy, `stake:${B5}`, (tx) =>
       mapEntries(tx, (e) =>
-        e.account.owner === "escrow" ? { ...e, account: { owner: "house", currency: "AQC" } } : e,
+        e.account.owner === "escrow" ? { ...e, account: { owner: "house", currency: "XTS" } } : e,
       ),
     );
     expectFindings(snap, ["posting-rule-mismatch", "bet-escrow-mismatch", "escrow-total-mismatch"]);
@@ -290,7 +290,7 @@ describe("intentional corruption is detected", () => {
     const snap = patchTx(healthy, `loss:${B2}`, (tx) => ({
       entries: [
         ...tx.entries,
-        { account: { owner: "issuance", currency: "AQC" }, currency: "AQC", amountMinor: 0n },
+        { account: { owner: "issuance", currency: "XTS" }, currency: "XTS", amountMinor: 0n },
       ],
     }));
     expectFindings(snap, ["posting-invalid", "posting-rule-mismatch"]);
@@ -346,7 +346,7 @@ describe("replenishments (economy.ts)", () => {
     ]) {
       expect(r.status).toBe("ok");
     }
-    return store.snapshot();
+    return store.timedSnapshot();
   }
   /** `snap` with the transaction `moved` placed just before `before`, seqs renumbered. */
   const reorder = (snap: LedgerSnapshot, moved: string, before: string): LedgerSnapshot => {

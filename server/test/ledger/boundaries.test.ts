@@ -30,7 +30,15 @@ const MIGRATIONS_DIR = join(SERVER_DIR, "migrations");
 const LEDGER_ADAPTER = join(SERVER_SRC, "persistence", "ledger-store.ts");
 /** P8-9c-1: the read-only reconciliation reader, the only other module outside the ledger that may use it. */
 const LEDGER_RECONCILER = join(SERVER_SRC, "persistence", "ledger-reconciler.ts");
-const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
+/** P8-9 Economy, Checkpoint 2: the scheduled verification's reader (read-only, as the auditor) ... */
+const LEDGER_VERIFIER = join(SERVER_SRC, "persistence", "ledger-verifier.ts");
+/** ... and its schedule. Only the verifier's own process (dev/ledger-verifier-dev.cjs) constructs it. */
+const RECONCILIATION_MONITOR = join(SERVER_SRC, "persistence", "reconciliation-monitor.ts");
+/** Correction B-1: the independent records, and the Authority's signal, which only reads them. */
+const VERIFICATION_RECORDS = join(SERVER_SRC, "persistence", "verification-records.ts");
+const VERIFICATION_ADMISSION = join(SERVER_SRC, "persistence", "verification-admission.ts");
+const READERS = [LEDGER_RECONCILER, LEDGER_VERIFIER];
+const ADAPTERS = [LEDGER_ADAPTER, ...READERS, RECONCILIATION_MONITOR];
 /**
  * migrate()'s normalized checksums. 0005 is the owner's pin; 0006 is P8-9b Stage A's; 0007 is
  * P8-9d-3 Stage A's (authority epoch fencing hardening); 0008 is P8-9d-4 Stage A1's (OD-H2 lease
@@ -39,7 +47,8 @@ const ADAPTERS = [LEDGER_ADAPTER, LEDGER_RECONCILER];
  * P8-9's revocation of the runtime role's 0005 identity privileges; 0011 is P8-9 Holder-Binding
  * Stage A's and A.1's (the lease bound to the holder's login, grants fenced by epoch; its content:
  * persistence/holder-binding.test.ts); 0012 is P8-9 Economy Stage A's (the currency AQC, the
- * replenishment keys and the grant rules; its numbers: ledger/economy.test.ts).
+ * replenishment keys and the grant rules; its numbers: ledger/economy.test.ts); 0013 is Correction
+ * B-1 Stage A's (the independent verification records and their two roles).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -54,6 +63,8 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0010_p8_9_identity_revoke": "985d5c49e4956db12a56de22b15b6093be08a4f1df314b84e9b2db4c513ce580",
   "0011_p8_9_holder_binding": "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
   "0012_p8_9_economy": "16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0",
+  "0013_p8_9_verification_records":
+    "61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e",
 };
 
 const walk = (dir: string): string[] =>
@@ -91,6 +102,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "reconciliation.ts",
       "store.ts",
       "types.ts",
+      "verification.ts",
     ]);
     expect(settlementFiles.map((f) => relative(SETTLEMENT_DIR, f)).sort()).toEqual([
       "internal-ledger-wallet.ts",
@@ -142,7 +154,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
         ).toBe(false);
       }
       expect(codeOf(file), rel(file)).not.toMatch(
-        /ledger-store|PgLedgerStore|ledger-reconciler|LedgerReconciler|reconcileDataset/,
+        /ledger-store|PgLedgerStore|ledger-reconciler|LedgerReconciler|reconcileDataset|ledger-verifier|LedgerVerifier|reconciliation-monitor|ReconciliationMonitor|AuditJournal/,
       );
     }
     for (const file of others) {
@@ -210,36 +222,98 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     ]);
   });
 
-  it("P8-9c-1: the reconciliation reader imports only the ledger and persistence/db; nothing imports it", () => {
-    for (const spec of specifiers(LEDGER_RECONCILER)) {
-      expect(spec.startsWith("."), spec).toBe(true);
-      const target = resolve(dirname(LEDGER_RECONCILER), spec);
-      expect(
-        inside(target, LEDGER_DIR) || target === join(SERVER_SRC, "persistence", "db"),
-        spec,
-      ).toBe(true);
+  it("P8-9c-1 / Checkpoint 2: the readers import only the ledger, persistence/db and each other; only the verifier and its schedule use them", () => {
+    for (const reader of READERS) {
+      for (const spec of specifiers(reader)) {
+        expect(spec.startsWith("."), spec).toBe(true);
+        const target = resolve(dirname(reader), spec);
+        expect(
+          inside(target, LEDGER_DIR) ||
+            target === join(SERVER_SRC, "persistence", "db") ||
+            (reader === LEDGER_VERIFIER && `${target}.ts` === LEDGER_RECONCILER),
+          `${rel(reader)}: ${spec}`,
+        ).toBe(true);
+      }
+      // Never the store, the wallet or settlement; never a write or a lock; never COMMIT.
+      expect(codeOf(reader)).not.toMatch(
+        /ledger-store|LedgerStore|InternalLedgerWallet|WalletPort|settlement/,
+      );
+      expect(codeOf(reader)).not.toMatch(
+        /\b(INSERT|UPDATE|DELETE|TRUNCATE|COMMIT|nextval|setval|LOCK TABLE|FOR (UPDATE|SHARE|KEY))\b/,
+      );
     }
     const code = codeOf(LEDGER_RECONCILER);
-    // Never the store, the wallet or settlement; never a write; ends with ROLLBACK, never COMMIT.
-    expect(code).not.toMatch(/ledger-store|LedgerStore|InternalLedgerWallet|WalletPort|settlement/);
-    expect(code).not.toMatch(/\b(INSERT|UPDATE|DELETE|TRUNCATE|COMMIT|nextval|setval)\b/);
     expect(code).toMatch(/"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"/);
     expect(code).toMatch(/"ROLLBACK"/);
-    // Nothing else in the server or in the ledger reaches it (not wired: no job, alert or metric).
-    for (const file of walk(SERVER_SRC).filter((f) => f !== LEDGER_RECONCILER)) {
-      for (const spec of specifiers(file)) {
-        if (!spec.startsWith(".")) continue;
-        const target = resolve(dirname(file), spec);
-        expect(
-          target === LEDGER_RECONCILER || `${target}.ts` === LEDGER_RECONCILER,
-          `${rel(file)} imports ${spec}`,
-        ).toBe(false);
-      }
+    // Who imports them: exactly this chain, and nothing imports the schedule (its own process does).
+    const importers = (of: string) =>
+      walk(SERVER_SRC)
+        .filter((file) =>
+          specifiers(file).some(
+            (spec) => spec.startsWith(".") && `${resolve(dirname(file), spec)}.ts` === of,
+          ),
+        )
+        .sort();
+    expect(importers(LEDGER_RECONCILER)).toEqual([LEDGER_VERIFIER]);
+    expect(importers(LEDGER_VERIFIER)).toEqual([RECONCILIATION_MONITOR]);
+    expect(importers(RECONCILIATION_MONITOR)).toEqual([]);
+    // The pure rules are used only by them (and tests).
+    const users = [...READERS, RECONCILIATION_MONITOR];
+    const pure = join(LEDGER_DIR, "verification.ts");
+    expect(importers(join(LEDGER_DIR, "reconciliation.ts"))).toEqual([pure, ...users].sort());
+    expect(importers(pure)).toEqual([LEDGER_VERIFIER, RECONCILIATION_MONITOR].sort());
+  });
+
+  it("B-1: the schedule sends no statement itself; the records module writes only the three tables, one INSERT each", () => {
+    const schedule = codeOf(RECONCILIATION_MONITOR);
+    expect(schedule).not.toMatch(/\bquery\(|\b(INSERT|UPDATE|DELETE|TRUNCATE) |Pool\b|audit_log/);
+    expect(schedule).not.toMatch(/mayOpenRound|clearDiscrepancy|LeaseKeeper/);
+    const code = codeOf(VERIFICATION_RECORDS);
+    expect(code.match(/\b(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE) \w+/g)).toEqual([
+      "INSERT INTO verification_runs",
+      "INSERT INTO verification_results",
+      "INSERT INTO verification_clearances",
+    ]);
+    for (const file of [RECONCILIATION_MONITOR, VERIFICATION_RECORDS, VERIFICATION_ADMISSION]) {
+      expect(codeOf(file), rel(file)).not.toMatch(
+        /audit_log|ledger-store|LedgerStore|Wallet|settlement\b/,
+      );
     }
-    // The pure reconciliation is used only by the reader (and tests).
-    const pure = join(LEDGER_DIR, "reconciliation.ts");
-    for (const file of walk(SERVER_SRC).filter((f) => f !== LEDGER_RECONCILER && f !== pure)) {
-      expect(codeOf(file), rel(file)).not.toMatch(/reconciliation"|reconcileDataset/);
+    expect(code).not.toMatch(/ledger_(accounts|transactions|entries|currencies)/);
+  });
+
+  it("B-1: the Authority's side only reads: no write, no clearance, no verifier, no pool", () => {
+    const admission = codeOf(VERIFICATION_ADMISSION);
+    expect(specifiers(VERIFICATION_ADMISSION).sort()).toEqual(["./db", "./verification-records"]);
+    expect(admission).toMatch(/import type \{ [\w, ]+ \} from "\.\/verification-records"/);
+    expect(admission).not.toMatch(/\bquery\(|\b(INSERT|UPDATE|DELETE|SELECT) |clearDiscrepancy/);
+    const importers = (of: string) =>
+      walk(SERVER_SRC).filter((file) =>
+        specifiers(file).some(
+          (spec) => spec.startsWith(".") && `${resolve(dirname(file), spec)}.ts` === of,
+        ),
+      );
+    expect(importers(VERIFICATION_ADMISSION)).toEqual([]);
+    expect(importers(VERIFICATION_RECORDS).sort()).toEqual(
+      [RECONCILIATION_MONITOR, VERIFICATION_ADMISSION].sort(),
+    );
+    // The server's startup never reaches it; the harness only with its flag.
+    for (const entry of ["main.ts", "app.ts", "identity-runtime.ts"]) {
+      expect(codeOf(join(SERVER_SRC, entry))).not.toMatch(/reconcil/i);
+    }
+    // The Authority's harness has no auditor, verifier or recovery part; each other program has its own.
+    const dev = (name: string) => codeOf(join(SERVER_DIR, "dev", name));
+    const harness = dev("authority-pg-dev.cjs");
+    expect(harness).not.toMatch(
+      /AUDITOR|VERIFIER|RECOVERY|ledger-verifier|reconciliation-monitor|PgVerificationRecorder|clearDiscrepancy|openDiscrepancies|child_process/,
+    );
+    expect(harness).toMatch(/new VerificationAdmission\(/);
+    const verifier = dev("ledger-verifier-dev.cjs");
+    expect(verifier).not.toMatch(/clearDiscrepancy|VerificationAdmission|LeaseKeeper|RECOVERY/);
+    const recovery = dev("ledger-recovery-dev.cjs");
+    expect(recovery).not.toMatch(/PgVerificationRecorder|VerificationService|LedgerVerifier/);
+    for (const code of [harness, verifier, recovery]) {
+      expect(code).toMatch(/forbiddenCredentials\(\s*process\.env/);
     }
   });
 
@@ -251,14 +325,14 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
   });
 
   it("money is never a number: no float or Number conversion in the ledger, settlement or adapter", () => {
-    for (const file of [...ledgerFiles, ...settlementFiles, ...ADAPTERS]) {
+    for (const file of [...ledgerFiles, ...settlementFiles, LEDGER_ADAPTER, ...READERS]) {
       expect(codeOf(file), rel(file)).not.toMatch(
         /\bNumber\(|parseFloat|parseInt|\bMath\.|toFixed/,
       );
     }
   });
 
-  it("migration inventory: 0012 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0011 unchanged", () => {
+  it("migration inventory: 0013 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0012 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -275,6 +349,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0010_p8_9_identity_revoke.sql",
       "0011_p8_9_holder_binding.sql",
       "0012_p8_9_economy.sql",
+      "0013_p8_9_verification_records.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -561,6 +636,100 @@ describe("P8-9 Security & Roles migration 0009 (static contract; the catalog is 
   });
 });
 
+describe("Correction B-1 migration 0013 (static contract; the catalog is qualified on PostgreSQL)", () => {
+  const raw = readFileSync(join(MIGRATIONS_DIR, "0013_p8_9_verification_records.sql"));
+  const sql = raw
+    .toString("utf8")
+    .split("\n")
+    .map((line) => line.replace(/--.*$/, ""))
+    .join("\n");
+  const norm = (x: string) => x.replace(/\s+/g, " ").trim();
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  const functions = sql.match(/^CREATE FUNCTION [\s\S]*?^END \$\$;$/gm) ?? [];
+  const statements = [...blocks, ...functions]
+    .reduce((rest, block) => rest.replace(block, () => ""), sql)
+    .split(";")
+    .map(norm)
+    .filter((x) => x !== "");
+
+  it("LF only; creates three tables, three indexes, two guards and nine triggers, and alters or drops nothing", () => {
+    expect(raw.includes(0x0d)).toBe(false);
+    expect(blocks).toHaveLength(3); // precondition, import, self-check (last)
+    expect(sql.match(/^DO \$\$$/gm)).toHaveLength(3);
+    expect(sql.trimEnd().endsWith("END $$;")).toBe(true);
+    const created = [...sql.matchAll(/^CREATE (\w+(?: \w+)*?) (verification_\w+)/gm)].map(
+      (m) => `${m[1]} ${m[2]}`,
+    );
+    const of = (kind: string) => created.filter((c) => c.startsWith(`${kind} `));
+    expect(of("TABLE")).toEqual([
+      "TABLE verification_runs",
+      "TABLE verification_results",
+      "TABLE verification_clearances",
+    ]);
+    expect(of("INDEX")).toHaveLength(3);
+    expect(of("FUNCTION")).toHaveLength(2);
+    expect(of("TRIGGER")).toHaveLength(9);
+    expect(sql.match(/^CREATE /gm)).toHaveLength(created.length);
+    expect(sql).not.toMatch(/\b(DROP|ALTER|OR REPLACE|SECURITY DEFINER|WITH GRANT OPTION)\b/);
+    expect(sql).not.toMatch(/\b(DELETE FROM|TRUNCATE (TABLE )?\w+;|UPDATE \w+ SET|COPY)\b/);
+  });
+
+  it("besides these: one lock, no PUBLIC default, and exactly the grants of the three parts", () => {
+    const ALL = "verification_runs, verification_results, verification_clearances";
+    expect(statements.filter((s) => !s.startsWith("CREATE "))).toEqual([
+      "LOCK TABLE audit_log IN SHARE MODE",
+      `REVOKE ALL ON ${ALL} FROM PUBLIC`,
+      "REVOKE ALL ON FUNCTION verification_record_guard(), verification_clearance_guard() FROM PUBLIC",
+      "GRANT USAGE ON SCHEMA public TO aquadive_verifier, aquadive_recovery",
+      `GRANT SELECT ON ${ALL} TO aquadive_app, aquadive_app_b, aquadive_verifier, aquadive_recovery`,
+      "GRANT INSERT (instance, kind, authority_epoch) ON verification_runs TO aquadive_verifier",
+      "GRANT INSERT (run_id, outcome, ledger_position, transactions, chain, fingerprint, findings, reason) ON verification_results TO aquadive_verifier",
+      "GRANT INSERT (result_id, fingerprint, clean_run_id, approval) ON verification_clearances TO aquadive_recovery",
+      "GRANT EXECUTE ON FUNCTION verification_record_guard() TO aquadive_verifier",
+      "GRANT EXECUTE ON FUNCTION verification_clearance_guard() TO aquadive_recovery",
+      "GRANT SELECT (game, epoch) ON authority_lease TO aquadive_verifier",
+      "GRANT SELECT (version, sha256, applied_at) ON schema_migrations TO aquadive_verifier",
+      "GRANT SELECT (version, sha256) ON schema_migrations TO aquadive_recovery",
+    ]);
+  });
+
+  it("the guards stamp login and time, never write, and hold the fixed SQLSTATEs", () => {
+    const [record, clearance] = functions as [string, string];
+    for (const f of functions) {
+      expect(f).toMatch(/LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS/);
+      expect(f).toMatch(/NEW\.db_login := session_user;/);
+      expect(f).not.toMatch(/\b(INSERT INTO|UPDATE \w+ SET|DELETE FROM|EXECUTE)\b/);
+    }
+    expect(record).toMatch(/NEW\.began_at := now\(\);/); // the START of the transaction
+    expect(record).toMatch(/NEW\.recorded_at := clock_timestamp\(\);/);
+    expect(new Set(record.match(/AQ\d{3}/g))).toEqual(new Set(["AQ050", "AQ051"]));
+    expect(new Set(clearance.match(/AQ\d{3}/g))).toEqual(new Set(["AQ052"]));
+  });
+
+  it("D-3: lost or rewritten history can never be cleared; the codes are those of the check", () => {
+    const permanent = /IN \(([^)]*'cursor-ledger-mismatch'[^)]*)\)/.exec(functions[1]!)![1]!;
+    expect([...permanent.matchAll(/'([\w-]+)'/g)].map((m) => m[1])).toEqual([
+      "cursor-ledger-mismatch",
+      "history-chain-mismatch",
+      "legacy-record-malformed",
+    ]);
+    const checks = readFileSync(join(LEDGER_DIR, "verification.ts"), "utf8");
+    for (const code of ["cursor-ledger-mismatch", "history-chain-mismatch"]) {
+      expect(checks).toContain(`"${code}"`);
+    }
+  });
+
+  it("D-2: the import takes every recorded discrepancy and never looks at a clearance", () => {
+    const imported = blocks[1]!;
+    expect(imported).toMatch(/WHERE a\.action = 'reconciliation\.discrepancy' ORDER BY a\.id LOOP/);
+    expect(imported.match(/INSERT INTO [\w.]+/g)).toEqual([
+      "INSERT INTO public.verification_results",
+      "INSERT INTO public.verification_results",
+    ]);
+    expect(sql).not.toMatch(/reconciliation\.cleared/);
+  });
+});
+
 describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
   it("MAX_MINOR and the currency pattern are the protocol's own", () => {
     expect(MAX_MINOR).toBe(protocol.MAX_MINOR);
@@ -611,7 +780,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     expect(Number(odd)).toBe(2 ** 53); // what a float would silently do
     const g = await wallet.grant({
       playerId: P,
-      currency: "AQC",
+      currency: "XTS",
       amountMinor: odd * 3n,
       authorityEpoch: 1n,
     });
@@ -619,7 +788,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     const s = await wallet.reserveStake({
       betId: B,
       playerId: P,
-      currency: "AQC",
+      currency: "XTS",
       stakeMinor: odd,
       roundNumber: 1n,
       authorityEpoch: 1n,
@@ -628,7 +797,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     const w = await wallet.settleWin({
       betId: B,
       playerId: P,
-      currency: "AQC",
+      currency: "XTS",
       kind: "jackpot",
       payoutMinor: odd * 100n + 1n, // 900719925474099301 ≤ MAX_MINOR
       authorityEpoch: 1n,
@@ -636,7 +805,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     expect(w.status === "ok" && w.balance.balanceMinor).toBe(918_734_323_983_581_287n);
     const report = reconcile(store.snapshot());
     expect(report.findings).toEqual([]);
-    expect(report.balances.get("house:AQC")).toBe(-(odd * 99n + 1n));
+    expect(report.balances.get("house:XTS")).toBe(-(odd * 99n + 1n));
   });
 
   it("MAX_MINOR moves through every rule exactly; the zero house leg is omitted", async () => {
@@ -648,7 +817,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
       wallet.reserveStake({
         betId: bet(n),
         playerId: P,
-        currency: "AQC",
+        currency: "XTS",
         stakeMinor,
         roundNumber: 1n,
         authorityEpoch: 1n,
@@ -658,7 +827,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
       (
         await wallet.grant({
           playerId: P,
-          currency: "AQC",
+          currency: "XTS",
           amountMinor: MAX_MINOR,
           authorityEpoch: 1n,
         })
@@ -668,7 +837,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     const win = await wallet.settleWin({
       betId: bet(1),
       playerId: P,
-      currency: "AQC",
+      currency: "XTS",
       kind: "cashout",
       payoutMinor: MAX_MINOR,
       authorityEpoch: 1n,
@@ -681,32 +850,32 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
       await wallet.settleWin({
         betId: bet(2),
         playerId: P,
-        currency: "AQC",
+        currency: "XTS",
         kind: "jackpot",
         payoutMinor: MAX_MINOR,
         authorityEpoch: 1n,
       }),
     ).toEqual({ status: "not-representable" });
     expect(
-      (await wallet.voidBet({ betId: bet(2), playerId: P, currency: "AQC", authorityEpoch: 1n }))
+      (await wallet.voidBet({ betId: bet(2), playerId: P, currency: "XTS", authorityEpoch: 1n }))
         .status,
     ).toBe("ok");
     expect((await place(3, MAX_MINOR)).status).toBe("ok");
     expect(
-      (await wallet.settleLoss({ betId: bet(3), playerId: P, currency: "AQC", authorityEpoch: 1n }))
+      (await wallet.settleLoss({ betId: bet(3), playerId: P, currency: "XTS", authorityEpoch: 1n }))
         .status,
     ).toBe("ok");
     expect((await place(4, 1n)).status).toBe("insufficient-funds");
 
     const report = reconcile(store.snapshot());
     expect(report.findings).toEqual([]);
-    expect(report.balances.get("house:AQC")).toBe(MAX_MINOR);
-    expect(report.balances.get("issuance:AQC")).toBe(-MAX_MINOR);
-    expect(report.balances.get("escrow:AQC")).toBe(0n);
+    expect(report.balances.get("house:XTS")).toBe(MAX_MINOR);
+    expect(report.balances.get("issuance:XTS")).toBe(-MAX_MINOR);
+    expect(report.balances.get("escrow:XTS")).toBe(0n);
   });
 
   it("a win of MAX_MINOR on a stake of 1 posts a house leg of −(MAX_MINOR − 1) exactly", () => {
-    const entries = winEntries("0190a0b0-0000-7000-8000-000000000001", "AQC", 1n, MAX_MINOR);
+    const entries = winEntries("0190a0b0-0000-7000-8000-000000000001", "XTS", 1n, MAX_MINOR);
     expect(entries.map((e) => e.amountMinor)).toEqual([-1n, -(MAX_MINOR - 1n), MAX_MINOR]);
     expect(validatePosting(entries)).toBeNull();
   });
@@ -718,14 +887,14 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     for (const [i, P] of players.entries()) {
       await wallet.grant({
         playerId: P,
-        currency: "AQC",
+        currency: "XTS",
         amountMinor: MAX_MINOR,
         authorityEpoch: 1n,
       });
       const r = await wallet.reserveStake({
         betId: `0190a0b0-0000-7000-8000-0000000000b${i}`,
         playerId: P,
-        currency: "AQC",
+        currency: "XTS",
         stakeMinor: MAX_MINOR,
         roundNumber: 1n,
         authorityEpoch: 1n,
@@ -734,7 +903,7 @@ describe("numeric boundaries are exact (bigint, protocol MAX_MINOR)", () => {
     }
     const report = reconcile(store.snapshot());
     expect(report.findings).toEqual([]);
-    expect(report.balances.get("escrow:AQC")).toBe(3n * MAX_MINOR);
-    expect(report.balances.get("issuance:AQC")).toBe(-3n * MAX_MINOR);
+    expect(report.balances.get("escrow:XTS")).toBe(3n * MAX_MINOR);
+    expect(report.balances.get("issuance:XTS")).toBe(-3n * MAX_MINOR);
   });
 });

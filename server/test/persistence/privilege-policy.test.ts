@@ -33,7 +33,7 @@ const FILES = readMigrations(MIGRATIONS);
 const SQL = FILES.map((m) => m.sql.replaceAll("\r\n", "\n")).join("\n");
 /** Without comments (function bodies are hashed from SQL, which keeps them). */
 const CODE = SQL.replace(/--.*$/gm, "");
-const RUNTIMES = (["app", "appB", "identity"] as const).map((role) => ({
+const RUNTIMES = (["app", "appB", "identity", "verifier", "recovery"] as const).map((role) => ({
   role,
   migrations: FILES,
 }));
@@ -126,7 +126,7 @@ describe("the policy agrees with the migrations", () => {
     expect(CODE).not.toMatch(/\b(OWNER TO|SECURITY DEFINER|WITH GRANT OPTION)\b/);
   });
 
-  it("pins the last definition of all 21 functions, by body, settings and security mode", () => {
+  it("pins the last definition of all 23 functions, by body, settings and security mode", () => {
     const last = new Map<string, string>();
     for (const m of SQL.matchAll(
       /^CREATE (?:OR REPLACE )?FUNCTION (\w+)\(([^)]*)\) RETURNS (\w+)\s+LANGUAGE (\w+)(?: SET search_path = ([\w, ]+?))? AS \$\$([\s\S]*?)\$\$;/gm,
@@ -140,15 +140,15 @@ describe("the policy agrees with the migrations", () => {
           `config=${m[5] === undefined ? "-" : `search_path=${m[5]}`} ${sha}`,
       );
     }
-    expect(last.size).toBe(21);
+    expect(last.size).toBe(23);
     const created = new Set(
       [...CODE.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION (\w+)/gm)].map((m) => m[1]),
     );
-    expect(created.size).toBe(21); // the pattern above missed none
+    expect(created.size).toBe(23); // the pattern above missed none
     expect(sorted(APP.functions)).toEqual(sorted(last.values()));
   });
 
-  it("pins all 36 triggers with table, events, level, condition, function and argument", () => {
+  it("pins all 45 triggers with table, events, level, condition, function and argument", () => {
     const order = ["INSERT", "DELETE", "UPDATE", "TRUNCATE"]; // as pg_get_triggerdef prints them
     const triggers = [
       ...CODE.matchAll(
@@ -170,17 +170,17 @@ describe("the policy agrees with the migrations", () => {
         (printed ? ` WHEN ((${printed}))` : "")
       );
     });
-    expect(triggers).toHaveLength(36);
-    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(36);
+    expect(triggers).toHaveLength(45);
+    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(45);
     expect(CODE).not.toMatch(
       /\b(DROP|DISABLE|ENABLE) (TRIGGER|FUNCTION|ROW LEVEL)|\bCREATE (RULE|POLICY)\b/,
     );
     expect(sorted(APP.triggers)).toEqual(sorted(triggers));
   });
 
-  it("names the three constraints the fence relies on and the ledger's key CHECK, and only settings of the role bootstrap", () => {
+  it("names the three constraints the fence relies on, the ledger's key CHECK and the writers of the verification records, and only settings of the role bootstrap", () => {
     const names = APP.constraints.map((c) => /\.(\w+) /.exec(c)![1]!);
-    expect(names).toHaveLength(4);
+    expect(names).toHaveLength(7);
     for (const name of names) expect(CODE).toContain(`CONSTRAINT ${name}`);
     for (const role of LOGIN_ROLES) {
       expect(APP.settings.some((s) => s.startsWith(`setting ${role} cluster `))).toBe(true);
@@ -199,12 +199,47 @@ describe("the policy agrees with the migrations", () => {
     expect(pinned.split("(").length).toBe(pinned.split(")").length);
   });
 
+  it("only the verifier writes runs and results, only the recovery role clearances, both only by column; the slots only read (B-1)", () => {
+    const writes = APP.access.filter(
+      (e) =>
+        /\.verification_/.test(e) &&
+        !/^(owner |grant aquadive_migrator |grant \S+ (SELECT|EXECUTE) )/.test(e),
+    );
+    expect(sorted(writes)).toEqual(
+      sorted([
+        ...["instance", "kind", "authority_epoch"].map((c) => `verification_runs.${c}`),
+        ...[
+          "run_id",
+          "outcome",
+          "ledger_position",
+          "transactions",
+          "chain",
+          "fingerprint",
+          "findings",
+          "reason",
+        ].map((c) => `verification_results.${c}`),
+      ])
+        .map((c) => `grant ${ROLES.verifier} INSERT column public.${c}`)
+        .concat(
+          ["result_id", "fingerprint", "clean_run_id", "approval"].map(
+            (c) => `grant ${ROLES.recovery} INSERT column public.verification_clearances.${c}`,
+          ),
+        )
+        .sort(),
+    );
+    for (const role of [ROLES.verifier, ROLES.recovery]) {
+      expect(APP.access.filter((e) => e.startsWith(`grant ${role} `)).join()).not.toMatch(
+        /public\.ledger_|audit_log|players|sessions|ws_tickets|rounds|seed_chains|advisory/,
+      );
+    }
+  });
+
   it("each slot has its own list; neither is derived from the other's rows", () => {
     const of = (role: string) =>
       APP.access
         .filter((e) => e.startsWith(`grant ${role} `))
         .map((e) => e.replace(`${role} `, ""));
-    expect(of(ROLES.app)).toHaveLength(75); // CONNECT, USAGE, 14 table, 42 column, 17 function
+    expect(of(ROLES.app)).toHaveLength(78); // CONNECT, USAGE, 17 table, 42 column, 17 function
     expect(of(ROLES.appB)).toEqual(of(ROLES.app));
     for (const r of RUNTIMES) {
       const { session, ...rest } = expectedEntries(r);
@@ -582,7 +617,7 @@ describe("comparison (scripted catalog: NOT database evidence)", () => {
     ).toEqual([...only("privilege-missing", "app"), ...only("privilege-missing", "appB")]);
   });
 
-  it("every one of the six roles is covered for membership, elevation, attributes and isolation", async () => {
+  it("every one of the eight roles is covered for membership, elevation, attributes and isolation", async () => {
     for (const [key, name] of Object.entries(ROLES)) {
       const role = key as keyof typeof ROLES;
       for (const [kind, good, bad, reason] of [

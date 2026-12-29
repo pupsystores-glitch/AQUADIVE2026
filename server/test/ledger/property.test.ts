@@ -464,13 +464,13 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
   }
   if (roll < 89) {
     // One malformed field.
-    const account = { playerId: player(), currency: "AQC" };
+    const account = { playerId: player(), currency: "XTS" };
     switch (r.int(13)) {
       case 0:
         return {
           t: "grant",
           playerId: player(),
-          currency: "AQC",
+          currency: "XTS",
           amountMinor: r.pick([0n, -1n, MAX_MINOR + 1n]),
           epoch: m.epoch,
         };
@@ -478,7 +478,7 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
         return {
           t: "grant",
           playerId: player().toUpperCase(),
-          currency: "AQC",
+          currency: "XTS",
           amountMinor: 1n,
           epoch: m.epoch,
         };
@@ -486,7 +486,7 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
         return {
           t: "grant",
           playerId: player(),
-          currency: r.pick(["aqc", "A", "AQC-1"]),
+          currency: r.pick(["xts", "A", "XTS-1"]),
           amountMinor: 1n,
           epoch: m.epoch,
         };
@@ -518,7 +518,7 @@ function genOp(r: Rng, m: Model, ctx: Ctx, concurrent: boolean): Op {
       case 9:
         return { t: "loss", ...account, playerId: "p1", betId: r.uuid(), epoch: m.epoch };
       case 10:
-        return { t: "void", ...account, currency: "aqc", betId: r.uuid(), epoch: m.epoch };
+        return { t: "void", ...account, currency: "xts", betId: r.uuid(), epoch: m.epoch };
       case 11:
         return { t: "grant", ...account, amountMinor: 1n, epoch: r.pick([0n, MAX_INT64 + 1n]) };
       default:
@@ -701,7 +701,7 @@ class Harness {
 
   /** Full reconciliation, and system accounts equal the model's totals. */
   reconcileAll(verifyDigests: boolean): void {
-    const report = reconcile(this.store.snapshot(), { verifyDigests });
+    const report = reconcile(this.store.timedSnapshot(), { verifyDigests });
     if (!report.ok) throw new Error(`reconciliation: ${show(report.findings.slice(0, 3))}`);
     for (const c of this.ctx.currencies) {
       const check = (account: string, expected: bigint) => {
@@ -727,7 +727,7 @@ const FAULTS: readonly LedgerFault[] = [
 ];
 
 function contextFor(r: Rng): Ctx {
-  return { players: [r.uuid(), r.uuid(), r.uuid(), r.uuid()], currencies: ["AQC", "XQA"] };
+  return { players: [r.uuid(), r.uuid(), r.uuid(), r.uuid()], currencies: ["XTS", "XQA"] };
 }
 
 /** One serial sequence; throws with the seed, step and operation on any violation. */
@@ -748,7 +748,7 @@ async function runSequence(
           ? {
               t: "grant",
               playerId: h.ctx.players[step]!,
-              currency: step === 3 ? "XQA" : "AQC",
+              currency: step === 3 ? "XQA" : "XTS",
               amountMinor: grantAmount(r),
               epoch: h.model.epoch,
             }
@@ -796,7 +796,7 @@ async function runConcurrentSequence(index: number, stats: Stats): Promise<void>
       const op: Op = {
         t: "grant",
         playerId: p,
-        currency: i === 3 ? "XQA" : "AQC",
+        currency: i === 3 ? "XQA" : "XTS",
         amountMinor: grantAmount(r),
         epoch: h.model.epoch,
       };

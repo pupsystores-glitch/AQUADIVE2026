@@ -545,6 +545,10 @@ describePg("P8-7 hardening: least-privilege roles (migration 0003)", () => {
         "schema_migrations:SELECT",
         "seed_chains:INSERT",
         "seed_chains:SELECT",
+        // Correction B-1 (migration 0013): the verification records, never written by an Authority.
+        "verification_clearances:SELECT",
+        "verification_results:SELECT",
+        "verification_runs:SELECT",
       ].sort(),
     );
     const cols = await admin.query(

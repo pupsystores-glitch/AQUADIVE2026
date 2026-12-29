@@ -523,7 +523,7 @@ describePg("Economy upgrade 0011 → 0012 on PostgreSQL", () => {
              (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.code) FROM ledger_currencies c) AS c`)
         ).rows[0] as object;
       const before = await all();
-      expect(await upgrade(db)).toEqual([VERSION]);
+      expect(await upgrade(db)).toEqual([VERSION, "0013_p8_9_verification_records"]);
       expect(await all()).toEqual(before);
 
       const store = new PgLedgerStore(db.rolePool("app", { max: 2 }));

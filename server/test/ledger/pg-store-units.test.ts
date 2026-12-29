@@ -45,7 +45,7 @@ function label(sql: string): string {
   if (/advisory/i.test(s)) return "advisory";
   if (/FROM authority_lease/.test(s)) return "fence";
   if (/^SELECT t\.seq/.test(s)) return "lookup";
-  if (/ AS cooldown_ms$/.test(s)) return "economy-state";
+  if (/ AS cooldown_ms FROM /.test(s)) return "economy-state";
   if (/^SELECT id::text AS id, balance_minor/.test(s)) return "player-lock";
   if (/^INSERT INTO ledger_accounts/.test(s)) return "account-insert";
   if (/owner_kind <> 'player'/.test(s)) return "system";

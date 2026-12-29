@@ -1,10 +1,11 @@
 // Read-only, bounded ledger reconciliation reader (P8-9c-1; migration 0006). PLAY MONEY ONLY;
 // LOCAL DEVELOPMENT ONLY.
 //
-// NOT WIRED. Nothing in the server constructs LedgerReconciler or imports this file: there is no
-// scheduled job, alert, metric, kill-switch or round stop (later, separately authorized P8-9
-// integration; test/ledger/boundaries.test.ts). It is strictly observational: no financial write,
-// no repair, credit, refund, balance rewrite, settlement, void or insertion, ever.
+// NOT WIRED. Nothing in the server constructs LedgerReconciler. ledger-verifier.ts, the scheduled
+// check, uses this file's verified snapshot (readVerifiedSnapshot(): steps 1 to 3 and 7 below); it
+// has no limit on the size of the ledger. This reader stays for one-off runs on small ledgers. It is
+// strictly observational: no financial write, no repair, credit, refund, balance rewrite,
+// settlement, void or insertion, ever.
 //
 // P8-9 Security & Roles (migration 0009, owner decision D-5; replaces P8-9c-1's option R-B): it runs
 // ONLY as the least-privilege auditor role aquadive_auditor (option R-A), inside a verified
@@ -135,6 +136,9 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   "0011_p8_9_holder_binding": "1ee767f48932fac6aa908f099ac214f0e75b46f3310184b1f1720be859c503e0",
   // P8-9 Economy: the currency AQC, replenishment keys, the grant rules.
   "0012_p8_9_economy": "16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0",
+  // P8-9 Correction B-1: the verification records, aquadive_verifier and aquadive_recovery.
+  "0013_p8_9_verification_records":
+    "61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e",
 });
 
 /** The only role a run accepts (migration 0009; roles.ts ROLES.auditor). */
@@ -153,7 +157,9 @@ export type IncompleteReason =
   | "page-bound"
   | "page-order"
   | "snapshot-count-mismatch"
-  | "write-detected";
+  | "write-detected"
+  // ledger-verifier.ts: a transaction that was writing to the ledger did not end in time.
+  | "writers-unsettled";
 
 export type UnavailableReason = "connect" | "begin" | "query" | "connection-lost" | "rollback";
 
@@ -259,20 +265,22 @@ const COUNTS = `SELECT (SELECT count(*) FROM ledger_currencies)::text AS currenc
 // the table name. An unqualified ORDER BY name that is also an output alias (`id::text AS id`)
 // sorts the TEXT output column ("10" < "9"), while WHERE always compares the bigint source column:
 // pages then come back out of numeric order (P8-9c-1 FIX1; PostgreSQL run c1-q1).
-const CURRENCIES = `SELECT code, minor_exponent::text AS minor_exponent, is_play_money
+export const CURRENCIES = `SELECT code, minor_exponent::text AS minor_exponent, is_play_money
   FROM ledger_currencies
  WHERE $1::text IS NULL OR ledger_currencies.code COLLATE "C" > $1::text
  ORDER BY ledger_currencies.code COLLATE "C" LIMIT $2::integer`;
-const ACCOUNTS = `SELECT id::text AS id, owner_kind, player_id::text AS player_id, currency,
+export const ACCOUNTS = `SELECT id::text AS id, owner_kind, player_id::text AS player_id, currency,
        balance_minor::text AS balance_minor, ledger_seq::text AS ledger_seq
   FROM ledger_accounts
  WHERE $1::bigint IS NULL OR ledger_accounts.id > $1::bigint
  ORDER BY ledger_accounts.id LIMIT $2::integer`;
-const TRANSACTIONS = `SELECT seq::text AS seq, idempotency_key AS key, digest, kind,
+export const TRANSACTION_COLUMNS = `seq::text AS seq, idempotency_key AS key, digest, kind,
        player_id::text AS player_id, currency, bet_id::text AS bet_id,
        round_number::text AS round_number, authority_epoch::text AS authority_epoch,
        amount_minor::text AS amount_minor, stake_minor::text AS stake_minor,
-       entry_count::text AS entry_count
+       entry_count::text AS entry_count,
+       (extract(epoch FROM created_at) * 1000000)::bigint::text AS created_us`;
+const TRANSACTIONS = `SELECT ${TRANSACTION_COLUMNS}
   FROM ledger_transactions
  WHERE $1::bigint IS NULL OR ledger_transactions.seq > $1::bigint
  ORDER BY ledger_transactions.seq LIMIT $2::integer`;
@@ -282,9 +290,9 @@ const ENTRIES = `SELECT tx_seq::text AS tx_seq, leg::text AS leg, account_id::te
  WHERE $1::bigint IS NULL
     OR (ledger_entries.tx_seq, ledger_entries.account_id) > ($1::bigint, $2::bigint)
  ORDER BY ledger_entries.tx_seq, ledger_entries.account_id LIMIT $3::integer`;
-const ROUNDS = `SELECT round_number::text AS round_number, authority_epoch::text AS authority_epoch
+export const ROUNDS = `SELECT round_number::text AS round_number, authority_epoch::text AS authority_epoch
   FROM rounds WHERE rounds.round_number = ANY($1::bigint[]) ORDER BY rounds.round_number`;
-const LEASE = `SELECT epoch::text AS epoch FROM authority_lease WHERE game = 'aquadive' LIMIT 2`;
+export const LEASE = `SELECT epoch::text AS epoch FROM authority_lease WHERE game = 'aquadive' LIMIT 2`;
 const UNKNOWN_PLAYERS = `SELECT
   (SELECT count(*) FROM ledger_accounts a WHERE a.player_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM players p WHERE p.id = a.player_id))::text AS accounts,
@@ -375,7 +383,8 @@ export function classifyReadError(error: unknown): {
   return { status: "unavailable", reason: "query" };
 }
 
-class Stop {
+/** Thrown inside a snapshot read to end it: nothing that was read counts. */
+export class SnapshotStop {
   constructor(
     readonly status: "incomplete" | "unavailable",
     readonly reason: IncompleteReason | UnavailableReason,
@@ -383,7 +392,7 @@ class Stop {
   ) {}
 }
 
-const incomplete = (reason: IncompleteReason) => new Stop("incomplete", reason);
+export const incomplete = (reason: IncompleteReason) => new SnapshotStop("incomplete", reason);
 
 function cmpKey(a: readonly bigint[], b: readonly bigint[]): number {
   for (let i = 0; i < a.length; i += 1) {
@@ -393,9 +402,231 @@ function cmpKey(a: readonly bigint[], b: readonly bigint[]): number {
   return 0;
 }
 
-function int64Key(v: unknown): bigint {
+export function int64Key(v: unknown): bigint {
   if (typeof v !== "string" || !INT64_TEXT.test(v)) throw incomplete("page-order");
   return BigInt(v);
+}
+
+/** The statements of one verified snapshot. */
+export interface SnapshotReader {
+  query(sql: string, values?: unknown[]): Promise<Record<string, unknown>[]>;
+  /** Reports a loaded page (evidence and the test hook). */
+  page(table: string): Promise<void>;
+}
+
+export interface SnapshotRead<T> {
+  /** null exactly when `stop` is not. */
+  readonly value: T | null;
+  readonly stop: SnapshotStop | null;
+  readonly evidence: () => ReconcilerEvidence;
+}
+
+/**
+ * Runs `read` in one verified transaction (steps 1 to 3 before it, step 7 after it, then ROLLBACK)
+ * and releases the connection. Never throws: every failure is a `stop`.
+ */
+export async function readVerifiedSnapshot<T>(
+  pool: ReconcilerPool,
+  limits: ReconcilerLimits,
+  options: Pick<ReconcilerOptions, "now" | "onPage">,
+  read: (reader: SnapshotReader) => Promise<T>,
+): Promise<SnapshotRead<T>> {
+  const now = options.now ?? Date.now;
+  const started = now();
+  const deadline = started + limits.deadlineMs;
+  const ev = {
+    isolation: null as string | null,
+    readOnly: null as boolean | null,
+    role: null as string | null,
+    roleVerified: null as boolean | null,
+    backendPid: null as string | null,
+    noTransactionId: null as boolean | null,
+    rolledBack: false,
+    statements: 0,
+    pages: 0,
+  };
+  const evidence = (): ReconcilerEvidence => Object.freeze({ ...ev, elapsedMs: now() - started });
+
+  let client: ReconcilerClient;
+  try {
+    client = await pool.connect();
+  } catch (error) {
+    const stop = new SnapshotStop("unavailable", "connect", sqlState(error));
+    return { value: null, stop, evidence };
+  }
+  let lost = false;
+  const onError = () => {
+    lost = true;
+  };
+  client.on("error", onError);
+
+  let began = false;
+  let stop: SnapshotStop | null = null;
+  let value: T | null = null;
+  try {
+    const q = async (sql: string, values: unknown[] = []) => {
+      if (lost) throw new SnapshotStop("unavailable", "connection-lost");
+      if (now() > deadline) throw incomplete("deadline");
+      ev.statements += 1;
+      let rows: Record<string, unknown>[];
+      try {
+        rows = (await client.query(sql, values)).rows;
+      } catch (error) {
+        const c = classifyReadError(error);
+        throw new SnapshotStop(c.status, c.reason, sqlState(error));
+      }
+      if (lost) throw new SnapshotStop("unavailable", "connection-lost");
+      if (!Array.isArray(rows)) throw new SnapshotStop("unavailable", "query");
+      return rows;
+    };
+    const page = async (table: string) => {
+      ev.pages += 1;
+      if (options.onPage !== undefined) {
+        await options.onPage({ table, page: ev.pages, backendPid: ev.backendPid });
+      }
+    };
+
+    ev.statements += 1;
+    try {
+      await client.query(BEGIN);
+    } catch (error) {
+      throw new SnapshotStop("unavailable", "begin", sqlState(error));
+    }
+    began = true;
+
+    // 1–2: limits, then verify the transaction itself.
+    await q(SETTINGS, [
+      `${limits.statementTimeoutMs}`,
+      `${limits.lockTimeoutMs}`,
+      `${limits.statementTimeoutMs}`,
+    ]);
+    const [v] = await q(VERIFY);
+    ev.isolation = typeof v?.isolation === "string" ? v.isolation : null;
+    ev.readOnly = v?.read_only === "on";
+    ev.role = typeof v?.role === "string" ? v.role : null;
+    ev.backendPid = typeof v?.pid === "string" ? v.pid : null;
+    ev.noTransactionId = v?.no_xid === true;
+    if (
+      ev.isolation !== "repeatable read" ||
+      !ev.readOnly ||
+      v?.statement_timeout !== `${limits.statementTimeoutMs}` ||
+      v?.lock_timeout !== `${limits.lockTimeoutMs}` ||
+      !ev.noTransactionId
+    ) {
+      throw incomplete("isolation-unverified");
+    }
+
+    // 2b (D-5): the role, before anything is read. A failed check statement is unverified too
+    // (only a lost connection or an unavailable server stays unavailable).
+    let roleRows: Record<string, unknown>[];
+    try {
+      roleRows = await q(ROLE);
+    } catch (error) {
+      if (
+        error instanceof SnapshotStop &&
+        error.status === "incomplete" &&
+        error.reason !== "deadline"
+      ) {
+        ev.roleVerified = false;
+        throw new SnapshotStop("incomplete", "role-unverified", error.sqlState);
+      }
+      throw error;
+    }
+    ev.roleVerified = roleRows.length === 1 && roleVerified(roleRows[0]);
+    if (!ev.roleVerified) throw incomplete("role-unverified");
+
+    // 3: the exact schema, position by position (SCHEMA orders by version).
+    const schema = await q(SCHEMA);
+    const expected = Object.entries(EXPECTED_MIGRATIONS);
+    if (
+      schema.length !== expected.length ||
+      !expected.every(
+        ([version, sha], i) => schema[i]?.version === version && schema[i]?.sha256 === sha,
+      )
+    ) {
+      throw incomplete("schema-mismatch");
+    }
+
+    const result = await read({ query: q, page });
+
+    // 7: nothing was written, and the transaction is still read-only.
+    const [end] = await q(VERIFY);
+    ev.noTransactionId = end?.no_xid === true;
+    ev.readOnly = ev.readOnly && end?.read_only === "on";
+    if (!ev.noTransactionId) throw incomplete("write-detected");
+    if (!ev.readOnly) throw incomplete("isolation-unverified");
+
+    value = result;
+  } catch (error) {
+    stop =
+      error instanceof SnapshotStop
+        ? error
+        : new SnapshotStop("unavailable", "query", sqlState(error));
+  }
+
+  // End the transaction (ROLLBACK, never COMMIT) and release before any computation.
+  let destroy = lost || (stop !== null && stop.status === "unavailable");
+  if (began) {
+    ev.statements += 1;
+    try {
+      await client.query("ROLLBACK");
+      ev.rolledBack = true;
+    } catch (error) {
+      destroy = true;
+      stop ??= new SnapshotStop("unavailable", "rollback", sqlState(error));
+    }
+  }
+  if (lost) {
+    destroy = true;
+    stop ??= new SnapshotStop("unavailable", "connection-lost");
+  }
+  client.off("error", onError);
+  client.release(destroy);
+
+  if (stop !== null) return { value: null, stop, evidence };
+  return { value, stop: null, evidence };
+}
+
+/** Loads every row of one keyset query, in pages; a page above its bound or out of order stops. */
+export async function loadPages(
+  { query, page }: SnapshotReader,
+  table: string,
+  size: number,
+  sql: string,
+  args: (last: Record<string, unknown> | null) => unknown[],
+  key: (row: Record<string, unknown>) => readonly bigint[] | string,
+  /** The number of rows there are, if it was counted in the same snapshot. */
+  counted: bigint | null = null,
+): Promise<Record<string, unknown>[]> {
+  const all: Record<string, unknown>[] = [];
+  let last: Record<string, unknown> | null = null;
+  let lastKey: readonly bigint[] | string | null = null;
+  for (;;) {
+    const rows = await query(sql, [...args(last), size]);
+    if (rows.length > size) throw incomplete("page-bound");
+    for (const row of rows) {
+      const k = key(row);
+      if (lastKey !== null) {
+        const increasing =
+          typeof k === "string"
+            ? typeof lastKey === "string" && k > lastKey
+            : typeof lastKey !== "string" && cmpKey(k, lastKey) > 0;
+        if (!increasing) throw incomplete("page-order");
+      }
+      lastKey = k;
+      all.push(row);
+    }
+    if (counted !== null && BigInt(all.length) > counted) {
+      throw incomplete("snapshot-count-mismatch");
+    }
+    await page(table);
+    if (rows.length < size) break;
+    last = rows[rows.length - 1]!;
+  }
+  if (counted !== null && BigInt(all.length) !== counted) {
+    throw incomplete("snapshot-count-mismatch");
+  }
+  return all;
 }
 
 /** The bounded, read-only reconciliation reader (see the file comment). Constructed nowhere yet. */
@@ -417,292 +648,136 @@ export class LedgerReconciler {
   async run(): Promise<LedgerReconciliationResult> {
     const limits = this.limits;
     const caps = capsOf(limits);
-    const started = this.now();
-    const deadline = started + limits.deadlineMs;
-    const ev = {
-      isolation: null as string | null,
-      readOnly: null as boolean | null,
-      role: null as string | null,
-      roleVerified: null as boolean | null,
-      backendPid: null as string | null,
-      noTransactionId: null as boolean | null,
-      rolledBack: false,
-      statements: 0,
-      pages: 0,
-    };
     let counted: Record<CountedTable, bigint> | null = null;
-    const evidence = (): ReconcilerEvidence =>
-      Object.freeze({ ...ev, elapsedMs: this.now() - started });
-    const stopped = (s: Stop): LedgerReconciliationResult =>
-      Object.freeze({
-        status: s.status,
-        reason: s.reason,
-        sqlState: s.sqlState,
-        discrepancies: Object.freeze([]),
-        counted: counted === null ? null : Object.freeze({ ...counted }),
-        totals: null,
-        evidence: evidence(),
-      });
-
-    let client: ReconcilerClient;
-    try {
-      client = await this.pool.connect();
-    } catch (error) {
-      return stopped(new Stop("unavailable", "connect", sqlState(error)));
-    }
-    let lost = false;
-    const onError = () => {
-      lost = true;
+    const options = {
+      now: this.now,
+      ...(this.onPage === undefined ? {} : { onPage: this.onPage }),
     };
-    client.on("error", onError);
-
-    let began = false;
-    let stop: Stop | null = null;
-    let dataset: LedgerDataset | null = null;
-    try {
-      const q = async (sql: string, values: unknown[] = []) => {
-        if (lost) throw new Stop("unavailable", "connection-lost");
-        if (this.now() > deadline) throw incomplete("deadline");
-        ev.statements += 1;
-        let rows: Record<string, unknown>[];
-        try {
-          rows = (await client.query(sql, values)).rows;
-        } catch (error) {
-          const c = classifyReadError(error);
-          throw new Stop(c.status, c.reason, sqlState(error));
-        }
-        if (lost) throw new Stop("unavailable", "connection-lost");
-        if (!Array.isArray(rows)) throw new Stop("unavailable", "query");
-        return rows;
-      };
-      const page = async (table: string) => {
-        ev.pages += 1;
-        if (this.onPage !== undefined) {
-          await this.onPage({ table, page: ev.pages, backendPid: ev.backendPid });
-        }
-      };
-
-      ev.statements += 1;
-      try {
-        await client.query(BEGIN);
-      } catch (error) {
-        throw new Stop("unavailable", "begin", sqlState(error));
-      }
-      began = true;
-
-      // 1–2: limits, then verify the transaction itself.
-      await q(SETTINGS, [
-        `${limits.statementTimeoutMs}`,
-        `${limits.lockTimeoutMs}`,
-        `${limits.statementTimeoutMs}`,
-      ]);
-      const [v] = await q(VERIFY);
-      ev.isolation = typeof v?.isolation === "string" ? v.isolation : null;
-      ev.readOnly = v?.read_only === "on";
-      ev.role = typeof v?.role === "string" ? v.role : null;
-      ev.backendPid = typeof v?.pid === "string" ? v.pid : null;
-      ev.noTransactionId = v?.no_xid === true;
-      if (
-        ev.isolation !== "repeatable read" ||
-        !ev.readOnly ||
-        v?.statement_timeout !== `${limits.statementTimeoutMs}` ||
-        v?.lock_timeout !== `${limits.lockTimeoutMs}` ||
-        !ev.noTransactionId
-      ) {
-        throw incomplete("isolation-unverified");
-      }
-
-      // 2b (D-5): the role, before anything is read. A failed check statement is unverified too
-      // (only a lost connection or an unavailable server stays unavailable).
-      let roleRows: Record<string, unknown>[];
-      try {
-        roleRows = await q(ROLE);
-      } catch (error) {
-        if (error instanceof Stop && error.status === "incomplete" && error.reason !== "deadline") {
-          ev.roleVerified = false;
-          throw new Stop("incomplete", "role-unverified", error.sqlState);
-        }
-        throw error;
-      }
-      ev.roleVerified = roleRows.length === 1 && roleVerified(roleRows[0]);
-      if (!ev.roleVerified) throw incomplete("role-unverified");
-
-      // 3: the exact schema, position by position (SCHEMA orders by version).
-      const schema = await q(SCHEMA);
-      const expected = Object.entries(EXPECTED_MIGRATIONS);
-      if (
-        schema.length !== expected.length ||
-        !expected.every(
-          ([version, sha], i) => schema[i]?.version === version && schema[i]?.sha256 === sha,
-        )
-      ) {
-        throw incomplete("schema-mismatch");
-      }
-
-      // 4: counts before any row is loaded.
-      const [c] = await q(COUNTS);
-      const tables: CountedTable[] = [
-        "currencies",
-        "accounts",
-        "transactions",
-        "entries",
-        "rounds",
-        "leases",
-      ];
-      const parsed = {} as Record<CountedTable, bigint>;
-      for (const t of tables) {
-        const value = c?.[t];
-        if (typeof value !== "string" || !COUNT_TEXT.test(value)) {
-          throw new Stop("unavailable", "query");
-        }
-        parsed[t] = BigInt(value);
-      }
-      counted = parsed;
-      if (tables.some((t) => parsed[t] > caps[t])) throw incomplete("capacity");
-
-      // 5: keyset pages inside the one snapshot.
-      const size = limits.pageSize;
-      const load = async (
-        table: CountedTable,
-        sql: string,
-        args: (last: Record<string, unknown> | null) => unknown[],
-        key: (row: Record<string, unknown>) => readonly bigint[] | string,
-      ) => {
-        const all: Record<string, unknown>[] = [];
-        let last: Record<string, unknown> | null = null;
-        let lastKey: readonly bigint[] | string | null = null;
-        for (;;) {
-          const rows = await q(sql, [...args(last), size]);
-          if (rows.length > size) throw incomplete("page-bound");
-          for (const row of rows) {
-            const k = key(row);
-            if (lastKey !== null) {
-              const increasing =
-                typeof k === "string"
-                  ? typeof lastKey === "string" && k > lastKey
-                  : typeof lastKey !== "string" && cmpKey(k, lastKey) > 0;
-              if (!increasing) throw incomplete("page-order");
-            }
-            lastKey = k;
-            all.push(row);
+    const read = await readVerifiedSnapshot(
+      this.pool,
+      limits,
+      options,
+      async (reader): Promise<LedgerDataset> => {
+        // 4: counts before any row is loaded.
+        const [c] = await reader.query(COUNTS);
+        const tables: CountedTable[] = [
+          "currencies",
+          "accounts",
+          "transactions",
+          "entries",
+          "rounds",
+          "leases",
+        ];
+        const parsed = {} as Record<CountedTable, bigint>;
+        for (const t of tables) {
+          const value = c?.[t];
+          if (typeof value !== "string" || !COUNT_TEXT.test(value)) {
+            throw new SnapshotStop("unavailable", "query");
           }
-          if (BigInt(all.length) > parsed[table]) throw incomplete("snapshot-count-mismatch");
-          await page(table);
-          if (rows.length < size) break;
-          last = rows[rows.length - 1]!;
+          parsed[t] = BigInt(value);
         }
-        if (BigInt(all.length) !== parsed[table]) throw incomplete("snapshot-count-mismatch");
-        return all;
-      };
-      const codeKey = (r: Record<string, unknown>) => {
-        if (typeof r.code !== "string") throw incomplete("page-order");
-        return r.code;
-      };
-      const currencies = await load(
-        "currencies",
-        CURRENCIES,
-        (last) => [last === null ? null : codeKey(last)],
-        codeKey,
-      );
-      const accounts = await load(
-        "accounts",
-        ACCOUNTS,
-        (last) => [last === null ? null : last.id],
-        (r) => [int64Key(r.id)],
-      );
-      const transactions = await load(
-        "transactions",
-        TRANSACTIONS,
-        (last) => [last === null ? null : last.seq],
-        (r) => [int64Key(r.seq)],
-      );
-      const entries = await load(
-        "entries",
-        ENTRIES,
-        (last) => (last === null ? [null, null] : [last.tx_seq, last.account_id]),
-        (r) => [int64Key(r.tx_seq), int64Key(r.account_id)],
-      );
+        counted = parsed;
+        if (tables.some((t) => parsed[t] > caps[t])) throw incomplete("capacity");
 
-      // The referenced rounds, by id, in pages of at most pageSize ids.
-      const referenced = new Set<string>();
-      for (const t of transactions) {
-        if (typeof t.round_number === "string" && INT64_TEXT.test(t.round_number)) {
-          referenced.add(t.round_number);
+        // 5: keyset pages inside the one snapshot.
+        const size = limits.pageSize;
+        const load = (
+          table: CountedTable,
+          sql: string,
+          args: (last: Record<string, unknown> | null) => unknown[],
+          key: (row: Record<string, unknown>) => readonly bigint[] | string,
+        ) => loadPages(reader, table, size, sql, args, key, parsed[table]);
+        const codeKey = (r: Record<string, unknown>) => {
+          if (typeof r.code !== "string") throw incomplete("page-order");
+          return r.code;
+        };
+        const currencies = await load(
+          "currencies",
+          CURRENCIES,
+          (last) => [last === null ? null : codeKey(last)],
+          codeKey,
+        );
+        const accounts = await load(
+          "accounts",
+          ACCOUNTS,
+          (last) => [last === null ? null : last.id],
+          (r) => [int64Key(r.id)],
+        );
+        const transactions = await load(
+          "transactions",
+          TRANSACTIONS,
+          (last) => [last === null ? null : last.seq],
+          (r) => [int64Key(r.seq)],
+        );
+        const entries = await load(
+          "entries",
+          ENTRIES,
+          (last) => (last === null ? [null, null] : [last.tx_seq, last.account_id]),
+          (r) => [int64Key(r.tx_seq), int64Key(r.account_id)],
+        );
+
+        // The referenced rounds, by id, in pages of at most pageSize ids.
+        const referenced = new Set<string>();
+        for (const t of transactions) {
+          if (typeof t.round_number === "string" && INT64_TEXT.test(t.round_number)) {
+            referenced.add(t.round_number);
+          }
         }
-      }
-      if (BigInt(referenced.size) !== parsed.rounds) throw incomplete("snapshot-count-mismatch");
-      const ids = [...referenced];
-      const rounds: Record<string, unknown>[] = [];
-      for (let i = 0; i < ids.length; i += size) {
-        const chunk = ids.slice(i, i + size);
-        const rows = await q(ROUNDS, [chunk]);
-        if (rows.length > chunk.length) throw incomplete("page-bound");
-        rounds.push(...rows);
-        await page("rounds");
-      }
+        if (BigInt(referenced.size) !== parsed.rounds) throw incomplete("snapshot-count-mismatch");
+        const ids = [...referenced];
+        const rounds: Record<string, unknown>[] = [];
+        for (let i = 0; i < ids.length; i += size) {
+          const chunk = ids.slice(i, i + size);
+          const rows = await reader.query(ROUNDS, [chunk]);
+          if (rows.length > chunk.length) throw incomplete("page-bound");
+          rounds.push(...rows);
+          await reader.page("rounds");
+        }
 
-      // 6: the lease and the unknown-player references.
-      // Not exactly one row is a discrepancy (reconcileDataset: authority-lease-invalid).
-      const leases = await q(LEASE);
-      const [u] = await q(UNKNOWN_PLAYERS);
-      const unknownAccounts = u?.accounts;
-      const unknownTransactions = u?.transactions;
-      if (
-        typeof unknownAccounts !== "string" ||
-        !COUNT_TEXT.test(unknownAccounts) ||
-        typeof unknownTransactions !== "string" ||
-        !COUNT_TEXT.test(unknownTransactions) ||
-        !Array.isArray(u?.samples) ||
-        (u.samples as unknown[]).length > 20
-      ) {
-        throw new Stop("unavailable", "query");
-      }
+        // 6: the lease and the unknown-player references.
+        // Not exactly one row is a discrepancy (reconcileDataset: authority-lease-invalid).
+        const leases = await reader.query(LEASE);
+        const [u] = await reader.query(UNKNOWN_PLAYERS);
+        const unknownAccounts = u?.accounts;
+        const unknownTransactions = u?.transactions;
+        if (
+          typeof unknownAccounts !== "string" ||
+          !COUNT_TEXT.test(unknownAccounts) ||
+          typeof unknownTransactions !== "string" ||
+          !COUNT_TEXT.test(unknownTransactions) ||
+          !Array.isArray(u?.samples) ||
+          (u.samples as unknown[]).length > 20
+        ) {
+          throw new SnapshotStop("unavailable", "query");
+        }
 
-      // 7: nothing was written, and the transaction is still read-only.
-      const [end] = await q(VERIFY);
-      ev.noTransactionId = end?.no_xid === true;
-      ev.readOnly = ev.readOnly && end?.read_only === "on";
-      if (!ev.noTransactionId) throw incomplete("write-detected");
-      if (!ev.readOnly) throw incomplete("isolation-unverified");
-
-      dataset = {
-        currencies: currencies as unknown as RawCurrencyRow[],
-        accounts: accounts as unknown as RawAccountRow[],
-        transactions: transactions as unknown as RawTransactionRow[],
-        entries: entries as unknown as RawEntryRow[],
-        rounds: rounds as unknown as RawRoundRow[],
-        leases: leases as unknown as RawLeaseRow[],
-        unknownPlayers: {
-          accounts: BigInt(unknownAccounts),
-          transactions: BigInt(unknownTransactions),
-          transactionSamples: u!.samples as unknown[],
-        },
-      };
-    } catch (error) {
-      stop = error instanceof Stop ? error : new Stop("unavailable", "query", sqlState(error));
-    }
-
-    // End the transaction (ROLLBACK, never COMMIT) and release before any computation.
-    let destroy = lost || (stop !== null && stop.status === "unavailable");
-    if (began) {
-      ev.statements += 1;
-      try {
-        await client.query("ROLLBACK");
-        ev.rolledBack = true;
-      } catch (error) {
-        destroy = true;
-        stop ??= new Stop("unavailable", "rollback", sqlState(error));
-      }
-    }
-    if (lost) {
-      destroy = true;
-      stop ??= new Stop("unavailable", "connection-lost");
-    }
-    client.off("error", onError);
-    client.release(destroy);
-
+        return {
+          currencies: currencies as unknown as RawCurrencyRow[],
+          accounts: accounts as unknown as RawAccountRow[],
+          transactions: transactions as unknown as RawTransactionRow[],
+          entries: entries as unknown as RawEntryRow[],
+          rounds: rounds as unknown as RawRoundRow[],
+          leases: leases as unknown as RawLeaseRow[],
+          unknownPlayers: {
+            accounts: BigInt(unknownAccounts),
+            transactions: BigInt(unknownTransactions),
+            transactionSamples: u!.samples as unknown[],
+          },
+        };
+      },
+    );
+    const { stop, value: dataset } = read;
     if (stop !== null || dataset === null) {
-      return stopped(stop ?? new Stop("unavailable", "query"));
+      return Object.freeze({
+        status: stop?.status ?? "unavailable",
+        reason: stop?.reason ?? "query",
+        sqlState: stop?.sqlState ?? null,
+        discrepancies: Object.freeze([]),
+        counted:
+          counted === null ? null : Object.freeze({ ...(counted as Record<CountedTable, bigint>) }),
+        totals: null,
+        evidence: read.evidence(),
+      });
     }
     const result = reconcileDataset(dataset);
     return Object.freeze({
@@ -712,7 +787,7 @@ export class LedgerReconciler {
       discrepancies: result.discrepancies,
       counted: Object.freeze({ ...counted! }),
       totals: result.totals,
-      evidence: evidence(),
+      evidence: read.evidence(),
     });
   }
 }

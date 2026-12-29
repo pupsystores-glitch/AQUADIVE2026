@@ -1,15 +1,19 @@
 // Least-privilege PostgreSQL roles (P8-7 hardening, OD-18.9). PLAY MONEY ONLY; LOCAL DEVELOPMENT.
 //
 // Administrator steps (a SUPERUSER, never the Authority):
-//   bootstrapRoles   creates or updates the six login roles, cluster-wide, with passwords the
+//   bootstrapRoles   creates or updates the eight login roles, cluster-wide, with passwords the
 //                    operator supplies (never generated, printed or logged here);
-//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the six roles only;
+//   prepareDatabase  per database: owner aquadive_migrator, CONNECT for the eight roles only;
 //   prepareSchema    per database, connected to it: the public schema, and the advisory-lock
 //                    function privileges (O-9, Option B);
-//   isolateCluster   per cluster, only on explicit request: the six roles can connect to the
+//   isolateCluster   per cluster, only on explicit request: the eight roles can connect to the
 //                    designated database only (O-9, D-O9-3, at the end of this file).
-// Migrations 0003 (migrator, app, reader), 0009 (identity, auditor) and 0011 (app_b) then grant the
-// table privileges (as the schema owner).
+// Migrations 0003 (migrator, app, reader), 0009 (identity, auditor), 0011 (app_b) and 0013 (verifier,
+// recovery) then grant the table privileges (as the schema owner).
+//
+// P8-9 Correction B-1 (migration 0013): aquadive_verifier writes the ledger verification's records and
+// aquadive_recovery the owner's clearances; the Authority's logins only read them. Each program holds
+// only its own credentials (`forbiddenCredentials`). The two passwords must differ from all others.
 //
 // P8-9 Holder-Binding (migration 0011, HB-2): the Authority has two login slots, aquadive_app and
 // aquadive_app_b, with separate passwords and identical privileges (`AUTHORITY_SLOTS`,
@@ -46,12 +50,51 @@ export const ROLES = Object.freeze({
   reader: "aquadive_reader",
   identity: "aquadive_identity",
   auditor: "aquadive_auditor",
+  verifier: "aquadive_verifier",
+  recovery: "aquadive_recovery",
 } as const);
 
 export type RoleKey = keyof typeof ROLES;
 
 /** The Authority's two login slots (HB-2): the role each slot connects as. */
 export const AUTHORITY_SLOTS = Object.freeze({ a: "app", b: "appB" } as const);
+
+/** The environment variables that may hold a database credential. */
+const CREDENTIALS = [
+  "AQUADIVE_DATABASE_URL",
+  "AQUADIVE_IDENTITY_DATABASE_URL",
+  "AQUADIVE_AUDITOR_DATABASE_URL",
+  "AQUADIVE_VERIFIER_DATABASE_URL",
+  "AQUADIVE_RECOVERY_DATABASE_URL",
+  "AQUADIVE_MIGRATION_DATABASE_URL",
+  "AQUADIVE_PG_ADMIN_URL",
+  ...["MIGRATOR", "APP", "APP_B", "READER", "IDENTITY", "AUDITOR", "VERIFIER", "RECOVERY"].map(
+    (r) => `AQUADIVE_${r}_DB_PASSWORD`,
+  ),
+] as const;
+/** The credentials each program of Correction B-1 may hold (README §39.10). */
+export const PROGRAM_CREDENTIALS = Object.freeze({
+  authority: ["AQUADIVE_DATABASE_URL"],
+  /** `--migrate 1`: the migrator's too, until the migrations are applied. */
+  "authority-migrating": ["AQUADIVE_DATABASE_URL", "AQUADIVE_MIGRATION_DATABASE_URL"],
+  verifier: ["AQUADIVE_AUDITOR_DATABASE_URL", "AQUADIVE_VERIFIER_DATABASE_URL"],
+  recovery: ["AQUADIVE_RECOVERY_DATABASE_URL"],
+} as const satisfies Record<string, readonly string[]>);
+
+/**
+ * The names (never the values) of the credentials in `env` that `program` must not hold. An empty
+ * variable holds none. It finds a mistake in the configuration; it does not stop another process of
+ * the same operating-system account from reading this one's environment (D-4).
+ */
+export function forbiddenCredentials(
+  env: Readonly<Record<string, string | undefined>>,
+  program: keyof typeof PROGRAM_CREDENTIALS,
+): string[] {
+  const own: readonly string[] = PROGRAM_CREDENTIALS[program];
+  // Windows compares names of variables without case.
+  const held = new Set(Object.keys(env).flatMap((k) => (env[k] ? [k.toUpperCase()] : [])));
+  return CREDENTIALS.filter((name) => held.has(name) && !own.includes(name));
+}
 
 const LOGIN_ROLES = Object.values(ROLES);
 const DB_NAME = /^[a-z][a-z0-9_]{0,62}$/;
@@ -60,6 +103,12 @@ const AUTHORITY_SETTINGS = [
   "statement_timeout = '5s'",
   "lock_timeout = '2s'",
   "idle_in_transaction_session_timeout = '2s'",
+] as const;
+/** The writers of the verification records: short single statements. */
+const RECORDS_SETTINGS = [
+  "statement_timeout = '5s'",
+  "lock_timeout = '1s'",
+  "idle_in_transaction_session_timeout = '5s'",
 ] as const;
 /** Session limits stored on the roles themselves (defence in depth behind db.ts's pool limits). */
 export const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Object.freeze({
@@ -80,6 +129,8 @@ export const ROLE_SETTINGS: Readonly<Record<RoleKey, readonly string[]>> = Objec
     "idle_in_transaction_session_timeout = '5s'",
     "default_transaction_read_only = on",
   ],
+  verifier: RECORDS_SETTINGS,
+  recovery: RECORDS_SETTINGS,
 });
 /** Default per-role connection limits (one authority uses 6: lease pool 2 + data pool 4). */
 export const CONNECTION_LIMIT: Readonly<Record<RoleKey, number>> = Object.freeze({
@@ -89,15 +140,19 @@ export const CONNECTION_LIMIT: Readonly<Record<RoleKey, number>> = Object.freeze
   reader: 16,
   identity: 16,
   auditor: 2,
+  // Exactly one: the database refuses a second verifier, and 0013's rules rely on it.
+  verifier: 1,
+  recovery: 1,
 });
 
 type Admin = Pick<Client, "query" | "escapeLiteral">;
 
 /**
- * Creates or updates the six login roles (idempotent; concurrent runs converge). Each role is
+ * Creates or updates the eight login roles (idempotent; concurrent runs converge). Each role is
  * NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT with a connection limit.
  * The administrator must be a superuser (D-6, see the file comment): otherwise nothing is changed.
- * The two Authority slots must have different passwords (HB-2). Running it again with a new password
+ * The two Authority slots must have different passwords (HB-2), and the verifier's and the recovery
+ * role's must differ from every other (B-1). Running it again with a new password
  * rotates that role's credential; sessions that are already open keep running.
  */
 export async function bootstrapRoles(
@@ -120,6 +175,13 @@ export async function bootstrapRoles(
       "invalid-password",
       `${ROLES.app} and ${ROLES.appB} need separate passwords`,
     );
+  }
+  for (const key of ["verifier", "recovery"] as const) {
+    if (
+      (Object.keys(ROLES) as RoleKey[]).some((k) => k !== key && passwords[k] === passwords[key])
+    ) {
+      throw new PersistenceError("invalid-password", `${ROLES[key]} needs a password of its own`);
+    }
   }
   // One transaction under an advisory lock: concurrent bootstraps serialize (PostgreSQL refuses
   // concurrent ALTER ROLE of one role), and a failure changes nothing.
@@ -151,7 +213,7 @@ export async function bootstrapRoles(
 
 /**
  * Per database (run by the administrator, connected to any database of the cluster): the migrator
- * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the six roles get
+ * owns it (and so its `public` schema); PUBLIC loses CONNECT and TEMPORARY; the eight roles get
  * CONNECT (and nothing else: no CREATE, no TEMPORARY). `dbName` is checked against a strict pattern (it is an identifier in DDL).
  */
 export async function prepareDatabase(admin: Admin, dbName: string): Promise<void> {
@@ -164,7 +226,7 @@ export async function prepareDatabase(admin: Admin, dbName: string): Promise<voi
 // ── Advisory-lock function privileges (P8-9 O-9, Option B: owner decisions D-O9-1 … D-O9-5) ──────
 //
 // PostgreSQL lets every role execute the built-in advisory-lock functions. prepareSchema removes
-// that in the database it is connected to: PUBLIC and the six roles lose EXECUTE on all of them,
+// that in the database it is connected to: PUBLIC and the eight roles lose EXECUTE on all of them,
 // and only the migrator (migration lock) gets back pg_advisory_xact_lock(bigint). The Authority needs none
 // since the ledger serializes on account rows (Option C). PARTIAL mitigation: the migrator can still
 // block a computable key, filling the cluster-wide lock table by other means is not prevented, and
@@ -187,7 +249,7 @@ export const ADVISORY_FUNCTIONS: readonly string[] = Object.freeze([
   "pg_advisory_unlock_all()",
 ]);
 
-/** The one advisory function any of the six roles keeps, and the roles that keep it. */
+/** The one advisory function any of the eight roles keeps, and the roles that keep it. */
 export const ADVISORY_ALLOWED = Object.freeze({
   signature: "pg_advisory_xact_lock(bigint)",
   roles: Object.freeze([ROLES.migrator]),
@@ -642,7 +704,7 @@ export async function verifyIdentityPrivileges(db: CatalogQueryable): Promise<vo
 
 // ── Startup check of the advisory-lock hardening (P8-9 O-9, D-O9-4) ───────────────────────────────
 //
-// `verifyAdvisoryPrivileges` checks, read-only, that the connection is the expected one of the six
+// `verifyAdvisoryPrivileges` checks, read-only, that the connection is the expected one of the eight
 // roles and that the database it is connected to is hardened exactly as ADVISORY_HARDENING_SQL
 // leaves it. Exact in both directions: a missing grant refuses as well. In this order:
 //   session_user = current_user = the role                                  → unexpected-role
@@ -732,9 +794,9 @@ export async function verifyAdvisoryPrivileges(db: CatalogQueryable, key: RoleKe
 
 // ── Database isolation (P8-9 O-9, D-O9-3) ─────────────────────────────────────────────────────────
 //
-// PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the six roles exist in the
+// PostgreSQL gives PUBLIC the CONNECT privilege on every database, and the eight roles exist in the
 // whole cluster. AQUADIVE therefore needs a DEDICATED cluster with ONE designated application
-// database in operation, where the six roles can connect to nothing else.
+// database in operation, where the eight roles can connect to nothing else.
 //
 // A database is MANAGED if the migrator owns it, it is not a template and PUBLIC cannot connect.
 //   verifyDatabaseIsolation   read-only startup check, by the runtime role itself: the connected
@@ -852,9 +914,9 @@ export type ClusterIsolationFailure =
   | "isolation-unexpected-database"
   /** A database the operator named does not exist. */
   | "isolation-missing-database"
-  /** Another non-superuser login exists, or one of the six is missing, elevated or linked. */
+  /** Another non-superuser login exists, or one of the eight is missing, elevated or linked. */
   | "isolation-login-roles"
-  /** One of the six roles has a session outside the designated database. */
+  /** One of the eight roles has a session outside the designated database. */
   | "isolation-sessions"
   | "isolation-inventory"
   /** The resulting effective privileges are not exactly the policy. */
@@ -885,7 +947,7 @@ export interface IsolationRecord {
 export interface IsolationResult {
   readonly record: IsolationRecord;
   /**
-   * Sessions of the six roles outside the designated database, seen AFTER the commit: they were
+   * Sessions of the eight roles outside the designated database, seen AFTER the commit: they were
    * opened while the change was in progress and keep their access until they end. null: unknown.
    */
   readonly lateSessions: number | null;
@@ -914,7 +976,7 @@ export const CLUSTER_ISOLATION_SQL = Object.freeze({
          WHERE m.member = r.oid OR m.roleid = r.oid)::text AS memberships
   FROM pg_catalog.pg_roles r
  WHERE r.rolname IN (${ROLE_LIST}) OR (r.rolcanlogin AND NOT r.rolsuper)`,
-  /** Direct CONNECT entries of PUBLIC and the six roles (defaults expanded). */
+  /** Direct CONNECT entries of PUBLIC and the eight roles (defaults expanded). */
   grants: `SELECT d.oid::text AS database_id, a.grantee = 0::oid AS is_public, g.rolname::text AS grantee,
        a.is_grantable AS grantable
   FROM pg_catalog.pg_database d
@@ -937,7 +999,7 @@ type IsolationAdmin = Pick<Client, "query">;
 const isInventory = (rows: readonly Row[] | null, valid: (row: Row) => boolean): rows is Row[] =>
   rows !== null && rows.length > 0 && rows.every(valid);
 
-/** Sessions of the six roles outside the designated database, per role. */
+/** Sessions of the eight roles outside the designated database, per role. */
 async function conflictingSessions(
   admin: IsolationAdmin,
   designated: string,
@@ -954,7 +1016,7 @@ async function conflictingSessions(
 }
 
 /**
- * Removes CONNECT from PUBLIC and the six roles on every database but `designated` and template0
+ * Removes CONNECT from PUBLIC and the eight roles on every database but `designated` and template0
  * (which allows no connections and is left alone). An explicit administrator action on a dedicated
  * cluster, in one transaction: any refusal or failure rolls everything back. `alsoIsolate` names
  * the databases, beyond the built-in ones, that the operator expects to exist. `onRecord` gets the

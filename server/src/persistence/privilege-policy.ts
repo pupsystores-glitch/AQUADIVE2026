@@ -1,9 +1,9 @@
 // The exact database privilege policy (P8-9 O-6; owner decisions O6-2, O6-3). PLAY MONEY ONLY;
 // LOCAL DEVELOPMENT ONLY.
 //
-// What the six roles, PUBLIC and every other role may hold in the application database, and the
+// What the eight roles, PUBLIC and every other role may hold in the application database, and the
 // integrity of the objects the fence relies on. The expected side is written down HERE, from the
-// migrations 0001 … 0012 and the role bootstrap (roles.ts); it is never read from a
+// migrations 0001 … 0013 and the role bootstrap (roles.ts); it is never read from a
 // database. test/persistence/privilege-policy.test.ts derives it a second time from the migration
 // files. Each Authority slot is compared with its own list, so a change made to BOTH slots differs
 // from the policy just as a change to one of them does.
@@ -15,13 +15,13 @@
 //   session      session_user = current_user = the runtime's role; session_replication_role
 //   roles        attributes, membership in either direction and ownership (whole cluster)
 //   access       owner and every grant of the database, its schemas, tables, sequences, columns and
-//                functions, for every grantee; in the system schemas, the grants made to the six roles
+//                functions, for every grantee; in the system schemas, the grants made to the eight roles
 //   triggers     definition, function, arguments and enabled state of every application trigger
 //   functions    body (SHA-256), language, result, security mode and settings of every function
-//   constraints  the three constraints the fence relies on and the ledger's key CHECK (0012); no row
-//                security, no rewrite rule
-//   settings     settings stored for the six roles or this database; parameter grants to them
-//   isolation    `verifyDatabaseIsolation`, for each of the six roles
+//   constraints  the three constraints the fence relies on, the ledger's key CHECK (0012) and the
+//                writers of the verification records (0013); no row security, no rewrite rule
+//   settings     settings stored for the eight roles or this database; parameter grants to them
+//   isolation    `verifyDatabaseIsolation`, for each of the eight roles
 //   advisory     `verifyAdvisoryPrivileges`, for the connected role
 //   migrations   schema_migrations equals the server's files
 //
@@ -89,7 +89,7 @@ export interface PrivilegeFinding {
 
 /** Whose connection is checked, and the migrations the database must have. */
 export interface PolicyRuntime {
-  readonly role: "app" | "appB" | "identity";
+  readonly role: "app" | "appB" | "identity" | "verifier" | "recovery";
   readonly migrations: readonly Pick<MigrationFile, "version" | "sha256">[];
 }
 
@@ -109,6 +109,9 @@ const TABLES = [
   "ledger_accounts",
   "ledger_transactions",
   "ledger_entries",
+  "verification_runs",
+  "verification_results",
+  "verification_clearances",
 ];
 /** Of the identity columns; only the owner holds a privilege on them. */
 const SEQUENCES = [
@@ -116,6 +119,9 @@ const SEQUENCES = [
   "audit_log_id_seq",
   "ledger_accounts_id_seq",
   "ledger_transactions_seq_seq",
+  "verification_runs_id_seq",
+  "verification_results_id_seq",
+  "verification_clearances_id_seq",
 ];
 
 const PINNED = "pg_catalog, pg_temp";
@@ -227,13 +233,26 @@ const FUNCTIONS: Readonly<Record<string, readonly [string, string | null, string
     null,
     "19a40e5daa272c4b9a25d4af7a900fd45be03ac614878966bf6fb416fa4705f3",
   ],
+  "verification_clearance_guard()": [
+    "trigger",
+    PINNED,
+    "69333b698a8a79d4d8d7c1dcf7b038beafcc9bb9546424f862167cebf7b4d7cb",
+  ],
+  "verification_record_guard()": [
+    "trigger",
+    PINNED,
+    "ca3241c737f6cb43f4a889027ebb4bc768b889d739108d938e256fd0528b4095",
+  ],
 };
 
 /** `<privilege> <table>(<column>, …)` → `<privilege> column public.<table>.<column>` each. */
 const columns = (privilege: string, table: string, names: string) =>
   names.split(" ").map((c) => `${privilege} column public.${table}.${c}`);
 
-/** Migrations 0003, 0004, 0006, 0008, 0011 and 0012 (0010 revoked 0005's): the same for each slot. */
+/** Migration 0013: written by aquadive_verifier and aquadive_recovery, read by the slots too. */
+const RECORDS = ["verification_runs", "verification_results", "verification_clearances"];
+
+/** Migrations 0003, 0004, 0006, 0008, 0011, 0012 and 0013 (0010 revoked 0005's): the same for each slot. */
 const SLOT_GRANTS: readonly string[] = [
   "CONNECT database current",
   "USAGE schema public",
@@ -248,6 +267,7 @@ const SLOT_GRANTS: readonly string[] = [
     "ledger_accounts",
     "ledger_transactions",
     "ledger_entries",
+    ...RECORDS,
   ].map((t) => `SELECT table public.${t}`),
   ...["seed_chains", "rounds", "round_reveals", "audit_log"].map((t) => `INSERT table public.${t}`),
   ...columns(
@@ -272,7 +292,7 @@ const SLOT_GRANTS: readonly string[] = [
   ),
   ...columns("INSERT", "ledger_entries", "tx_seq leg account_id currency amount_minor"),
   ...Object.keys(FUNCTIONS)
-    .filter((f) => !f.startsWith("identity_") && f !== "ledger_currency_accounts()")
+    .filter((f) => !/^(identity_|verification_|ledger_currency_accounts\()/.test(f))
     .map((f) => `EXECUTE function public.${f}`),
 ];
 
@@ -306,6 +326,28 @@ const GRANTS: Readonly<Record<string, readonly string[]>> = {
     ...columns("SELECT", "authority_lease", "game epoch"),
     ...columns("SELECT", "players", "id"),
     ...columns("SELECT", "schema_migrations", "version sha256"),
+  ],
+  [ROLES.verifier]: [
+    "CONNECT database current",
+    "USAGE schema public",
+    ...RECORDS.map((t) => `SELECT table public.${t}`),
+    ...columns("INSERT", "verification_runs", "instance kind authority_epoch"),
+    ...columns(
+      "INSERT",
+      "verification_results",
+      "run_id outcome ledger_position transactions chain fingerprint findings reason",
+    ),
+    ...columns("SELECT", "authority_lease", "game epoch"),
+    ...columns("SELECT", "schema_migrations", "version sha256 applied_at"),
+    "EXECUTE function public.verification_record_guard()",
+  ],
+  [ROLES.recovery]: [
+    "CONNECT database current",
+    "USAGE schema public",
+    ...RECORDS.map((t) => `SELECT table public.${t}`),
+    ...columns("INSERT", "verification_clearances", "result_id fingerprint clean_run_id approval"),
+    ...columns("SELECT", "schema_migrations", "version sha256"),
+    "EXECUTE function public.verification_clearance_guard()",
   ],
   // PostgreSQL 15+ gives PUBLIC USAGE on schema public (prepareSchema removes only CREATE).
   PUBLIC: ["USAGE schema public"],
@@ -461,6 +503,17 @@ const TRIGGERS: readonly string[] = [
   ...["ledger_transactions", "ledger_entries", "ledger_accounts"].map((t) =>
     commitTrigger(t, `${t}_commit_check`, "AFTER INSERT", `${t}_commit_check`),
   ),
+  // The verification records (0013).
+  ...["verification_runs", "verification_results"].map((t) =>
+    trigger(t, `${t}_guard`, "BEFORE INSERT", "verification_record_guard"),
+  ),
+  trigger(
+    "verification_clearances",
+    "verification_clearances_guard",
+    "BEFORE INSERT",
+    "verification_clearance_guard",
+  ),
+  ...RECORDS.flatMap(appendOnly),
 ];
 
 const CONSTRAINTS: readonly string[] = [
@@ -477,6 +530,13 @@ const CONSTRAINTS: readonly string[] = [
     "((idempotency_key = (('grant:'::text || (player_id)::text) || ':initial'::text)) OR " +
     "(idempotency_key ~ (('^grant:'::text || (player_id)::text) || " +
     "':replenish:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))))))",
+  // 0013: who wrote a record, as stamped by its guard.
+  "constraint verification_runs.verification_runs_writer validated=true index=none " +
+    `CHECK ((db_login = '${ROLES.verifier}'::text))`,
+  "constraint verification_results.verification_results_writer validated=true index=none " +
+    `CHECK (((legacy_record IS NOT NULL) OR (db_login = '${ROLES.verifier}'::text)))`,
+  "constraint verification_clearances.verification_clearances_writer validated=true index=none " +
+    `CHECK ((db_login = '${ROLES.recovery}'::text))`,
 ];
 const CONSTRAINT_NAMES = CONSTRAINTS.map((c) => `'${/^constraint \w+\.(\w+) /.exec(c)![1]}'`);
 
@@ -493,7 +553,7 @@ const KNOWN_SETTINGS = new Set(
 /** Schema `n` is the application's, not PostgreSQL's. */
 const APPLICATION = "(n.nspname <> 'information_schema' AND n.nspname !~ '^pg_')";
 const HERE = "(SELECT h.oid FROM pg_database h WHERE h.datname = current_database())";
-const SIX = `r.rolname IN (${ROLE_LIST})`;
+const OURS = `r.rolname IN (${ROLE_LIST})`;
 const SIGNATURE = "n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')'";
 
 export type PolicyQuery =
@@ -514,10 +574,10 @@ UNION ALL SELECT 'replication ' || current_setting('session_replication_role')`,
        OR r.rolreplication OR r.rolbypassrls)::text),
     ('memberships ' || r.rolname || ' ' || (SELECT count(*) FROM pg_auth_members m
        WHERE m.member = r.oid OR m.roleid = r.oid)::text)
-  ) AS x(entry) WHERE ${SIX}
+  ) AS x(entry) WHERE ${OURS}
 UNION ALL SELECT 'owned ' || r.rolname || ' ' || (SELECT count(*) FROM pg_shdepend d
     WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = r.oid AND d.deptype = 'o')::text
-  FROM pg_roles r WHERE ${SIX} AND r.rolname <> '${ROLES.migrator}'`,
+  FROM pg_roles r WHERE ${OURS} AND r.rolname <> '${ROLES.migrator}'`,
 
   access: `WITH objects AS (
   SELECT 'database current' AS object, d.datdba AS owner,
@@ -561,7 +621,7 @@ SELECT 'grant ' || CASE WHEN g.grantee = 0::oid THEN 'PUBLIC' ELSE coalesce(r.ro
        || CASE WHEN g.is_grantable AND r.rolname IS DISTINCT FROM '${ROLES.migrator}'
                THEN ' +grant' ELSE '' END
   FROM grants g LEFT JOIN pg_roles r ON r.oid = g.grantee
- WHERE g.application OR ${SIX}`,
+ WHERE g.application OR ${OURS}`,
 
   triggers: `SELECT 'trigger ' || t.tgenabled::text || ' ' || pn.nspname || '.' || p.proname || ' '
        || coalesce(nullif(encode(t.tgargs, 'hex'), ''), '-') || ' '
@@ -599,22 +659,22 @@ UNION ALL SELECT 'rewrite-rule ' || c.relname
        || CASE WHEN s.setdatabase = 0::oid THEN 'cluster' ELSE 'database' END || ' ' || v.value AS entry
   FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid = s.setrole
   CROSS JOIN LATERAL unnest(s.setconfig) AS v(value)
- WHERE s.setdatabase IN (0::oid, ${HERE}) AND (s.setrole = 0::oid OR ${SIX})
+ WHERE s.setdatabase IN (0::oid, ${HERE}) AND (s.setrole = 0::oid OR ${OURS})
 UNION ALL
 SELECT 'parameter ' || CASE WHEN a.grantee = 0::oid THEN 'PUBLIC' ELSE r.rolname::text END || ' '
        || a.privilege_type || ' ' || q.parname
   FROM pg_parameter_acl q CROSS JOIN LATERAL aclexplode(q.paracl) a
-  LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE a.grantee = 0::oid OR ${SIX}`,
+  LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE a.grantee = 0::oid OR ${OURS}`,
 });
 
-/** roles.ts ISOLATION_CHECK_SQL for each of the six roles (`role`), not only the connected one. */
+/** roles.ts ISOLATION_CHECK_SQL for each of the eight roles (`role`), not only the connected one. */
 export const POLICY_ISOLATION_SQL = `SELECT r.rolname::text AS role, d.oid::text AS database_id,
        d.datname = pg_catalog.current_database() AS designated,
        d.datallowconn AS connectable, d.datistemplate AS template,
        ${MIGRATOR_OWNS} AS migrator_owned,
        ${PUBLIC_CONNECT} AS public_connect,
        ${REACHES_DATABASE} AS reachable
-  FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_database d WHERE ${SIX}`;
+  FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_database d WHERE ${OURS}`;
 
 /** Last: the one query that needs a privilege, which may be what is missing. */
 export const POLICY_MIGRATIONS_SQL =

@@ -3185,7 +3185,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ## 61. P8-9 AquaCoin economy (migration 0012, Checkpoint 1, 2026-12-29)
 
-**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun.** The full regression was not run; it is deferred to the consolidated qualification. Not Linux qualification and not production readiness; the ledger is still not wired. Local on top of `041d2a0`; uncommitted at the time of writing. Rules, results and evidence: `server/README.md` §38. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; focused Windows PostgreSQL 16.16 qualification PASSED on the evidence of Stage B, FIX1 and one isolated rerun.** The full regression was not run; it is deferred to the consolidated qualification. Not Linux qualification and not production readiness; the ledger is still not wired. Local on top of `041d2a0`; uncommitted at the time of writing (since committed locally as `08c7273`). Rules, results and evidence: `server/README.md` §38. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 61.1 Decision register
 
@@ -3213,10 +3213,66 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ### 61.4 Open obligations
 
+**Update, 2026-12-29:** R-1, R-2 and R-3 are decided and Checkpoint 2 is implemented locally and tested on PostgreSQL, but not finally accepted (§62). The text below describes the state after Checkpoint 1.
+
 - **Limitations:** a forward jump of the database clock can allow an early replenishment; the limits are per account, so guest creation must be limited in P8-10; the in-memory test oracle does not enforce the initial amount.
 - **Before activation:** bound the cost of the open-bet check, which grows with the account's history (static analysis, not measured).
 - **Checkpoint 2 — NOT IMPLEMENTED:** scheduled reconciliation (§23.3), independent verification of the 24 hours, and a tested fail-closed signal that stops new rounds. Connecting that signal to live play is a P8-10 entry gate. The timing, overdue and recovery policy (R-1, R-2, R-3) is undecided.
 - **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing.
 - **After the checkpoints:** the full regression, then Linux qualification. The remaining items of §60.5 stay open.
+
+## 62. P8-9 scheduled ledger verification (Checkpoint 2, 2026-12-29)
+
+**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Uncommitted, on top of `08c7273`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 62.1 Decision register
+
+- **R-1 — APPROVED:** incremental check every 60 seconds; evidence valid for at most 3 minutes.
+- **R-2 — APPROVED, CLARIFIED:** alert when the last full check is older than 24 hours; no new round when it is older than 72 hours. A failed or incomplete full check stops new rounds at once: the 72 hours bound only a check that makes normal progress.
+- **R-3 — APPROVED with mandatory re-verification:** clearing is manual, owner-approved, on record and for one exact finding, and only after the whole ledger was verified again without any finding. An unresolved integrity failure cannot be bypassed. A bad row that no approved repair can correct therefore stops new rounds permanently.
+- **Correction A — APPROVED, IMPLEMENTED:** no round before the running process has itself verified the whole ledger and what came meanwhile; again after every restart, takeover or change of epoch; no record and no time limit replaces it.
+- **Correction B-1 — APPROVED (D-1), IMPLEMENTED LOCALLY, focused Windows qualification PASSED; required before P8-10:** an independent verifier, records that no Authority login can write, a separate recovery login, migration 0013.
+- **D-2 — APPROVED:** every old discrepancy is imported as open; an old clearance is not trusted.
+- **D-3 — APPROVED:** confirmed loss or rewriting of history stops new rounds permanently. No ordinary clearance overrides it. An exceptional restoration needs its own approved design and independent evidence.
+- **D-4 — APPROVED:** separate operating-system accounts are deferred for isolated local development only.
+- **D-5 — APPROVED FOR LOCAL QUALIFICATION:** a silent verifier stops new rounds after at most 180 seconds; known failures and unreadable records at once.
+- **D-6 — OPEN, MANDATORY BLOCKER before any P8-10 integration:** the database rule for opening a round. Admission is not instantaneous: a round can still open for about one second after a stop is on record, and for up to 5 seconds if the Authority's read hangs.
+- **Correction B-2 — REQUIRED before any deployment beyond isolated local play-money development:** signed evidence under another administrator. Not required to begin local P8-10 work.
+- **S-4 — NOT APPROVED:** Correction A is not relaxed.
+- **Database rule for opening a round — MANDATORY P8-10 DESIGN DECISION** before live integration.
+
+### 62.2 Architecture
+
+- **Implements §23.3** for play money: a scheduled incremental check, and a full check that trusts no saved state.
+- **Separation:** a verifier process of its own reads the ledger as `aquadive_auditor`, which can write nothing, and writes the records as `aquadive_verifier`, which cannot read the ledger. The Authority only reads the records.
+- **Fail-closed signal (S2):** `mayOpenRound()` is false until the verifier has completed a full check in the Authority's own epoch, without fresh incremental evidence, as soon as an incremental or a full check fails or is incomplete, with an overdue full check, with an open discrepancy, with unreadable records, and for good once the lease is lost or its epoch changes. An open round is allowed to finish.
+- **Late commits:** a check covers only transactions below a horizon at which every earlier writer has ended.
+- **No repair:** nothing is corrected automatically.
+
+### 62.3 Correction B-1 (implemented locally, focused Windows qualification passed)
+
+- **Verifier process** of its own: reads as `aquadive_auditor`, writes records as the new `aquadive_verifier`. The Authority only reads them, no longer holds the auditor's login, and neither starts nor steers the verifier.
+- **Evidence** counts from a beginning that the database stamps, for the Authority's own epoch only. A failed, abandoned or unreadable check, stale evidence or a missing verifier means: no new round.
+- **Clearances** are written only by a second new login, `aquadive_recovery`, used by hand, and only after a later clean full run by the verifier.
+- **Migration 0013** (run only on disposable local databases): three append-only tables (beginning of a run, its result, clearances), guard triggers, exact grants; six roles become eight. It does not touch the round tables.
+- **Credentials:** the server and the identity runtime refuse those of the verifier and the recovery tool.
+- **Repeated findings:** a design that clears identical records with one approval is proposed, not implemented.
+- **Design, deviations from it, privilege matrix, the 32 + 2 paths, rollback, test results, qualification plan and decisions D-1 to D-6:** `server/README.md` §39.10.
+- **Administrators:** records in the same database do not withstand the schema owner, a superuser or the restore of an old backup. An anchor outside the cluster, signed by the verifier and administered separately, is therefore required as a second step (B-2, §62.1).
+
+### 62.4 Scalability (nothing measured)
+
+- **S-1 — IMPLEMENTED:** the position on record is only one to be reached. A start no longer stays closed when more than 20,000 accounts changed.
+- **S-2 — DEFERRED** to a stage of its own: two passes, by transaction and by account, with bounded memory.
+- **S-3 — IN-MEMORY PART IMPLEMENTED:** running totals. The SQL sum of all balances every 60 seconds stays until it was measured and reviewed, because it carries a guarantee.
+- **S-4 — NOT APPROVED:** resumable and early full checks would relax Correction A.
+
+### 62.5 Open obligations
+
+- **Before P8-10 integration:** the decision on a database rule that refuses rounds without valid records (D-6), and its implementation.
+- **Connecting the signal to live play** remains a P8-10 entry gate. The development harness only demonstrates it.
+- **Closed by Correction B-1:** false journal records could hide that the newest history was deleted. No Authority login can write a record that counts any more. The schema owner, a superuser and an old backup remain (B-2).
+- **Not measured:** the duration and memory of a full check, and so of every start, on a large ledger.
+- **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing. Then the full regression and Linux qualification. The remaining items of §60.5 stay open.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

@@ -1,7 +1,8 @@
 // Executable entrypoint (P8-2): read the environment, build the app, listen, handle signals.
 //
 // Invalid configuration ends the process with exit code 1 and one JSON line
-// on stderr naming the offending variables (never their values). SIGINT and
+// on stderr naming the offending variables (never their values). A credential of the ledger
+// verifier or the recovery tool is one, however its name is spelled (P8-9 B-1). SIGINT and
 // SIGTERM start a graceful shutdown (ops/shutdown.ts).
 //
 // P8-8 (development only): with AQUADIVE_IDENTITY_ENABLED=true the PostgreSQL-backed identity
@@ -17,6 +18,7 @@ import { parseConfig, parseIdentityConfig } from "./config";
 import {
   buildAppWithIdentity,
   IdentityStartupError,
+  recordCredentials,
   startIdentityRuntime,
   type IdentityRuntime,
 } from "./identity-runtime";
@@ -33,6 +35,14 @@ async function main(): Promise<void> {
   const parsed = parseConfig(process.env);
   if (!parsed.ok) {
     writeFatal("invalid configuration", { errors: parsed.errors });
+    process.exitCode = 1;
+    return;
+  }
+  const foreign = recordCredentials(process.env);
+  if (foreign.length > 0) {
+    writeFatal("invalid configuration", {
+      errors: foreign.map((name) => `${name}: not a credential of this program`),
+    });
     process.exitCode = 1;
     return;
   }
