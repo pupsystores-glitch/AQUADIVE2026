@@ -2301,7 +2301,7 @@ Some of these files are unit tests that need no database. 65 of the 88 server te
 
 - The 24-hour rule in reconciliation: Checkpoint 2. The recorded `created_at` is sufficient, and the auditor may already read it.
 - Scheduled reconciliation with a fail-closed signal that stops new rounds: Checkpoint 2, not implemented.
-- Concurrent schema changes (A10), migration timeouts, ledger performance and mutation testing: Checkpoint 3.
+- Concurrent schema changes (A10), ledger performance and mutation testing: Checkpoint 3 (§40). Migration timeouts, first listed here too, are implemented and qualified since 2026-12-30 (`2af51eb`, `d54d697`; local).
 - Full regression, then Linux qualification: the consolidated qualification.
 
 **Unverified:** Linux; behaviour with long account histories; rollback of 0012; an older build against a 0012 database.
@@ -2630,6 +2630,8 @@ Production code of B-1 and migration 0013 needed no correction. Beyond the test 
 - **Recovery:** every wrong clearance was refused. After lost history was put back exactly and verified completely, the clearance was still refused and the Authority still ended with exit 9 (D-3).
 - **Backup and restore** (`pg_dump -Fc`, `pg_restore` into a new, prepared, empty database): rows, objects, privileges and sequences identical; open findings stay open; no round before a new full check in a new epoch. The original was not changed. A finding recorded **after** the backup is missing from the restored copy: B-2.
 
+**Corrected since (`2af51eb`, `d54d697`, 2026-12-30; local):** a lost or silent connection is now reported. The text below is the state at the time of B-1.
+
 Known, not changed: `src/persistence/migrate.ts` does not listen for an error on its connection. If the server cuts it during a migration, nothing is applied, but the calling program can end with a raw Node error. The file is not on the list and the behaviour is older than B-1.
 
 #### Repeated findings: proposed design (NOT IMPLEMENTED, needs approval)
@@ -2665,7 +2667,7 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 
 ### 39.11 Scalability (nothing was measured)
 
-**State:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **implemented; focused Windows PostgreSQL 16.16 tests passed** (Stage B, 2026-12-30; see below) and committed locally as `6bb4511`, not pushed. The two limits of open stakes and the recorded history (below) are **implemented locally, uncommitted, on top of `6bb4511`; focused Windows PostgreSQL 16.16 tests passed** (their own Stage B, 2026-12-30). The full regression was not run. S-4 is **not approved**. The table keeps the original analysis.
+**State:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **implemented; focused Windows PostgreSQL 16.16 tests passed** (Stage B, 2026-12-30; see below) and committed locally as `6bb4511`, not pushed. The two limits of open stakes and the recorded history (below) are **implemented and committed locally as `2ca4236`, not pushed; focused Windows PostgreSQL 16.16 tests passed** (their own Stage B, 2026-12-30). The full regression was not run. S-4 is **not approved**. The table keeps the original analysis.
 
 | Problem                                                                                                                                | Proposed correction                                                                                                                                                                                                                                                                                                                                                                                                                                    | Needs                                  |
 | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
@@ -2785,3 +2787,151 @@ Every result was consistent. The first size is smaller than one part (20,000 tra
 The full check was consistent. 151,072 open stakes are refused as designed. Between two parts 157 MB of heap stay in use at 131,072. The slowest statement took 80 ms. While a part is examined, its index of the open stakes and the new state exist beside the old state for a short time.
 
 **Tests (Stage A, no database).** 400 generated ledgers, valid and damaged, are compared with the unchanged `reconcileDataset()` (`test/ledger/verification-differential.test.ts`). Further cases cover parts and pages of many sizes, writers during the account pass, changed rows and the open-stake limit.
+
+## 40. Checkpoint 3: concurrent schema changes, performance, database mutation (2026-12-30)
+
+**Status: TESTS WRITTEN; focused Windows PostgreSQL 16.16 run (Stage B, 2026-12-30): 31 cases passed, 0 failed, 0 skipped.** Three test files and this section, on top of `2ca4236`. No production source, migration, privilege or dependency changed. A passed case means that the outcome was the one written down in advance, not that it is acceptable: **the A10 residual risks (cases 2 and 3) are explicitly NOT accepted.** The performance result is a **smoke run, not a measurement**. No full regression, no Linux. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 40.1 Scope and state
+
+| Item                                   | File or place                                | State                                                                                     |
+| -------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| A10, concurrent schema changes         | `test/persistence/concurrent-ddl.test.ts`    | 12 cases passed (Windows). Residual risk **not accepted**                                 |
+| Ledger performance                     | `test/ledger/pg-performance.test.ts`         | 8 cases passed (Windows), **`smoke` profile only**. The target is not measured            |
+| Database mutation                      | `test/ledger/pg-mutation.test.ts`            | 11 cases passed (Windows): 69 mutants, three sweeps                                       |
+| Migration timeouts and connection loss | `migration-timeouts`, `migration-connection` | **Implemented and qualified** (Windows, focused, 2026-12-30): `2af51eb`, `d54d697`, local |
+| Other mandatory qualification          | §40.6                                        | Gaps, listed there                                                                        |
+
+### 40.2 A10: the seven cases
+
+The privilege check (O-6) reads the catalog in several queries. A schema change can commit between them. Each case makes that overlap happen at a known point and names every outcome in advance. **In Stage B all seven ended exactly as listed.**
+
+| #   | Case                                                        | Expected and observed                                                                                                   |
+| --- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| 1   | A trigger is dropped and recreated identically              | This check stops (`catalog`), a new one passes                                                                          |
+| 2   | A trigger is disabled after the check's snapshot            | **This check passes**; the next one stops (`trigger-integrity`)                                                         |
+| 3   | Two wrong definitions combine into a correct one            | A check on the first stops. **The check during the second passes**; the next one stops                                  |
+| 4   | A bad change between the startup checks                     | Identity runtime and Authority both refuse to start (`trigger-integrity`)                                               |
+| 5   | A migration is open and uncommitted, then rolled back       | Checks pass, before and after; the migration reports `migration-connection-lost`                                        |
+| 6   | A migration is committed under a running monitor            | Data only: drain (`migrations`). A structural change: stop, without a second reading                                    |
+| 7   | A trigger is dropped while a ledger unit is open on a table | The drop waits: it fails with `55P03`, or succeeds after the unit committed under its guards; then the next check stops |
+
+- **Residual risk, cases 2 and 3: NOT ACCEPTED (owner, 2026-12-30).** One check passes although the state is wrong. That the tests observed what they expected does not resolve it.
+  - **Case 2:** the check describes its snapshot, and the change came just after it. Every periodic check has this gap.
+  - **Case 3 is more serious:** the check approved a combination that never existed. The definitions are read at different moments, although the transaction has one snapshot. It needs two crafted changes by the table's owner.
+  - **Exposure with the default timing:** until the next check, about 10 s. If later checks cannot be completed, the last pass counts for at most 30 s.
+- **Rule for isolated local development (owner, 2026-12-30): change the schema only while every runtime is stopped.** This keeps the overlap from arising; it does not detect it.
+- **Remaining exposure in the other cases:** case 4, a change after the last startup check is case 2; case 6, the time until the next check; case 7, the table is unguarded from the drop until the next check.
+- **Never acceptable, and a failure of the test:** a wrong state that passes a second check, a startup accepted in a wrong state, any other outcome than the listed one.
+- **Real overlap:** changes are committed between two named queries, or while the server reports a session as waiting. The check's open transaction is seen in `pg_stat_activity` before and after the change. No case depends on a delay.
+- **Isolation:** one database for each case, dropped afterwards and checked to be gone. The extra migration of cases 5 and 6 exists only in a temporary directory.
+
+### 40.3 Performance: method
+
+**Target: 500 ledger transactions per second with p99 ≤ 20 ms.**
+
+- **Open loop:** arrivals follow a fixed schedule that never waits. Latency counts from the scheduled arrival, so waiting behind a slow transaction is included.
+- **Failures count:** an arrival that failed, got no answer or could not be issued has an unbounded latency and is missing from the throughput. The load is never reduced.
+- **Load:** stakes and settlements alternate over 1,000 players, 45 % cash-outs, 45 % losses, 5 % jackpots, 5 % voids. Each runs through the wallet and the store with the runtime's own limits and role.
+- **Recorded:** offered and achieved rate; successful, failed and not issued; p50, p95, p99 and maximum of the end-to-end latency, the wait for a connection, the rest, and the lateness of the generator; SQLSTATEs; CPU, memory, event-loop delay; commits, rollbacks, deadlocks, WAL, checkpoints.
+- **Afterwards:** `LedgerVerifier` examines the whole ledger in both passes, and the stored rows are compared with the answers.
+- **Refused:** a cluster with `fsync`, `full_page_writes` or `synchronous_commit` off.
+
+| Profile       | Load                                                                                                          | Meaning                                                                        |
+| ------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `smoke`       | 50/s for 5 s                                                                                                  | Shows that the test works. Never a measurement                                 |
+| `development` | 500/s; 15 s warm-up; 3 runs of 60 s, then one of `checkpoint_timeout` + 60 s, which must contain a checkpoint | Recorded, not enforced. Windows results are developmental                      |
+| `linux`       | The same                                                                                                      | Enforced. Refuses any other system, and needs the approved environment's label |
+
+**Limits:** arrivals are evenly spaced, so the burst of settlements at the end of a round is not shown. The generator runs in the process it measures and polls, so its CPU time is included. The environment for the final measurement is not decided.
+
+**Smoke run (Stage B). This is NOT the qualification at 500 transactions per second and says nothing about it.** One tenth of the target rate, for 5 s, on a Windows laptop:
+
+| Check         | Smoke result (50/s for 5 s)                                                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Arrivals      | 250 of 250 succeeded; 0 failed, 0 not issued                                                                                                        |
+| Latency       | p50 5.1 ms, p95 7.1 ms, p99 7.4 ms, maximum 8.2 ms                                                                                                  |
+| Verdict       | `not-a-measurement`; the target is neither met nor missed                                                                                           |
+| Ledger        | 1,350 transactions stored, 1,350 answered; consistent                                                                                               |
+| Queue, errors | The smoke run formed no queue and had no error. A separate probe forced a wait (212 ms recorded), an error (counted) and 40 of 50 not issued        |
+| Not shown     | Sustained load, a checkpoint (none occurred), growth of the ledger, the burst at the end of a round, Linux. `wal_sync` stays 0 with this WAL method |
+
+The smoke run was done twice, because it showed two defects of the test itself, both corrected: the event-loop delay contained its own sampling interval of 10 ms, and arrivals that were never issued did not fail the smoke profile.
+
+### 40.4 Database mutation: inventory
+
+Each mutant removes one protection in a transaction that is always rolled back, then tries to break the rule with raw SQL. Expected are: the refusal with the protection, the result without it, what O-6 finds and what reconciliation finds. **A mutant that nothing notices fails the test and is reported, and so does any difference.** There are 69 mutants; **in Stage B all ended as expected, with no survivor**:
+
+| Area                      | What is removed or weakened                                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| History                   | Append-only and no-truncate rules of transactions, entries, currencies and the audit log; no deletion of accounts                                   |
+| Stored balance (FI-5)     | Projection guard, its amount, applied once, no skipped entry, no balance at birth, range, one account per player                                    |
+| Legs (FI-4, FI-6)         | Sum of zero, number of legs, legs added later, a transaction without legs, foreign keys, own player only, integer amounts                           |
+| Settlements (FI-7, FI-8)  | Needs a stake, matches it, one for each bet, a win not below its stake                                                                              |
+| Idempotency (FI-8)        | Unique key, key derived from the fact                                                                                                               |
+| Epoch and login           | Fence: trigger, epoch, expiry, login; grants without an epoch                                                                                       |
+| Economy                   | Both amounts, initial grant, low balance, open bet, unprojected settlement, 24 hours                                                                |
+| Lease                     | Transitions, release by the holder only, audited acquisition, the row stays, login, epoch as a key (its locking effect: `pg-fence-race.test.ts` T4) |
+| Rounds, reveals, identity | Lifecycle, fence, reveal link and time; player identity, final revocation, single-use tickets                                                       |
+| Verification records      | Epoch of a run, full before incremental, position never lower, writer, clearance guard                                                              |
+| Privileges                | Three grants the runtime role must not have; row security                                                                                           |
+
+- **Sweeps:** every trigger is disabled, every function changed, and every key, CHECK, foreign key and unique index dropped, one at a time.
+
+**Detection (Stage B).** Seen by O-6 as it is at this checkpoint:
+
+| Changed one at a time          | Total | Seen by O-6 | Not seen |
+| ------------------------------ | ----: | ----------: | -------: |
+| Mutants                        |    69 |          61 |        8 |
+| Triggers                       |    45 |          45 |        0 |
+| Functions                      |    23 |          23 |        0 |
+| Constraints and unique indexes |   123 |           7 |  **116** |
+
+- **The 8 mutants O-6 missed:** reconciliation found 6, only after the damage was committed; the next layer of the database refused the other 2.
+- **O-6 is the only detector of 28 mutants,** among them the rules of the fence, the lease, reveals and identity.
+- **Coverage gaps of O-6:** it names 7 constraints. If the unique idempotency key, one settlement for each bet, or the balance range is lost, O-6 stays silent and a duplicate credit, a second settlement or an overdraft can be committed. A separate probe showed that it also misses a dropped NOT NULL, a changed column type, default or identity, a CHECK weakened under its own name, a unique index replaced by a plain one, and tables set to UNLOGGED (emptied after a crash). The extension of the policy is approved as a separate stage.
+- **Limit of the suite:** it uses `reconcile()`, which does not notice a wrong number of legs. The scheduled verifier does (`entry-count-mismatch`).
+- **Found, not changed:** the Authority's login can insert a round directly as `betting`, `chests` or `ended`, because `rounds_transition` guards only updates; and the database does not tie a stake to the state of its round. Both belong to D-6.
+- **Not covered:** changes to NOT NULL, roles or cluster settings (the last two: `privilege-drift.test.ts`); FI-9, which no schema change can show (`boundaries.test.ts`).
+
+### 40.5 Prerequisites, isolation, evidence
+
+- **Cluster:** the private PostgreSQL 16.16 test cluster, isolated (§34.16), no other client. `AQUADIVE_PG_TEST_URL` and `AQUADIVE_PG_EXPECT_SYSTEM_ID` must name the same one.
+- **Order:** one file at a time, never beside another suite. The performance test needs the machine for itself, on mains power.
+- **Opt-in:** without its settings the A10 suite is skipped. Performance needs `AQUADIVE_PG_PERFORMANCE=1` and `AQUADIVE_PERF_PROFILE`, mutation `AQUADIVE_PG_MUTATION=1`; asked for with anything missing, they fail.
+- **Windows:** start Vitest from a path with a capital drive letter (`C:\…`). From `c:\…` it loads itself twice and every file fails before its first test.
+- **Evidence to keep:** hashes of the source, migrations and tests; the command and its settings without credentials; the complete output with the `A10-OBS`, `MUTANT-OBS` and `PERF-OBS` lines; the server's log; databases, roles and settings before and after; checksums of all of it.
+
+**Evidence of Stage B:** outside the repository, `p89-ckpt3-stage-b`, 58 files; SHA-256 of `SHA256SUMS`: `d6b0b96f71a69f18dc99b155e4f94864c3fab87ef474d88ab4cb5293d76a3ada`. The cluster's roles, memberships and settings ended as they began.
+
+**Acceptance:** all seven A10 cases with exactly the listed outcomes; no surviving mutant and no unexpected result; nothing left behind; a consistent ledger after every performance run. The performance target is accepted only from the `linux` profile in the approved environment. A skipped test is not a passed one.
+
+### 40.6 Mandatory qualification that is missing
+
+| Requirement                                                                   | State                                                                                                                                                                                                             |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Property test: 100,000 independent sequences** (approved 2026-12-28)        | **MISSING.** `property.test.ts` has a fixed 1,000 sequences of 100 operations, cannot be split over processes, and never replenishes. Needs a change to that file. This decision replaces the open interpretation |
+| **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                                                               |
+| **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                                                               |
+| FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only                                               |
+| A10                                                                           | Run; the residual risk of cases 2 and 3 is **not accepted**; a design to reduce it is open                                                                                                                        |
+| O-6: constraints, indexes, columns, durability                                | Gaps above; the extension is approved as a separate stage                                                                                                                                                         |
+| Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                                                              |
+| Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                                                                           |
+| J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                                                                      |
+
+### 40.7 D-6: design proposed, not decided, nothing implemented
+
+**D-6 must be decided and implemented before the consolidated Windows and Linux qualification** (owner, 2026-12-30), because it changes the schema, the policy and the way a round opens. It stays a mandatory blocker before any P8-10 integration. **Migration 0014 is reserved for D-6, migration 0015 provisionally for B-2** (§39 and earlier records still name 0014 for B-2).
+
+The proposal, kept for its own review:
+
+- **Guarantee:** no round enters `betting` unless the database itself finds valid evidence in the same transaction.
+- **Atomic admission:** a trigger on `rounds` with the caller's rights. Only `admitted` rounds may be inserted. `admitted` → `betting` requires the current, unexpired lease of this login, its row locked so that a takeover waits; no uncleared discrepancy in any epoch; the newest finished full and incremental runs consistent, from this epoch and one verifier instance; no later run abandoned or begun by another instance; the full run begun at most 72 hours ago, the incremental one at most 180 s ago, neither in the future. It uses the real clock and requires `READ COMMITTED`. Anything missing or unreadable refuses, with an SQLSTATE of its own.
+- **Concurrent findings:** a discrepancy committed before the trigger reads always blocks the opening. One committed between that read and the round's commit counts as later. Closing that gap needs a lock shared with the verifier.
+- **Active rounds:** later transitions, settlement and interruption are not checked. `RoundStore` can commit the end of one round together with the opening of the next, so a refusal would undo the end: the opening needs a transaction of its own.
+- **Stakes:** proposed that the database also refuses a stake unless its round is `betting`.
+- **Privileges:** the only new grant is EXECUTE for the two Authority logins. The schema owner, a superuser and an old backup remain (B-2).
+- **Open decisions:** the ordering at read time or the shared lock; stakes here or as a P8-10 entry condition; bets in an open round after a stop; no bypass for development runs.
+
+**Deferred, unchanged:** B-2, evidence under another administrator, is required before any deployment beyond isolated local development.

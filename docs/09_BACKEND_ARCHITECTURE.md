@@ -3218,12 +3218,12 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Limitations:** a forward jump of the database clock can allow an early replenishment; the limits are per account, so guest creation must be limited in P8-10; the in-memory test oracle does not enforce the initial amount.
 - **Before activation:** bound the cost of the open-bet check, which grows with the account's history (static analysis, not measured).
 - **Checkpoint 2 — NOT IMPLEMENTED:** scheduled reconciliation (§23.3), independent verification of the 24 hours, and a tested fail-closed signal that stops new rounds. Connecting that signal to live play is a P8-10 entry gate. The timing, overdue and recovery policy (R-1, R-2, R-3) is undecided.
-- **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing.
+- **Checkpoint 3 — NOT IMPLEMENTED at that time:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing. Since then migration timeouts are done, and the other tests are written and passed a focused Windows run (§63).
 - **After the checkpoints:** the full regression, then Linux qualification. The remaining items of §60.5 stay open.
 
 ## 62. P8-9 scheduled ledger verification (Checkpoint 2, 2026-12-29)
 
-**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Committed locally as `fe1e12e`. **S-2 (bounded memory): IMPLEMENTED; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Committed locally as `6bb4511`, not pushed. **S2-D3 with two limits and S2-D4 (recorded history): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Uncommitted, on top of `6bb4511`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Committed locally as `fe1e12e`. **S-2 (bounded memory): IMPLEMENTED; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Committed locally as `6bb4511`, not pushed. **S2-D3 with two limits and S2-D4 (recorded history): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Committed locally as `2ca4236`, not pushed. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 62.1 Decision register
 
@@ -3281,6 +3281,33 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **S2-D3:** more than 131,072 stakes open where a part ends still stops every later full check, even when all are settled.
 - **Before a finding is on record:** a verifier that ends after the first pass takes with it what it had read (migration 0014, deferred). An older build of the verifier or of the recovery tool ignores a recorded history; see `server/README.md` §39.11.
 - **Not measured:** the duration and memory of a full check, and so of every start, on a large ledger.
-- **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing. Then the full regression and Linux qualification. The remaining items of §60.5 stay open.
+- **Checkpoint 3 — IN PROGRESS (§63):** migration timeouts are implemented and qualified (Windows, focused). The tests for A10 and PostgreSQL mutation passed a focused Windows run; ledger performance has only a smoke run. Then D-6, the full regression and Linux qualification. The remaining items of §60.5 stay open.
+
+## 63. P8-9 Checkpoint 3: concurrent schema changes, performance, database mutation (2026-12-30)
+
+**Status: TESTS WRITTEN; focused Windows PostgreSQL 16.16 run PASSED on 2026-12-30 (31 cases, 0 failed, 0 skipped).** On top of `2ca4236`. No production source, migration, privilege or dependency changed. Cases, method, results, inventory, prerequisites and evidence: `server/README.md` §40. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+### 63.1 Scope
+
+- **A10:** seven agreed cases of a schema change that overlaps a privilege check, a startup, a migration or a ledger unit. Every outcome is named in advance as a safe refusal, a correct pass or a known residual.
+- **Performance:** 500 ledger transactions per second with p99 ≤ 20 ms. Fixed arrivals, latency from the scheduled arrival, failures counted as unbounded, the ledger verified afterwards.
+- **Database mutation:** 69 single protections removed, one at a time, in transactions that are always rolled back; three sweeps over all triggers, functions and constraints.
+- **Migration timeouts and connection loss: DONE.** Implemented and qualified on Windows (focused, 2026-12-30), committed locally as `2af51eb` and `d54d697`.
+
+### 63.2 Acceptance
+
+- **A10:** all seven cases ended exactly as listed. **The residual risk of cases 2 and 3 is NOT ACCEPTED (owner, 2026-12-30):** a check can pass on a state that has just become wrong (case 2), or on a combination of definitions that never existed (case 3); the next check stops. For isolated local development the schema is changed only while every runtime is stopped.
+- **Mutation:** 69 mutants, no survivor, no unexpected result. O-6 saw 61 mutants, all 45 triggers and all 23 functions, but only 7 of 123 constraints and unique indexes.
+- **Performance:** a smoke run only (50 per second for 5 s; 250 of 250 succeeded, p99 7.4 ms). **It is not the qualification at 500 per second,** which is accepted only on Linux, in an environment the owner has approved. Windows results are developmental.
+
+### 63.3 Open obligations
+
+- **Missing mandatory coverage:** the property test with 100,000 independent sequences (approved 2026-12-28; today 1,000, without replenishments); dump and restore, with privileges and O-6 on the restored database; an older build against a newer database, and the rollback. None of these has an implementation.
+- **Coverage gaps of O-6:** it names 7 constraints. The loss of any other one, such as the unique idempotency key, one settlement for each bet or the balance range, is not reported as drift; nor is a changed column type, NOT NULL, default or identity, nor an UNLOGGED table. Reconciliation finds only damage that has already happened. The extension of the policy is approved as a separate stage.
+- **FI-4 to FI-9:** FI-7 is covered only as "a win is not below its stake", because the payout calculation belongs to P8-10. FI-9 rests on static tests.
+- **A10:** a design that reduces the risk of cases 2 and 3.
+- **Not run:** the performance target at 500 per second, the full regression, Linux.
+- **D-6:** design proposed (`server/README.md` §40.7), not decided, nothing implemented. To be decided and implemented **before** the consolidated Windows and Linux qualification; a mandatory blocker before any P8-10 integration. Migration 0014 is reserved for it.
+- **Deferred:** B-2, provisionally migration 0015 (before any deployment beyond isolated local development). Earlier sections still name 0014 for B-2.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*
