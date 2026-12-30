@@ -29,12 +29,15 @@ import {
   type ReconciliationMonitorOptions,
 } from "../../src/persistence/reconciliation-monitor";
 import { VerificationAdmission } from "../../src/persistence/verification-admission";
-import type {
-  AdmissionRecords,
-  RecordedPoint,
-  RunKind,
-  RunResult,
-  VerificationRecorder,
+import {
+  historyIn,
+  withHistory,
+  type AdmissionRecords,
+  type OpenRecord,
+  type RecordedPoint,
+  type RunKind,
+  type RunResult,
+  type VerificationRecorder,
 } from "../../src/persistence/verification-records";
 
 const FOUND: readonly DiscrepancySummary[] = [
@@ -43,6 +46,9 @@ const FOUND: readonly DiscrepancySummary[] = [
 const PRINT = fingerprintOf(FOUND);
 const HOUR = 3_600_000;
 const chainAt = (seq: bigint) => seq.toString(16).padStart(64, "0");
+const pointAt = (seq: bigint): RecordedPoint => ({
+  ...{ position: `${seq}`, transactions: `${seq}`, chain: chainAt(seq) },
+});
 
 let mono = 0;
 let wall = 0;
@@ -104,7 +110,10 @@ class ScriptedLedger implements Verifier {
     if ((state.pending === null) !== (compare === "touched")) throw new Error("wrong kind of part");
     this.since.add(economySinceUs);
     await this.gate;
-    const none = { reason: null, sqlState: null, discrepancies: [], state: null, evidence: null! };
+    const none = {
+      ...{ reason: null, sqlState: null, discrepancies: [] },
+      ...{ state: null, limited: null, evidence: null! },
+    };
     if (this.failing !== null) return { ...none, status: this.failing, reason: "query" };
     const end = state.position + this.partSize < through ? state.position + this.partSize : through;
     this.log.push("part");
@@ -131,7 +140,10 @@ class ScriptedLedger implements Verifier {
     await this.gate;
     this.log.push("accounts");
     this.accountParts.push(state.position);
-    const none = { reason: null, sqlState: null, discrepancies: [], state: null, evidence: null! };
+    const none = {
+      ...{ reason: null, sqlState: null, discrepancies: [] },
+      ...{ state: null, limited: null, evidence: null! },
+    };
     if (this.failing !== null) {
       return { ...none, status: this.failing, reason: "query", pass: null };
     }
@@ -176,6 +188,16 @@ class Records {
     }
     return best && { position: best.position, transactions: best.transactions, chain: best.chain };
   }
+  /** As PostgreSQL returns them: `findings` went through JSON. */
+  get open(): OpenRecord[] {
+    return this.of("discrepancy")
+      .filter((r) => !r.cleared)
+      .map(({ result }) => {
+        const { fingerprint, findings } = result as Extract<RunResult, { fingerprint: string }>;
+        const read = JSON.parse(JSON.stringify(findings, big)) as unknown;
+        return { fingerprint, findings: read, imported: false };
+      });
+  }
   of(outcome: RunResult["outcome"] | null, kind?: RunKind) {
     return this.runs.filter(
       (r) => (r.result?.outcome ?? null) === outcome && (kind === undefined || r.kind === kind),
@@ -190,7 +212,7 @@ class Records {
       },
       basis: async () => {
         this.#step("basis");
-        return { economySinceUs: this.economySinceUs, trusted: this.trusted };
+        return { economySinceUs: this.economySinceUs, trusted: this.trusted, open: this.open };
       },
       begin: async (kind, epoch) => {
         this.#step("begin");
@@ -647,6 +669,9 @@ describe("the full check", () => {
 describe("the account pass of a full check", () => {
   const DISAGREE = { reason: "pass-disagreement" } as const;
   const full = (l: ScriptedLedger) => l.parts.filter(([, , c]) => c !== "touched");
+  /** FOUND, made while the history up to 10 was read but not confirmed. */
+  const beside = withHistory(FOUND, pointAt(10n));
+  const BESIDE = { outcome: "discrepancy", fingerprint: fingerprintOf(beside), findings: beside };
 
   it("one part per turn; what incremental checks verified meanwhile is caught up before the result", async () => {
     const ledger = new ScriptedLedger();
@@ -678,7 +703,7 @@ describe("the account pass of a full check", () => {
     await monitor.start();
     expect([monitor.found, types()]).toEqual([true, ["discrepancy", "recorded"]]);
     expect(records.runs.map((r) => r.result)).toEqual([
-      { outcome: "discrepancy", fingerprint: PRINT, findings: FOUND },
+      BESIDE,
       { outcome: "incomplete", reason: "history-unchanged" },
     ]);
   });
@@ -876,6 +901,212 @@ describe("the account pass of a full check", () => {
     ledger.part = part;
     await pass(61_000);
     expect(admission.mayOpenRound()).toBe(true);
+  });
+});
+
+describe("the history a discrepancy was found beside", () => {
+  const LOST = { reason: "pass-disagreement" } as const;
+  const codes = (records: Records) =>
+    records.runs.map(({ result: r }) =>
+      r?.outcome === "discrepancy" ? r.findings.map((f) => f.code) : (r?.outcome ?? null),
+    );
+  const WITH = ["pass-disagreement", "unconfirmed-history"];
+  /** A verifier that is killed after its finding is on record, before it reads the history again. */
+  async function killed(ledger: ScriptedLedger, records = new Records(), instance = "a") {
+    ledger.accountResult = LOST;
+    ledger.historyFails = Infinity;
+    const { monitor } = monitorOn(ledger, records, {}, instance);
+    await monitor.start();
+    monitor.stop();
+    ledger.accountResult = null;
+    ledger.historyFails = 0;
+    ledger.parts.length = 0;
+    return records;
+  }
+  const chainFrom = (l: ScriptedLedger, chain: string) => {
+    l.state = (p) => ({ ...EMPTY_STATE, position: p, transactions: p, chain });
+  };
+  const next = async (ledger: ScriptedLedger, records: Records, instance = "b") => {
+    const made = monitorOn(ledger, records, {}, instance);
+    await made.monitor.start();
+    return made;
+  };
+
+  it("is in the same record and under its fingerprint", async () => {
+    const records = await killed(new ScriptedLedger());
+    expect(codes(records)).toEqual([WITH, null]);
+    const [open] = records.open;
+    expect(historyIn(open!.findings)).toEqual(pointAt(10n));
+    const { findings } = records.runs[0]!.result as Extract<RunResult, { fingerprint: string }>;
+    expect(open!.fingerprint).toBe(fingerprintOf(findings));
+    expect(open!.fingerprint).not.toBe(fingerprintOf(findings.slice(0, 1)));
+  });
+
+  it("unchanged: the next verifier goes exactly there first, is consistent, and clears nothing", async () => {
+    const ledger = new ScriptedLedger();
+    const records = await killed(ledger);
+    ledger.length = 14n;
+    await next(ledger, records);
+    expect(ledger.parts.slice(0, 2)).toEqual([
+      [0n, 10n, "none"],
+      [10n, 14n, "totals"],
+    ]);
+    expect(records.of("consistent")).toHaveLength(2);
+    expect(records.open).toHaveLength(1);
+    const { admission, reason } = admissionOn(records);
+    await pass(2_000);
+    expect([admission.mayOpenRound(), reason()]).toEqual([false, "discrepancy"]);
+  });
+
+  it("rewritten: a permanent stop, in every later start, although the ledger is valid in itself", async () => {
+    const ledger = new ScriptedLedger();
+    const records = await killed(ledger);
+    chainFrom(ledger, "e".repeat(64));
+    for (const instance of ["b", "c"]) await next(ledger, records, instance);
+    expect(codes(records).slice(2)).toEqual([
+      ["history-chain-mismatch"],
+      ["history-chain-mismatch"],
+    ]);
+    expect(records.of("consistent")).toEqual([]);
+  });
+
+  it("shortened: a permanent stop before anything is read, also with new transactions up to the same seq", async () => {
+    const ledger = new ScriptedLedger();
+    const records = await killed(ledger);
+    ledger.length = 9n;
+    await next(ledger, records);
+    expect([codes(records)[2], ledger.parts]).toEqual([["cursor-ledger-mismatch"], []]);
+    const grown = new ScriptedLedger();
+    const others = await killed(grown);
+    grown.length = 14n;
+    grown.state = (p) => ({
+      ...{ ...EMPTY_STATE, position: p, transactions: p - 1n },
+      chain: chainAt(p),
+    });
+    await next(grown, others);
+    expect(codes(others)[2]).toEqual(["history-chain-mismatch"]);
+  });
+
+  it("several open discrepancies: each of their histories is compared, whichever is the wrong one; a cleared one is not", async () => {
+    for (const wrong of [10n, 12n, null]) {
+      const ledger = new ScriptedLedger();
+      const records = await killed(ledger);
+      ledger.length = 12n;
+      await killed(ledger, records, "b");
+      expect(records.open.map((o) => historyIn(o.findings))).toEqual([pointAt(10n), pointAt(12n)]);
+      ledger.length = 14n;
+      const state = ledger.state.bind(ledger);
+      ledger.state = (p) => (p === wrong ? { ...state(p), chain: "e".repeat(64) } : state(p));
+      const { monitor } = await next(ledger, records, "c");
+      expect([wrong, monitor.found]).toEqual([wrong, wrong !== null]);
+      if (wrong === null) continue;
+      expect(codes(records).at(-1)).toEqual(["history-chain-mismatch"]);
+      for (const r of records.of("discrepancy")) r.cleared = true;
+      expect((await next(ledger, records, "d")).monitor.found).toBe(false);
+    }
+  });
+
+  it("malformed or changed on record: no check is complete, no round, no finding; readable again: verified", async () => {
+    const damage: ((o: { fingerprint: string; findings: never }) => unknown)[] = [
+      (o) => ({ ...o, fingerprint: "0".repeat(64) }),
+      (o) => ({ ...o, findings: "x" }),
+      (o) => ({ ...o, findings: (o.findings as unknown[]).slice(1) }),
+      (o) => ({ ...o, findings: (o.findings as unknown[]).slice(0, 1) }), // the history is gone
+      (o) => {
+        const findings = structuredClone(o.findings) as { samples: string[] }[];
+        findings[1]!.samples[9] = "11"; // another chain, well-formed
+        return { ...o, findings };
+      },
+    ];
+    for (const change of damage) {
+      const ledger = new ScriptedLedger();
+      const records = await killed(ledger);
+      const [good] = records.open;
+      const open = vi.spyOn(records, "open", "get");
+      open.mockReturnValue([change(good as never) as OpenRecord]);
+      const { monitor } = await next(ledger, records);
+      expect(records.runs.at(-1)!.result).toEqual({
+        outcome: "incomplete",
+        reason: "recorded-history-malformed",
+      });
+      expect([monitor.found, ledger.parts]).toEqual([false, []]);
+      open.mockRestore();
+      await pass(61_000);
+      expect(monitor.stats().fullChecks).toBe(1);
+    }
+  });
+
+  it("a restart that finds something before it gets there: the recorded history is read again as well", async () => {
+    for (const rewritten of [false, true]) {
+      const ledger = new ScriptedLedger();
+      const records = await killed(ledger);
+      ledger.bad = 5n;
+      if (rewritten) chainFrom(ledger, "e".repeat(64));
+      await next(ledger, records);
+      // It has confirmed nothing itself, so its own finding carries no history.
+      expect(codes(records).slice(2)).toEqual([
+        ["digest-mismatch"],
+        rewritten ? ["history-chain-mismatch"] : "incomplete",
+      ]);
+    }
+  });
+
+  it("a record without a history (of an older build, or imported) sets no condition and stays open", async () => {
+    const ledger = new ScriptedLedger();
+    ledger.bad = 5n;
+    const records = new Records();
+    await next(ledger, records, "a");
+    expect(codes(records)).toEqual([["digest-mismatch"]]);
+    ledger.bad = null;
+    const { monitor } = await next(ledger, records);
+    expect([monitor.found, records.of("consistent").length, records.open.length]).toEqual([
+      ...[false, 2, 1],
+    ]);
+  });
+
+  it("an imported record sets no condition, although its fingerprint fits nothing", async () => {
+    const ledger = new ScriptedLedger();
+    const records = await killed(ledger);
+    const findings = (records.open[0]!.findings as unknown[]).slice(0, 1);
+    const open = vi.spyOn(records, "open", "get");
+    open.mockReturnValue([{ fingerprint: "0".repeat(64), findings, imported: true }]);
+    await next(ledger, records);
+    expect(records.of("consistent")).toHaveLength(2);
+  });
+
+  it("NOT covered: killed after the first pass, before any finding is on record", async () => {
+    const ledger = new ScriptedLedger();
+    const records = new Records();
+    ledger.accountResult = LOST;
+    records.failing = ["finish"];
+    const { monitor } = monitorOn(ledger, records);
+    await monitor.start();
+    monitor.stop();
+    expect([monitor.found, records.runs[0]!.result]).toEqual([true, null]);
+    records.failing = [];
+    ledger.accountResult = null;
+    chainFrom(ledger, "e".repeat(64));
+    expect((await next(ledger, records)).monitor.found).toBe(false); // a known limitation
+  });
+
+  it("too many open stakes exactly at a recorded position: another history there is still told", async () => {
+    for (const rewritten of [false, true]) {
+      const ledger = new ScriptedLedger();
+      const records = await killed(ledger);
+      if (rewritten) chainFrom(ledger, "e".repeat(64));
+      ledger.length = 14n;
+      const part = ledger.part.bind(ledger);
+      ledger.part = async (...args) => {
+        const r = await part(...args);
+        const refused = { status: "incomplete", reason: "open-stake-memory-limit" } as const;
+        return { ...r, ...refused, state: null, limited: r.state };
+      };
+      const { monitor } = await next(ledger, records);
+      expect([monitor.found, codes(records).at(-1)]).toEqual(
+        rewritten ? [true, ["history-chain-mismatch"]] : [false, "incomplete"],
+      );
+      expect(records.of("consistent")).toEqual([]);
+    }
   });
 });
 

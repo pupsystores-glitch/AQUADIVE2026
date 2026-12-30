@@ -2665,7 +2665,7 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 
 ### 39.11 Scalability (nothing was measured)
 
-**State:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **implemented locally, uncommitted, on top of `d54d697`; focused Windows PostgreSQL 16.16 tests passed** (Stage B, 2026-12-30; see below). The full regression was not run. S-4 is **not approved**. The table keeps the original analysis.
+**State:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **implemented; focused Windows PostgreSQL 16.16 tests passed** (Stage B, 2026-12-30; see below) and committed locally as `6bb4511`, not pushed. The two limits of open stakes and the recorded history (below) are **implemented locally, uncommitted, on top of `6bb4511`; focused Windows PostgreSQL 16.16 tests passed** (their own Stage B, 2026-12-30). The full regression was not run. S-4 is **not approved**. The table keeps the original analysis.
 
 | Problem                                                                                                                                | Proposed correction                                                                                                                                                                                                                                                                                                                                                                                                                                    | Needs                                  |
 | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
@@ -2696,7 +2696,9 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 | The passes read different rows                          | `discrepancy`, `pass-disagreement`                                  | stopped until cleared (§39.6)                        |
 | The history is another one than the first pass had read | `discrepancy`, `history-chain-mismatch` or `cursor-ledger-mismatch` | stopped for good (D-3)                               |
 | Lost connection, timeout, unsettled writer              | `incomplete`                                                        | stopped at once; a complete full check restores them |
-| Too many open stakes                                    | `incomplete`, `open-stake-limit`                                    | stopped at once; a complete full check restores them |
+| Too many open stakes at the horizon                     | `incomplete`, `open-stake-limit`                                    | stopped at once; a complete full check restores them |
+| Too many open stakes where an earlier part ends         | `incomplete`, `open-stake-memory-limit`                             | stopped at once; see the limitations                 |
+| A recorded history cannot be read                       | `incomplete`, `recorded-history-malformed`                          | stopped until the record can be read                 |
 
 **A disagreement survives a restart (Stage B).** In Stage A it was only `incomplete`. A restarted verifier did not know what the first pass had read, and its first clean check opened admission again. It is now a discrepancy of its own, so only the owner's clearance ends it. This is stricter than S2-D2, which let a new successful check end it. Below the horizon no ordinary event changes a row, so a disagreement is never an operational failure; those stay `incomplete`.
 
@@ -2706,27 +2708,50 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 2. The finding is recorded, which stops new rounds.
 3. The history is read again up to that position, without any rule. If it differs, that run records `history-chain-mismatch`, which can never be cleared. If not, it ends as `incomplete`, `history-unchanged`.
 
-If the process dies before step 3 is done, the finding stays on record, but whether the history was rewritten is then unknown.
+If the process dies before step 3 is done, the next verifier makes the comparison, from the record.
+
+**The history is recorded with the finding (owner decision, 2026-12-30).** The finding of step 2 carries the history that no full check has confirmed: its position, transaction count and hash chain.
+
+- **Where:** as one more item of the record's `findings`, code `unconfirmed-history`. Its `samples` are not transactions but the position, the count and the chain in eight 32-bit numbers, because migration 0013 admits only that shape. It is written in the same `INSERT` as the finding and is covered by the same fingerprint. No migration and no new privilege.
+- **Next full checks:** each one, of any instance and epoch, reads all discrepancies that are not cleared and must have the same history at every recorded position. Another history is `history-chain-mismatch`, a ledger that ends earlier `cursor-ledger-mismatch`: both are permanent (D-3). If the check finds something else first, it reads the ledger again up to those positions as well.
+- **Unreadable:** if a recorded history is malformed, or a finding does not fit its fingerprint, no full check is complete. The fingerprint is also compared when a finding has no history, because the history may have been taken out of the record (corrected in Stage B). Imported records are exempt: their fingerprints prove nothing. That is not a finding and not permanent, but nothing ends it except a readable record.
+- **Clearance:** never automatic. The database still requires a consistent full run that began after the discrepancy was recorded. In addition the recovery tool refuses (`history`) if that run came from a build that does not compare recorded histories, or ended before the recorded position.
+
+**Older records and builds**
+
+| Case                                                                                       | Behaviour                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Record without a history: older build, imported, or found before a first pass was complete | Sets no condition, because nothing is known. Stays open; can be cleared as before. For an older `pass-disagreement` the owner should assume that the history may have been rewritten                           |
+| Older verifier on a newer record                                                           | Ignores the history. Its runs have an instance UUID of version 4, new ones version 8, so the recovery tool does not accept them for such a discrepancy                                                         |
+| Older recovery tool                                                                        | Does not have that rule. The database does not enforce it either: do not use an older build of the tool or of the verifier once such a record exists. Enforcing it needs a migration (0014, reviewed with B-2) |
+| Older Authority                                                                            | Unaffected: it only asks whether a discrepancy is open                                                                                                                                                         |
+
+**Not covered.** If the verifier ends after the first pass and **before** a finding is on record, what it had read is lost. So is what an unfinished first pass had read. A rewrite of transactions newer than the last consistent record can then go unnoticed. Closing this needs migration 0014 (deferred, with B-2).
 
 **Limits**
 
-| Limit                                                | Value                   |
-| ---------------------------------------------------- | ----------------------- |
-| Transactions, or accounts, in a part                 | 20,000                  |
-| Rows in a page                                       | 500                     |
-| Time for a part                                      | 30 s; 5 s per statement |
-| Open stakes handed from one part to the next (S2-D3) | 16,384, provisional     |
+| Limit                                              | Value                   |
+| -------------------------------------------------- | ----------------------- |
+| Transactions, or accounts, in a part               | 20,000                  |
+| Rows in a page                                     | 500                     |
+| Time for a part                                    | 30 s; 5 s per statement |
+| Open stakes at the horizon (S2-D3, operational)    | 16,384, provisional     |
+| Open stakes where any other part ends (historical) | 131,072, provisional    |
 
-16,384 is four completely full rounds (4 × `MAX_BETS_PER_ROUND`). Only one round is open at a time, so more open stakes mean that settlement has stopped. No stake is dropped or left out. An option can lower the limit, never raise it.
+16,384 is four completely full rounds (4 × `MAX_BETS_PER_ROUND`). Only one round is open at a time, so more open stakes mean that settlement has stopped. The limit applies where a check reaches its horizon: at the end of the first pass, of the catch-up and of every incremental check. A later check has a newer horizon, so the stop ends once enough stakes are settled.
 
-**Memory.** Between two parts a full check keeps the open stakes, one entry per currency, and at most one unfinished account. Within a part it holds that part's rows, and up to 20,000 more open stakes. Neither depends on the number of accounts.
+131,072 is 32 full rounds. It only bounds memory, where a part ends on the way to the horizon; those stakes may be settled long since. Approved for local qualification only. After a consistent check at most 26 more rounds could add stakes (evidence expires after 180 s, plus 5 s for the read; the shortest round lasts 7.4 s): 16,384 + 26 × 4,096 = 122,880. **That holds only once the signal controls real rounds (P8-10). Today nothing guarantees it.**
+
+No stake is dropped or left out. An option can lower a limit, never raise it. What the examined parts show comes first: a broken rule, wrong totals, or another history at that position is recorded as a discrepancy, also above a limit. The account pass does not begin above the operational limit; `incomplete` says nothing about what it would have found.
+
+**Memory.** Between two parts a full check keeps the open stakes, one entry per currency, and at most one unfinished account. Within a part it holds that part's rows, and up to 20,000 more open stakes: at most 151,072. It also builds a second index of them while it examines the part. Neither depends on the number of accounts. In memory, without PostgreSQL, an open stake took about 1.0 KB: 125 MB of heap for 131,072, with a peak of 566 MB for the process (403 MB with the heap limited to 256 MB). On PostgreSQL: see the second measurement below.
 
 **Limitations**
 
 - Duration still grows with the ledger, and a full check now reads the history twice.
 - An opening sum reads the account's whole earlier history. If that takes longer than 5 seconds, the check is incomplete and new rounds stop.
-- **Open stakes in old history.** The limit applies at the end of every part. If more than 16,384 stakes were open exactly where a part ends (every 20,000 transactions, or at an earlier position on record), every full check stops there, although all of them were settled long ago. Repeating it changes nothing: no round opens until the code is changed. Proposal, not implemented: apply 16,384 only to the stakes still open at the end of the check, and a separate, higher memory limit on the way there.
-- What the first pass read is in the verifier's memory only. After a failure that is not a finding (a lost connection, for example) a restart forgets it, and only the newest consistent position on record remains as a condition.
+- **Open stakes in old history.** More than 131,072 of them open exactly where a part ends stops every full check there, for good, although they were settled later. Repeating it changes nothing: no round opens until the code is changed.
+- Unless a finding is on record, what the first pass read is in the verifier's memory only. After a failure that is not a finding (a lost connection, for example) a restart forgets it, and only the newest consistent position on record remains as a condition.
 - A single wrong stored balance is now usually reported as `projection-total-mismatch` alone, because the first pass ends the check. Two that cancel out are found by the account pass.
 
 **Measured (Stage B, 2026-12-30).** Windows, PostgreSQL 16.16, a new verifier process for each size, default limits. Three transactions for each account, 1,500 stakes open. The fixtures were made by another process. The full check ends 1,500 transactions before the end; the incremental one reads those.
@@ -2744,6 +2769,19 @@ Every result was consistent. The first size is smaller than one part (20,000 tra
 
 **Query plans.** Reading by account and by transaction uses the indexes. These read a whole table each time: the sums over all accounts (34 ms at 40,000 accounts) and the search for unknown players (32 ms, once for each part). Both grow with the number of accounts. For small tables PostgreSQL may prefer a scan elsewhere too. The opening sum of one account with 1,000,000 entries took about 0.5 s, all in memory; from a cold disk it was not measured.
 
-**Tests on PostgreSQL (Stage B).** `pg-verifier.test.ts`: 29 cases. Among them: the same findings, counts and samples as the unchanged `LedgerReconciler` on the same database, valid and with 12 kinds of damage; a connection lost during the account pass; 16,383, 16,384 and 16,385 open stakes; and a disagreement followed by a restart.
+**Tests on PostgreSQL (Stage B).** `pg-verifier.test.ts`: 29 cases. Among them: the same findings, counts and samples as the unchanged `LedgerReconciler` on the same database, valid and with 12 kinds of damage; a connection lost during the account pass; 16,383, 16,384 and 16,385 open stakes; and a disagreement followed by a restart. These ran before the two limits and the recorded history existed.
+
+**Tests on PostgreSQL of the two limits and the recorded history (2026-12-30).** One below, exactly at and one above each limit; an excess that was settled later, exactly where a part ends; a broken digest, which is reported before either limit; a check refused at one horizon and consistent at a newer one. A verifier process that was really killed after its finding; two discrepancies open at once, each needing its own clearance; unchanged, rewritten, shortened, malformed and unreadable history; the refusals of the recovery tool; records of older builds.
+
+**Measured at the historical limit (2026-12-30).** One Windows machine with 7 GB of memory; the verifier in a process of its own. This is not a capacity guarantee.
+
+| Case                                                                      | Peak RSS | Peak heap | Time                       |
+| ------------------------------------------------------------------------- | -------: | --------: | -------------------------- |
+| Full check of 271,072 transactions, 131,072 stakes open where a part ends |   419 MB |    275 MB | 94.1 s; longest part 5.8 s |
+| First pass up to 131,072 open, then a part with 20,000 more (151,072)     |   431 MB |         – | that part 3.0 s            |
+| The same, with every further refusal in one process                       |   530 MB |    379 MB | –                          |
+| The same, with the old generation of the heap limited to 256 MB           |   432 MB |    287 MB | –                          |
+
+The full check was consistent. 151,072 open stakes are refused as designed. Between two parts 157 MB of heap stay in use at 131,072. The slowest statement took 80 ms. While a part is examined, its index of the open stakes and the new state exist beside the old state for a short time.
 
 **Tests (Stage A, no database).** 400 generated ledgers, valid and damaged, are compared with the unchanged `reconcileDataset()` (`test/ledger/verification-differential.test.ts`). Further cases cover parts and pages of many sizes, writers during the account pass, changed rows and the open-stake limit.

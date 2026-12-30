@@ -18,6 +18,7 @@ import {
   fingerprintOf,
   HISTORY_START,
   type HistorySummary,
+  MAX_HISTORICAL_STAKES,
   MAX_OPEN_STAKES,
   sameHistoryAt,
   startFullCheck,
@@ -904,6 +905,118 @@ describe("open stakes", () => {
     for (const maxOpenStakes of [MAX_OPEN_STAKES + 1, -1, 1.5, Number.NaN]) {
       expect(() => ledger.verifier({ maxOpenStakes })).toThrow(RangeError);
     }
+    for (const maxHistoricalStakes of [MAX_HISTORICAL_STAKES + 1, -1, 1.5, Number.NaN]) {
+      expect(() => ledger.verifier({ maxHistoricalStakes })).toThrow(RangeError);
+    }
+  });
+
+  /** The state after transaction 6 (nothing open) with `n` more stakes of 1, all of player 9. */
+  const withStakes = (from: VerificationState, n: number): VerificationState => {
+    const carry = from.carries.get(AQC)!;
+    // One object for all of them: only their number matters here.
+    const stake = {
+      ...{ seq: 1n, playerId: player(9), currency: AQC, amountMinor: 1n },
+      ...{ roundNumber: 1n, authorityEpoch: 1n },
+    };
+    const openBets = new Map<string, never>();
+    for (let i = 0; i < n; i += 1) openBets.set(`x${i}`, stake as never);
+    const balances = new Map(carry.balances).set(`escrow:${AQC}`, BigInt(n));
+    const carries = new Map(from.carries).set(AQC, { ...carry, openBets, balances });
+    return { ...from, carries };
+  };
+  const openIn = (s: VerificationState | null) => s?.carries.get(AQC)!.openBets.size;
+
+  it.each([
+    ["operational", "totals", MAX_OPEN_STAKES, "open-stake-limit"],
+    ["operational", "touched", MAX_OPEN_STAKES, "open-stake-limit"],
+    ["historical", "none", MAX_HISTORICAL_STAKES, "open-stake-memory-limit"],
+  ] as const)(
+    "%s limit (%s): one below it and at it consistent, one above it incomplete; every stake is kept",
+    async (_which, compare, limit, reason) => {
+      const ledger = new FakeLedger(await activity());
+      const v = ledger.verifier();
+      const kind = compare === "touched" ? "touched" : "none";
+      const start = compare === "touched" ? EMPTY_STATE : startFullCheck();
+      const six = (await v.part(start, 6n, kind, SINCE)).state!;
+      // Transaction 7 opens one more.
+      for (const open of [limit - 1, limit, limit + 1]) {
+        const r = await v.part(withStakes(six, open - 1), 7n, compare, SINCE);
+        const above = open > limit;
+        expect([open, r.status, r.reason]).toEqual(
+          above ? [open, "incomplete", reason] : [open, "consistent", null],
+        );
+        expect([openIn(r.state), openIn(r.limited)]).toEqual(
+          above ? [undefined, open] : [open, undefined],
+        );
+      }
+    },
+  );
+
+  it("above the operational limit where a part ends in history: no obstacle; the horizon decides", async () => {
+    const ledger = new FakeLedger(await activity());
+    const v = ledger.verifier(only(1));
+    const six = (await ledger.verifier().part(startFullCheck(), 6n, "none", SINCE)).state!;
+    // Up to the horizon 12, but the part ends at 7.
+    const r = await v.part(withStakes(six, MAX_OPEN_STAKES), LAST, "totals", SINCE);
+    expect([r.status, r.state!.position, openIn(r.state)]).toEqual([
+      "consistent",
+      7n,
+      MAX_OPEN_STAKES + 1,
+    ]);
+  });
+
+  /** Seqs 1 … 9: a grant, 4 stakes, their 4 losses. */
+  const settled = async () => {
+    const store = new MemoryLedgerStore();
+    const wallet = new AquaCoinWallet(store);
+    ok(await wallet.grantInitial(own(1)));
+    for (let b = 1; b <= 4; b += 1) {
+      const bets = { ...own(1), betId: bet(b), stakeMinor: 10n, roundNumber: 1n };
+      ok(await wallet.reserveStake(bets));
+    }
+    for (let b = 1; b <= 4; b += 1) ok(await wallet.settleLoss({ ...own(1), betId: bet(b) }));
+    return new FakeLedger(store);
+  };
+
+  it("an excess that was settled later, exactly where a part ends: passes with every size of part; the historical limit still holds", async () => {
+    const ledger = await settled();
+    const whole = await verify(ledger.verifier({ maxOpenStakes: 0 }));
+    expect(whole.codes).toEqual([]);
+    for (const size of [1, 2, 5]) {
+      for (const from of [null, EMPTY_STATE]) {
+        // Size 5: the first part ends with all four open.
+        const options = { ...only(size), maxOpenStakes: 0, maxHistoricalStakes: 4 };
+        const r = await verify(ledger.verifier(options), from);
+        expect([size, r.codes, sameHistory(r.state!, whole.state!)]).toEqual([size, [], true]);
+      }
+    }
+    const v = ledger.verifier({ ...only(5), maxHistoricalStakes: 3 });
+    const above = await v.part(startFullCheck(), 9n, "totals", SINCE);
+    expect(above).toMatchObject({ reason: "open-stake-memory-limit", state: null });
+    // Within a part there may be more: here they are gone before it ends.
+    const within = ledger.verifier({ maxOpenStakes: 0, maxHistoricalStakes: 0 });
+    expect((await verify(within)).codes).toEqual([]);
+  });
+
+  it("refused at one horizon, the next check at a newer one passes", async () => {
+    const ledger = await settled();
+    const v = ledger.verifier({ maxOpenStakes: 1 });
+    expect(await v.part(startFullCheck(), 5n, "totals", SINCE)).toMatchObject({
+      reason: "open-stake-limit",
+    });
+    expect((await verify(v)).codes).toEqual([]);
+  });
+
+  it("a violation is told before either limit: of a rule, and of the sum of all balances", async () => {
+    const broken = new FakeLedger(await activity());
+    broken.tx(`stake:${bet(2)}`).digest = "0".repeat(64);
+    const none = { maxOpenStakes: 0, maxHistoricalStakes: 0 };
+    const rule = await broken.verifier(none).part(startFullCheck(), 7n, "none", SINCE);
+    expect(rule).toMatchObject({ status: "discrepancies", limited: null });
+    const changed = new FakeLedger(await activity());
+    changed.account(player(2)).balance_minor = "1";
+    const sum = await changed.verifier(none).part(startFullCheck(), LAST, "totals", SINCE);
+    expect(sum.discrepancies.map((d) => d.code)).toEqual(["projection-total-mismatch"]);
   });
 });
 

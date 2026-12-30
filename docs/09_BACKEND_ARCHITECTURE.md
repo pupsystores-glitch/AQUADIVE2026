@@ -3223,7 +3223,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ## 62. P8-9 scheduled ledger verification (Checkpoint 2, 2026-12-29)
 
-**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Committed locally as `fe1e12e`. **S-2 (bounded memory): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Uncommitted, on top of `d54d697`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Committed locally as `fe1e12e`. **S-2 (bounded memory): IMPLEMENTED; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Committed locally as `6bb4511`, not pushed. **S2-D3 with two limits and S2-D4 (recorded history): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Uncommitted, on top of `6bb4511`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 62.1 Decision register
 
@@ -3242,7 +3242,9 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Database rule for opening a round — MANDATORY P8-10 DESIGN DECISION** before live integration.
 - **S2-D1 — APPROVED:** opening balances come from the account's own ledger entries, never from the stored balance under verification.
 - **S2-D2 — APPROVED:** any disagreement stops new rounds at once. Confirmed damage to history is permanent (D-3); an operational failure or an inconsistent read is recorded as incomplete, not as damage, and needs a new successful check. **Stricter since Stage B:** if the two passes read different rows, that is recorded as a discrepancy of its own (`pass-disagreement`), which only the owner's clearance ends, because a restart must not resolve it. Operational failures stay incomplete.
-- **S2-D3 — APPROVED:** an explicit limit on open stakes, provisionally 16,384 (four full rounds). Exceeding it makes the check incomplete; no stake is ignored.
+- **S2-D3 — APPROVED, EXTENDED on 2026-12-30:** two limits on open stakes. Operational: 16,384 (four full rounds) at the horizon of a check. Historical: 131,072 (32 full rounds) where any other part ends, approved provisionally for local qualification. Exceeding either makes the check incomplete and stops new rounds; no stake is ignored, and a violation is reported first.
+- **S2-D4 — APPROVED on 2026-12-30:** a finding made beside a history that no full check has confirmed stores that history (position, count, chain) in the same record. Every later full check must match it; another or a shorter history is permanent damage (D-3), an unreadable record stops every check, and nothing is cleared automatically.
+- **Migration 0014 — DEFERRED,** to be reviewed with B-2: it would close the time before a finding is on record, and let the database enforce that a clearance rests on a run that compared the recorded history.
 
 ### 62.2 Architecture
 
@@ -3267,7 +3269,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 ### 62.4 Scalability (nothing measured)
 
 - **S-1 — IMPLEMENTED:** the position on record is only one to be reached. A start no longer stays closed when more than 20,000 accounts changed.
-- **S-2 — IMPLEMENTED LOCALLY, focused PostgreSQL tests passed:** two passes, by transaction and by account. Peak memory stayed level at about 260 MB from 10,000 to 40,000 accounts; the duration still grows with the ledger.
+- **S-2 — IMPLEMENTED, focused PostgreSQL tests passed:** two passes, by transaction and by account. Peak memory stayed level at about 260 MB from 10,000 to 40,000 accounts; the duration still grows with the ledger.
 - **S-3 — IN-MEMORY PART IMPLEMENTED:** running totals. The SQL sum of all balances every 60 seconds stays until it was measured and reviewed, because it carries a guarantee.
 - **S-4 — NOT APPROVED:** resumable and early full checks would relax Correction A.
 
@@ -3276,7 +3278,8 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Before P8-10 integration:** the decision on a database rule that refuses rounds without valid records (D-6), and its implementation.
 - **Connecting the signal to live play** remains a P8-10 entry gate. The development harness only demonstrates it.
 - **Closed by Correction B-1:** false journal records could hide that the newest history was deleted. No Authority login can write a record that counts any more. The schema owner, a superuser and an old backup remain (B-2).
-- **S-2, open stakes in old history:** more than 16,384 of them open where a part ends stops every later full check, even when all are settled. A proposal is in `server/README.md` §39.11; it needs an owner decision.
+- **S2-D3:** more than 131,072 stakes open where a part ends still stops every later full check, even when all are settled.
+- **Before a finding is on record:** a verifier that ends after the first pass takes with it what it had read (migration 0014, deferred). An older build of the verifier or of the recovery tool ignores a recorded history; see `server/README.md` §39.11.
 - **Not measured:** the duration and memory of a full check, and so of every start, on a large ledger.
 - **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing. Then the full regression and Linux qualification. The remaining items of §60.5 stay open.
 

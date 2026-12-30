@@ -22,7 +22,7 @@
 // also sums the derived balances again: a running total that differs from them is a finding.
 //
 // Open stakes are the one collection that grows with the ledger's state instead of a part. They are
-// never dropped: above MAX_OPEN_STAKES the check has no result.
+// never dropped: above a limit the check has no result. What a part finds comes first.
 //
 // Conditions. A full check starts from nothing, and must have the same history (compareHistory()) as
 // what was verified before it: at the newest consistent position on record, the same count and chain
@@ -67,11 +67,17 @@ const sha256 = (text: string) => createHash("sha256").update(text, "utf8").diges
 export const CHAIN_START = sha256("aquadive|ledger-verification|v1");
 
 /**
- * Most stakes without a settlement a state may hold: four completely full rounds (4 x 4,096 bets,
- * scheduler/bet-book.ts MAX_BETS_PER_ROUND; test/ledger/boundaries.test.ts pins the two). One round is
- * open at a time, so more means that settlement has stopped. PROVISIONAL.
+ * Operational: most stakes without a settlement at the horizon of a check. Four completely full rounds
+ * (4 x 4,096 bets, scheduler/bet-book.ts MAX_BETS_PER_ROUND; test/ledger/boundaries.test.ts pins both
+ * limits). One round is open at a time, so more means that settlement has stopped. PROVISIONAL.
  */
 export const MAX_OPEN_STAKES = 16_384;
+/**
+ * Historical: most of them where any other part ends. It bounds memory only, because stakes that were
+ * open there may be settled long since: 32 full rounds. PROVISIONAL, for local qualification. While a
+ * part is examined there can be one more for each of its transactions.
+ */
+export const MAX_HISTORICAL_STAKES = 131_072;
 
 export interface VerificationState {
   /** The last seq examined; 0 before the first. */
@@ -122,7 +128,8 @@ export interface VerificationPart {
 export type PartResult =
   | { readonly status: "consistent"; readonly state: VerificationState }
   | { readonly status: "discrepancies"; readonly discrepancies: readonly DiscrepancySummary[] }
-  | { readonly status: "open-stake-limit" };
+  /** No rule is broken, but nothing may continue from `state`: it is only to be compared. */
+  | { readonly status: "open-stake-limit"; readonly state: VerificationState };
 
 /** A history as far as it was read: how much, and the hash chain over it. */
 export interface HistoryRead {
@@ -272,13 +279,13 @@ function compareConcerned(
 }
 
 /**
- * Examines the next part. `part.dataset.transactions` must be in seq order. The limit on open stakes
- * applies to what a part hands on: within one there can be as many more as it has transactions.
+ * Examines the next part. `part.dataset.transactions` must be in seq order. `maxOpenStakes`
+ * applies to what the part hands on: within it there can be as many more as it has transactions.
  */
 export function verifyPart(
   state: VerificationState,
   part: VerificationPart,
-  maxOpenStakes: number = MAX_OPEN_STAKES,
+  maxOpenStakes: number = MAX_HISTORICAL_STAKES,
 ): PartResult {
   const { dataset, through, concerned } = part;
   const { pending } = state;
@@ -311,9 +318,6 @@ export function verifyPart(
     const wrong = compareConcerned(result.carries, part, concerned.accounts, tails);
     if (wrong.length > 0) return found(wrong);
   }
-  let openStakes = 0;
-  for (const carry of result.carries.values()) openStakes += carry.openBets.size;
-  if (openStakes > maxOpenStakes) return { status: "open-stake-limit" };
 
   // Consistent: every row is well-formed, every entry has its transaction.
   const history = extendHistory(state, dataset.transactions, dataset.entries, through);
@@ -325,8 +329,10 @@ export function verifyPart(
     const entries = dataset.entries.filter((e) => players.has(e.account_id));
     rows = addRows(pending.rows, pending.key, dataset.transactions, entries);
   }
+  let openStakes = 0;
+  for (const carry of result.carries.values()) openStakes += carry.openBets.size;
   return Object.freeze({
-    status: "consistent",
+    status: openStakes > maxOpenStakes ? "open-stake-limit" : "consistent",
     state: Object.freeze({
       ...history,
       carries: withoutPlayers(result.carries),
@@ -384,7 +390,7 @@ export function accountsOf(state: VerificationState): AccountPass {
 export function confirmAccounts(
   state: VerificationState,
   pass: AccountPass,
-): PartResult | { readonly status: "disagreement" } {
+): Exclude<PartResult, { status: "open-stake-limit" }> | { readonly status: "disagreement" } {
   const { pending } = state;
   if (pending === null || pass.key !== pending.key || pass.through !== state.position) {
     throw new RangeError("accounts of another check");
@@ -436,7 +442,9 @@ export const isPermanent = (f: CheckFinding): boolean =>
   f.code === "cursor-ledger-mismatch" || f.code === "history-chain-mismatch";
 
 /** Names exactly these findings: same codes, currencies, counts and samples, same fingerprint. */
-export function fingerprintOf(discrepancies: readonly CheckFinding[]): string {
+export function fingerprintOf(
+  discrepancies: readonly (Omit<CheckFinding, "code"> & { readonly code: string })[],
+): string {
   return sha256(
     JSON.stringify(
       discrepancies.map((d) => [d.code, d.currency, d.count.toString(), d.samples.map(String)]),

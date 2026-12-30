@@ -4,8 +4,9 @@
 // disposable. Rows are altered only as in pg-reconciler.test.ts: in a database of the test's own, by
 // the superuser, after the server and the database were identified (AQUADIVE_PG_EXPECT_SYSTEM_ID;
 // without it those cases are skipped). The rules themselves are tested in verification.test.ts.
-// The cases of S-2 (two passes, README §39.11) ran first in its Stage B. The measurement at the end also
-// needs AQUADIVE_MEMORY_PROBE=1.
+// The cases of S-2 (two passes, README §39.11) ran first in its Stage B. Those of the two limits of open
+// stakes and of the recorded history were written afterwards and ran first in a Stage B of their own.
+// The measurements at the end also need AQUADIVE_MEMORY_PROBE=1.
 import { randomUUID } from "node:crypto";
 import v8 from "node:v8";
 import vm from "node:vm";
@@ -23,6 +24,7 @@ import type { DiscrepancyCode } from "../../src/ledger/reconciliation";
 import {
   compareHistory,
   EMPTY_STATE,
+  MAX_HISTORICAL_STAKES,
   MAX_OPEN_STAKES,
   startFullCheck,
   summaryOf,
@@ -822,8 +824,8 @@ describeAltered("against the existing reconciler, on the same database (S-2; sup
   }, 90_000);
 });
 
-describeAltered("the limit of open stakes (S-2 D3; superuser, a database of its own)", () => {
-  it("below, at and above 16,384: none is left out; an excess in settled history stops a check only where a part ends in it", async () => {
+describeAltered("the limits of open stakes (S-2 D3; superuser, a database of its own)", () => {
+  it("below, at and above 16,384 at the horizon: none is left out; an excess in settled history, exactly where a part ends, stops nothing", async () => {
     const db = await ledgerDatabase();
     try {
       await setLease(db.admin, 1n);
@@ -897,17 +899,25 @@ describeAltered("the limit of open stakes (S-2 D3; superuser, a database of its 
       // From before the excess, an incremental part that ends after it is consistent …
       const rest = await verify(v, atLimit);
       expect([rest.codes, open(rest.state!).size]).toEqual([[], 0]);
-      // … and so is a full check whose parts end elsewhere …
+      // … and so is a full check whose parts end elsewhere, …
       const other = await verify(
         new LedgerVerifier(reader, { limits: { maxTransactions: 15_000 } }),
       );
       expect([other.codes, open(other.state!).size]).toEqual([[], 0]);
       expect(sameHistory(other.state!, rest.state!)).toBe(true);
-      // … but with the default size every full check stops there, however often it is repeated.
-      for (let i = 0; i < 2; i += 1) {
-        const again = await v.part(startFullCheck(), end, "totals", SINCE);
-        expect(again).toMatchObject({ ...refused, discrepancies: [] });
-      }
+      // … and with the default size, where a part ends in the middle of the excess.
+      const middle = await v.part(startFullCheck(), end, "totals", SINCE);
+      expect([middle.status, middle.state!.position, open(middle.state!).size]).toEqual([
+        ...["consistent", 20_000n, MAX_OPEN_STAKES + 1],
+      ]);
+      const again = await verify(v);
+      expect([again.codes, open(again.state!).size]).toEqual([[], 0]);
+      expect(sameHistory(again.state!, rest.state!)).toBe(true);
+      // The limit there is the other one.
+      const lower = new LedgerVerifier(reader, { maxHistoricalStakes: MAX_OPEN_STAKES });
+      expect(await lower.part(startFullCheck(), end, "totals", SINCE)).toMatchObject({
+        ...{ ...refused, reason: "open-stake-memory-limit", discrepancies: [] },
+      });
     } finally {
       await db.drop();
     }
@@ -1099,23 +1109,82 @@ describeAltered("the passes disagree (S-2 D2; superuser, a database of their own
     }
   }, 60_000);
 
-  it("the verifier dies before it could read the history again: the disagreement stays on record", async () => {
+  /** The verifier dies after its finding is on record, before it could read the history again. */
+  const killed = async (f: Fixture) => {
+    const lost = { status: "unavailable", reason: "connection-lost", sqlState: null } as const;
+    const monitor = run(
+      f,
+      () => shift(f, "+"),
+      async () => lost,
+    );
+    await monitor.start();
+    monitor.stop();
+    expect(await results(f)).toEqual([
+      ["full", "pass-disagreement"],
+      ["full", null],
+    ]);
+  };
+  const last = async (f: Fixture) => (await results(f)).at(-1);
+
+  it("the verifier dies before it could read the history again: the next one compares it with the record: rewritten, for good", async () => {
     const f = await fixture();
     try {
-      const lost = { status: "unavailable", reason: "connection-lost", sqlState: null } as const;
-      const monitor = run(
-        f,
-        () => shift(f, "+"),
-        async () => lost,
-      );
-      await monitor.start();
-      monitor.stop();
-      expect(await results(f)).toEqual([
-        ["full", "pass-disagreement"],
-        ["full", null],
-      ]);
+      await killed(f);
       await verifierOn(f.db, 1n).monitor.start(); // the changed history, valid in itself
-      expect((await results(f)).at(-1)).toEqual(["incremental", "consistent"]);
+      expect(await last(f)).toEqual(["full", "history-chain-mismatch"]);
+      await shift(f, "-");
+      await verifierOn(f.db, 1n).monitor.start();
+      expect(await last(f)).toEqual(["incremental", "consistent"]);
+      expect(await clearAll(f)).toEqual(["cleared", "refused"]);
+      expect(await admitted(f)).toBe(false);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
+  it("… unchanged: consistent, but nothing is cleared by itself; the owner can", async () => {
+    const f = await fixture();
+    try {
+      await killed(f);
+      await shift(f, "-");
+      await verifierOn(f.db, 1n).monitor.start();
+      expect(await last(f)).toEqual(["incremental", "consistent"]);
+      expect(await admitted(f)).toBe(false);
+      expect(await clearAll(f)).toEqual(["cleared"]);
+      expect(await admitted(f)).toBe(true);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
+  it("… shortened: for good; a record that was changed: no check is complete", async () => {
+    const f = await fixture();
+    try {
+      await killed(f);
+      const findings = (
+        await f.db.admin.query("SELECT findings FROM verification_results ORDER BY id LIMIT 1")
+      ).rows[0].findings as { samples: string[] }[];
+      const put = (value: unknown) =>
+        alter(f.db, [
+          [
+            "UPDATE verification_results SET findings = $1::jsonb WHERE id = (SELECT min(id) FROM verification_results)",
+            [JSON.stringify(value)],
+          ],
+        ]);
+      const changed = structuredClone(findings);
+      changed[1]!.samples[2] = changed[1]!.samples[2] === "1" ? "2" : "1";
+      for (const value of [changed, findings.slice(0, 1)]) {
+        await put(value);
+        await verifierOn(f.db, 1n).monitor.start();
+        expect(await last(f)).toEqual(["full", "recorded-history-malformed"]);
+      }
+      await put(findings);
+      await alter(f.db, [
+        "DELETE FROM ledger_entries WHERE tx_seq = (SELECT max(seq) FROM ledger_transactions)",
+        "DELETE FROM ledger_transactions WHERE seq = (SELECT max(seq) FROM ledger_transactions)",
+      ]);
+      await verifierOn(f.db, 1n).monitor.start();
+      expect(await last(f)).toEqual(["full", "cursor-ledger-mismatch"]);
       expect(await admitted(f)).toBe(false);
     } finally {
       await f.db.drop();
@@ -1504,6 +1573,103 @@ describeAltered("a damaged ledger (superuser, rows altered)", () => {
 });
 
 const describeMemory = process.env.AQUADIVE_MEMORY_PROBE === "1" ? describeAltered : describe.skip;
+describeMemory(
+  "measurement: the memory of a full check at the historical limit of open stakes",
+  () => {
+    it("131,072 open exactly where a part ends: passes once they are settled; 20,000 more within the next part are refused", async () => {
+      v8.setFlagsFromString("--expose-gc");
+      const gc = vm.runInNewContext("gc") as () => void;
+      const db = await ledgerDatabase();
+      try {
+        await setLease(db.admin, 1n);
+        const round = await addRound(db.admin, 1n);
+        const v = new LedgerVerifier(db.rolePool("auditor", { max: 1 }));
+        // Seven parts of 20,000: at the end of the seventh exactly the limit is open.
+        const boundary = 140_000;
+        const others = boundary - MAX_HISTORICAL_STAKES;
+        await bulk(db, 1, others);
+        const { rows } = await db.admin.query(
+          "SELECT player_id::text AS id FROM ledger_accounts WHERE owner_kind = 'player' AND ledger_seq = $1",
+          [others],
+        );
+        const owner = rows[0].id as string;
+        const rich = 1_000_000n;
+        const digest = digestOf({
+          ...{ kind: "grant", playerId: owner, currency: TEST_CURRENCY, amountMinor: rich },
+        });
+        await alter(db, [
+          [
+            "UPDATE ledger_transactions SET amount_minor = $1, digest = $2 WHERE seq = $3",
+            [`${rich}`, digest, others],
+          ],
+          [
+            "UPDATE ledger_entries SET amount_minor = sign(amount_minor) * $1::bigint WHERE tx_seq = $2",
+            [`${rich}`, others],
+          ],
+          [
+            "UPDATE ledger_accounts SET balance_minor = $1 WHERE player_id = $2",
+            [`${rich}`, owner],
+          ],
+        ]);
+        const write = async (kind: "stake" | "loss", from: number, bets: readonly string[]) => {
+          for (let i = 0; i < bets.length; i += 10_000) {
+            await bulkBets(db, from + i, kind, owner, round, bets.slice(i, i + 10_000));
+          }
+        };
+        const bets = Array.from({ length: MAX_HISTORICAL_STAKES }, () => randomUUID());
+        await write("stake", others + 1, bets);
+        const more = 20_000;
+        await write(
+          "stake",
+          boundary + 1,
+          Array.from({ length: more }, () => randomUUID()),
+        );
+        await db.admin.query("ANALYZE");
+
+        const mib = (bytes: number) => Math.round(bytes / 1_048_576);
+        gc();
+        const before = process.memoryUsage().heapUsed;
+        const at = BigInt(boundary);
+        let state = startFullCheck();
+        while (state.position < at) state = (await v.part(state, at, "none", SINCE)).state!;
+        const open = (s: VerificationState) => s.carries.get(TEST_CURRENCY)!.openBets.size;
+        expect(open(state)).toBe(MAX_HISTORICAL_STAKES);
+        gc();
+        const kept = process.memoryUsage().heapUsed - before;
+        const beyond = await v.part(state, at + BigInt(more), "none", SINCE);
+        expect([beyond.reason, beyond.state, open(beyond.limited!)]).toEqual([
+          ...["open-stake-memory-limit", null, MAX_HISTORICAL_STAKES + more],
+        ]);
+        // maxRSS (KiB) is the whole process's, with what made the fixture: an upper bound.
+        const refusedRss = mib(process.resourceUsage().maxRSS * 1_024);
+
+        // The 20,000 are taken away again, and everything is settled instead.
+        await alter(db, [
+          ["DELETE FROM ledger_entries WHERE tx_seq > $1", [boundary]],
+          ["DELETE FROM ledger_transactions WHERE seq > $1", [boundary]],
+          [
+            "UPDATE ledger_accounts SET balance_minor = balance_minor + $1::bigint, ledger_seq = $2 WHERE player_id = $3",
+            [more, boundary, owner],
+          ],
+        ]);
+        await write("loss", boundary + 1, bets);
+        const began = performance.now();
+        const whole = await verify(v);
+        expect([whole.codes, open(whole.state!)]).toEqual([[], 0]);
+        console.log(
+          JSON.stringify({
+            ...{ openStakes: MAX_HISTORICAL_STAKES, keptMiB: mib(kept), refusedRss },
+            maxRssMiB: mib(process.resourceUsage().maxRSS * 1_024),
+            fullCheckMs: Math.round(performance.now() - began),
+          }),
+        );
+      } finally {
+        await db.drop();
+      }
+    }, 600_000);
+  },
+);
+
 describeMemory("measurement: the memory of a full check by number of accounts (S-2)", () => {
   it("what is kept between two parts stays the same from 5,000 to 40,000 accounts", async () => {
     v8.setFlagsFromString("--expose-gc");

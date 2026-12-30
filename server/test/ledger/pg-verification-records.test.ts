@@ -16,7 +16,9 @@ import {
   openDiscrepancies,
   PgVerificationRecorder,
   readAdmissionRecords,
+  historyIn,
   RECORDS_STATEMENTS,
+  withHistory,
   type RunResult,
 } from "../../src/persistence/verification-records";
 import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../helpers/pg";
@@ -543,6 +545,39 @@ describePg("the rules (AQ050 … AQ052)", () => {
     expect((await readAdmissionRecords(app, 1n)).discrepancyOpen).toBe(true);
     const [second] = (await openDiscrepancies(recovery)).open;
     expect(await clear({ ...second!, cleanRun: last })).toEqual(refused);
+  });
+
+  it("a history beside a finding: accepted as it is, read back exactly, written twice only as the same; cleared only on a run of a build that compares it", async () => {
+    const top = `${2n ** 63n - 1n}`;
+    const small = { position: "3", transactions: "2", chain: "0123456789abcdef".repeat(4) };
+    for (const point of [small, { position: top, transactions: top, chain: "f".repeat(64) }]) {
+      const v = instance();
+      const run = await v.begin("full", 1n);
+      const result = (chain: string): RunResult => ({
+        outcome: "discrepancy",
+        fingerprint: PRINT,
+        findings: withHistory(FINDINGS, { ...point, chain }),
+      });
+      await v.finish(run, result(point.chain));
+      await v.finish(run, result(point.chain));
+      expect(await code(v.finish(run, result("e".repeat(64))))).toBe("23505");
+      const { open } = await v.basis();
+      expect(open).toHaveLength(1);
+      expect([open[0]!.fingerprint, historyIn(open[0]!.findings)]).toEqual([PRINT, point]);
+      if (point !== small) continue;
+      const [d] = (await openDiscrepancies(recovery)).open;
+      const after = async (w: PgVerificationRecorder) => {
+        const cleanRun = await w.begin("full", 1n);
+        await w.finish(cleanRun, { outcome: "consistent", ...small });
+        return clearDiscrepancy(recovery, { ...d!, cleanRun, approval: "TEST-1" });
+      };
+      // randomUUID(): version 4, as every build before this one.
+      expect(await after(new PgVerificationRecorder(verifier, randomUUID()))).toEqual({
+        ...{ status: "refused", reason: "history" },
+      });
+      expect((await after(instance())).status).toBe("cleared");
+      expect((await v.basis()).open).toEqual([]);
+    }
   });
 
   it("D-3: lost or rewritten history can never be cleared, however clean everything after it is", async () => {

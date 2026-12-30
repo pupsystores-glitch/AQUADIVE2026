@@ -12,10 +12,12 @@ import {
 } from "../../src/persistence/verification-admission";
 import {
   clearDiscrepancy,
+  historyIn,
   openDiscrepancies,
   PgVerificationRecorder,
   readAdmissionRecords,
   RECORDS_STATEMENTS as SQL,
+  withHistory,
   type AdmissionRecords,
   type AdmissionRun,
   type RunResult,
@@ -530,6 +532,8 @@ describe("the verifier's records", () => {
       [{ epoch: "7" }],
       [{ since_us: "1800000000000001" }],
       [{ position: "9007199254740993", transactions: "12", chain: CHAIN }],
+      [{ fingerprint: CHAIN, findings: [{ code: "x" }], imported: true }],
+      [],
       [],
       [],
       [{ id: "31" }],
@@ -539,8 +543,10 @@ describe("the verifier's records", () => {
     expect(await r.basis()).toEqual({
       economySinceUs: 1_800_000_000_000_001n,
       trusted: { position: "9007199254740993", transactions: "12", chain: CHAIN },
+      // Examined by the monitor.
+      open: [{ fingerprint: CHAIN, findings: [{ code: "x" }], imported: true }],
     });
-    expect(await r.basis()).toEqual({ economySinceUs: null, trusted: null });
+    expect(await r.basis()).toEqual({ economySinceUs: null, trusted: null, open: [] });
     expect(await r.begin("full", 7n)).toBe("31");
     expect(p.sent.at(-1)).toEqual([SQL.begin, ["i-1", "full", "7"]]);
   });
@@ -564,7 +570,10 @@ describe("the verifier's records", () => {
 
   it("two starts are two instances", () => {
     const [a, b] = [new PgVerificationRecorder(pool()), new PgVerificationRecorder(pool())];
-    expect(a.instance).toMatch(/^[0-9a-f-]{36}$/);
+    // Version 8: a build that compares recorded histories (older ones: version 4).
+    expect(a.instance).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     expect(a.instance).not.toBe(b.instance);
   });
 
@@ -608,6 +617,104 @@ describe("the verifier's records", () => {
     expect(same.sent[1]).toEqual([SQL.recorded, values]);
     for (const p of [pool(pgError("23505"), []), pool(pgError("AQ051")), pool(pgError("08006"))]) {
       await expect(new PgVerificationRecorder(p).finish("5", result)).rejects.toThrow();
+    }
+  });
+});
+
+describe("a history among the findings", () => {
+  const FOUND = [{ code: "digest-mismatch", currency: "AQC", count: 1n, samples: [7n] }];
+  const json = (findings: unknown) =>
+    JSON.parse(
+      JSON.stringify(findings, (_k, v: unknown) => (typeof v === "bigint" ? `${v}` : v)),
+    ) as Record<string, unknown>[];
+  const max = `${2n ** 63n - 1n}`;
+  const points = [
+    { position: "0", transactions: "0", chain: "0".repeat(64) },
+    { position: "12", transactions: "11", chain: "0123456789abcdef".repeat(4) },
+    { position: max, transactions: max, chain: "f".repeat(64) },
+  ];
+
+  it("comes back exactly, in the shape migration 0013 admits", () => {
+    for (const point of points) {
+      const findings = json(withHistory(FOUND, point));
+      expect(findings[0]).toEqual(json(FOUND)[0]);
+      expect(historyIn(findings)).toEqual(point);
+      const item = findings[1]!;
+      expect(Object.keys(item).sort()).toEqual(["code", "count", "currency", "samples"]);
+      expect(item).toMatchObject({ code: "unconfirmed-history", currency: null, count: "1" });
+      const samples = item.samples as string[];
+      expect(samples.length).toBeLessThanOrEqual(20);
+      for (const s of samples) expect(s).toMatch(/^(0|-?[1-9][0-9]{0,18})$/);
+    }
+  });
+
+  it("findings without one: none; anything else that is not exactly one: malformed", () => {
+    expect(historyIn(json(FOUND))).toBeNull();
+    expect(historyIn([])).toBeNull();
+    const [plain, item] = json(withHistory(FOUND, points[1]!)) as [unknown, { samples: string[] }];
+    const sample = (i: number, s: unknown) => ({
+      ...item,
+      samples: item.samples.map((x, j) => (i === j ? s : x)),
+    });
+    for (const bad of [
+      null,
+      "x",
+      {},
+      [null],
+      [{ code: 1, samples: [] }],
+      [{ code: "digest-mismatch" }],
+      [item], // beside nothing
+      [plain, item, item],
+      [plain, { ...item, count: "2" }],
+      [plain, { ...item, currency: "AQC" }],
+      [plain, { ...item, samples: item.samples.slice(1) }],
+      [plain, { ...item, samples: [...item.samples, "1"] }],
+      [plain, sample(0, "-1")],
+      [plain, sample(0, "012")],
+      [plain, sample(0, 12)],
+      [plain, sample(0, "9223372036854775808")],
+      [plain, sample(1, "13")], // more transactions than seqs
+      [plain, sample(2, "4294967296")],
+      [plain, sample(9, "x")],
+    ]) {
+      expect(historyIn(bad), JSON.stringify(bad)).toBe("malformed");
+    }
+  });
+
+  it("clearance: only on a run that compared it, as far as the records tell; nothing is sent otherwise", async () => {
+    const point = points[1]!;
+    const findings = json(withHistory(FOUND, point));
+    const wanted = { result: "4", fingerprint: CHAIN, cleanRun: "9", approval: "OWNER-2026-001" };
+    const newer = "0190a0b0-0000-8000-8000-000000000001";
+    const older = "0190a0b0-0000-4000-8000-000000000001";
+    const clean = { outcome: "consistent", position: "20", transactions: "19", chain: CHAIN };
+    const basis = (over: Row) => ({ findings, instance: newer, ...clean, ...over });
+    const clear = async (row: Row) => {
+      const p = pool([row], [{ id: "1" }]);
+      const r = await clearDiscrepancy(p, wanted);
+      return [r.status === "refused" ? r.reason : r.status, p.sent.length];
+    };
+    expect(await clear(basis({}))).toEqual(["cleared", 2]);
+    expect(await clear(basis(point))).toEqual(["cleared", 2]);
+    for (const over of [
+      { instance: older }, // an older build ignores recorded histories
+      { position: "11", transactions: "11" },
+      { transactions: "10" },
+      { ...point, chain: CHAIN },
+      { ...point, transactions: "12" },
+      { position: null },
+      { findings: findings.slice(1) },
+      { findings: "x" },
+    ]) {
+      expect([over, ...(await clear(basis(over)))]).toEqual([over, "history", 1]);
+    }
+    // Without a history nothing changes, whichever build made the run.
+    expect(await clear(basis({ findings: json(FOUND), instance: older }))).toEqual(["cleared", 2]);
+    // No such run, or one that is not consistent: the database refuses it.
+    const none = { instance: null, outcome: null, position: null, transactions: null, chain: null };
+    for (const over of [none, { ...none, instance: newer, outcome: "incomplete" }]) {
+      const p = pool([basis(over)], pgError("AQ052"));
+      expect(await clearDiscrepancy(p, wanted)).toEqual({ status: "refused", reason: "rule" });
     }
   });
 });
@@ -673,10 +780,13 @@ describe("the Authority's read", () => {
 describe("the owner's side", () => {
   const good = { result: "4", fingerprint: CHAIN, cleanRun: "9", approval: "OWNER-2026-001" };
   it("clears one named record, or says why not; other failures reject", async () => {
-    const p = pool([{ id: "1" }]);
+    const p = pool([], [{ id: "1" }]);
     expect(await clearDiscrepancy(p, good)).toEqual({ status: "cleared", clearance: "1" });
-    expect(p.sent).toEqual([[SQL.clear, ["4", CHAIN, "9", "OWNER-2026-001"]]]);
-    const refused = async (error: string) => clearDiscrepancy(pool(pgError(error)), good);
+    expect(p.sent).toEqual([
+      [SQL.clearanceBasis, ["4", "9"]],
+      [SQL.clear, ["4", CHAIN, "9", "OWNER-2026-001"]],
+    ]);
+    const refused = async (error: string) => clearDiscrepancy(pool([], pgError(error)), good);
     expect(await refused("AQ052")).toEqual({ status: "refused", reason: "rule" });
     expect(await refused("23505")).toEqual({ status: "refused", reason: "already-cleared" });
     await expect(refused("42501")).rejects.toMatchObject({ code: "42501" });

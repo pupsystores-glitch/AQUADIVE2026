@@ -42,6 +42,14 @@
 // recorded, because the database accepts no later one of this instance (AQ050). If the history is the
 // same, or cannot be read again before the process ends, the finding stands as it is.
 //
+// The finding carries that history on record (withHistory()), in the same statement and under the same
+// fingerprint, so a process that ends before the second reading takes nothing with it. Every full check,
+// of any instance, must have the history of every discrepancy that is not cleared: another one is
+// history-chain-mismatch, a ledger that ends before it cursor-ledger-mismatch. A check that finds
+// something else first reads the ledger again up to those positions too. A history on record that cannot
+// be read: no check is complete. Nothing is cleared here. NOT covered: a process that ends after the
+// first pass and before any finding is on record; what it had read is lost.
+//
 // A full check that fails is recorded as incomplete and started AGAIN
 // from the first transaction, as a new run: keeping the verified parts would date them later than they
 // are.
@@ -68,7 +76,15 @@ import {
 } from "../ledger/verification";
 import { sqlState } from "./db";
 import type { Comparison, PartVerification, Verifier } from "./ledger-verifier";
-import type { RunKind, RunResult, VerificationRecorder } from "./verification-records";
+import {
+  historyIn,
+  withHistory,
+  type OpenRecord,
+  type RecordedFinding,
+  type RunKind,
+  type RunResult,
+  type VerificationRecorder,
+} from "./verification-records";
 
 export const RECONCILIATION_DEFAULTS = Object.freeze({
   /** R-1: an incremental check begins this long after the last one began. */
@@ -96,7 +112,8 @@ export type ReconciliationEvent =
   | {
       readonly type: "discrepancy";
       readonly fingerprint: string;
-      readonly findings: readonly CheckFinding[];
+      /** With the history they were made beside, if there is one (withHistory()). */
+      readonly findings: readonly RecordedFinding[];
     }
   /** Every discrepancy is on record, and nothing is left to be read again. */
   | { readonly type: "recorded" }
@@ -136,7 +153,8 @@ interface FullCheck {
 
 /** A history to be read again after a finding. */
 interface Reread {
-  readonly point: HistoryPoint;
+  /** What it must still be compared with, by position. */
+  readonly points: HistoryPoint[];
   /** Its own run; null: not begun yet. */
   run: string | null;
   attempts: number;
@@ -147,6 +165,22 @@ const RETRY_MS = 1_000;
 /** So often the run of a Reread is tried; then the finding is recorded without it. */
 const REREAD_ATTEMPTS = 3;
 const at = (p: HistoryPoint) => BigInt(p.position);
+const byPosition = <T extends HistoryPoint>(points: T[]): T[] =>
+  points.sort((a, b) => (at(a) < at(b) ? -1 : 1));
+
+/** The histories the open discrepancies name; null: one of them cannot be read, or was changed. */
+function historiesOf(open: readonly OpenRecord[]): HistoryPoint[] | null {
+  const points: HistoryPoint[] = [];
+  for (const { fingerprint, findings, imported } of open) {
+    const history = historyIn(findings);
+    if (history === null && imported) continue;
+    if (history === "malformed") return null;
+    // Also without a history: it may have been taken out of the record.
+    if (fingerprintOf(findings as readonly RecordedFinding[]) !== fingerprint) return null;
+    if (history !== null) points.push(history);
+  }
+  return points;
+}
 const word = (error: unknown) => sqlState(error) ?? "failed";
 
 function timingOf(options: Partial<Timing>): Timing {
@@ -183,6 +217,8 @@ export class ReconciliationMonitor {
   #full: FullCheck | null = null;
   /** What the last transaction pass read, until a full check is on record. */
   #read: HistorySummary | null;
+  /** The histories of the open discrepancies, until a transaction pass has met them all. */
+  #recorded: readonly HistoryPoint[] = [];
   /** When the last full check on record began. */
   #fullAt: Instant | null = null;
   #fullFailedAt: Instant | null = null;
@@ -370,17 +406,24 @@ export class ReconciliationMonitor {
     }
     let anchors: FullCheck["anchors"];
     try {
-      const { economySinceUs, trusted } = await this.#recorder.basis();
+      const { economySinceUs, trusted, open } = await this.#recorder.basis();
       if (economySinceUs === null) {
         this.#fail(run, "full", "economy");
         return false;
       }
       this.#economySinceUs = economySinceUs;
-      anchors = [
+      const recorded = historiesOf(open);
+      if (recorded === null) {
+        this.#fail(run, "full", "recorded-history-malformed");
+        return false;
+      }
+      this.#recorded = recorded;
+      anchors = byPosition<HistoryPoint | HistorySummary>([
+        ...recorded,
         ...(trusted === null ? [] : [trusted]),
         ...(this.#state === null ? [] : [summaryOf(this.#state)]),
         ...(this.#read === null ? [] : [this.#read]),
-      ].sort((a, b) => (at(a) < at(b) ? -1 : 1));
+      ]);
     } catch (error) {
       this.#fail(run, "full", word(error));
       return false;
@@ -442,6 +485,9 @@ export class ReconciliationMonitor {
       this.#block(run, PASS_DISAGREEMENT);
       return null;
     }
+    // Too many open stakes: another history is told first.
+    const full = this.#full;
+    if (r?.limited && full?.run === run && !this.#meets(full, r.limited)) return null;
     if (this.#stopped) {
       this.#close(run, "stopped");
       return null;
@@ -473,6 +519,17 @@ export class ReconciliationMonitor {
     return "complete";
   }
 
+  /** Compares a state with everything that must be the same at its position; false: it is not. */
+  #meets(full: FullCheck, state: VerificationState): boolean {
+    while (full.anchors[0] !== undefined && at(full.anchors[0]) === state.position) {
+      const found = compareHistory(state, full.anchors.shift()!);
+      if (found.length === 0) continue;
+      this.#block(full.run, found);
+      return false;
+    }
+    return true;
+  }
+
   /** By transaction: the first stage and the last. */
   async #seqPart(full: FullCheck): Promise<"more" | "complete" | "failed"> {
     // First exactly to each earlier position, then to the horizon.
@@ -484,16 +541,12 @@ export class ReconciliationMonitor {
     if (next === null) return "failed";
     full.state = next;
     if (next.position !== through) return "more";
-    while (full.anchors[0] !== undefined && at(full.anchors[0]) === next.position) {
-      const found = compareHistory(next, full.anchors.shift()!);
-      if (found.length === 0) continue;
-      this.#block(full.run, found);
-      return "failed";
-    }
+    if (!this.#meets(full, next)) return "failed";
     if (!last) return "more";
     if (full.stage === "rest") return "complete";
     full.stage = "accounts";
     this.#read = summaryOf(next);
+    this.#recorded = []; // met on the way
     return "more";
   }
 
@@ -530,15 +583,17 @@ export class ReconciliationMonitor {
   #block(run: string, found: readonly CheckFinding[]): void {
     if (this.#found) return;
     this.#found = true;
-    if (this.#read !== null && !found.some(isPermanent)) {
+    if (found.some(isPermanent)) return this.#discrepancy(run, found);
+    const points = byPosition([...this.#recorded, ...(this.#read === null ? [] : [this.#read])]);
+    if (points.length > 0) {
       // A full check that is under way does not go on: its run serves.
       const own = this.#full !== null && this.#full.run !== run ? this.#full.run : null;
-      this.#reread = { point: this.#read, run: own, attempts: 0, read: HISTORY_START };
+      this.#reread = { points, run: own, attempts: 0, read: HISTORY_START };
     }
-    this.#discrepancy(run, found);
+    this.#discrepancy(run, this.#read === null ? found : withHistory(found, this.#read));
   }
 
-  #discrepancy(run: string, found: readonly CheckFinding[]): void {
+  #discrepancy(run: string, found: readonly RecordedFinding[]): void {
     const fingerprint = fingerprintOf(found);
     this.#unrecorded.push({
       run,
@@ -589,17 +644,23 @@ export class ReconciliationMonitor {
 
   /** Reads the history again, to the end. False: it could not be read; the next attempt goes on. */
   async #readAgain(): Promise<boolean> {
-    const { point, run } = this.#reread!;
-    while (this.#reread!.read.position !== at(point)) {
-      const r = await this.#verifier.history(this.#reread!.read, at(point)).catch(() => null);
+    const reread = this.#reread!;
+    const { points, run } = reread;
+    while (points[0] !== undefined) {
+      if (reread.read.position === at(points[0])) {
+        if (!sameHistoryAt(reread.read, points[0])) break;
+        points.shift();
+        continue;
+      }
+      const r = await this.#verifier.history(reread.read, at(points[0])).catch(() => null);
       if (r?.status !== "ok") {
         this.#retryAt = this.#instant();
         this.#unavailableEvent("full", r?.sqlState ?? r?.reason ?? "failed");
         return false;
       }
-      this.#reread!.read = r.history;
+      reread.read = r.history;
     }
-    if (sameHistoryAt(this.#reread!.read, point)) this.#close(run!, "history-unchanged");
+    if (points.length === 0) this.#close(run!, "history-unchanged");
     else this.#discrepancy(run!, historyDiscrepancy("history-chain-mismatch"));
     this.#reread = null;
     return true;

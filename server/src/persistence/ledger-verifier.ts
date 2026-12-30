@@ -21,7 +21,8 @@
 // stored balance is compared within one snapshot, with the account's entries after the horizon.
 //
 // Memory: a part holds at most maxTransactions transactions, their entries and the accounts they
-// name, or that many accounts; nothing here is kept between two parts.
+// name, or that many accounts; nothing here is kept between two parts. The open stakes a part starts
+// with come on top, and while it is examined up to one more for each of its transactions.
 //
 // A result is complete or it is nothing: a stop returns no finding, no state and no consistency.
 
@@ -36,11 +37,12 @@ import {
   compareTotals,
   confirmAccounts,
   extendHistory,
+  MAX_HISTORICAL_STAKES,
+  MAX_OPEN_STAKES,
   verifyPart,
   type HistoryRead,
   type RawTotalRow,
   type TotalRows,
-  MAX_OPEN_STAKES,
   type VerificationState,
 } from "../ledger/verification";
 import type {
@@ -192,9 +194,14 @@ export const VERIFIER_STATEMENTS: Readonly<Record<string, string>> = Object.free
   entriesByAccount: ENTRIES_BY_ACCOUNT,
 });
 
-/** Beyond the reader's reasons: the two passes did not read the same rows; too many open stakes. */
+/** Beyond the reader's reasons: the two passes did not read the same rows; too many open stakes, at the
+ * horizon or where an earlier part ends. */
 export type VerifierReason =
-  IncompleteReason | UnavailableReason | "pass-disagreement" | "open-stake-limit";
+  | IncompleteReason
+  | UnavailableReason
+  | "pass-disagreement"
+  | "open-stake-limit"
+  | "open-stake-memory-limit";
 
 interface Failure {
   readonly status: "incomplete" | "unavailable";
@@ -212,6 +219,11 @@ export interface PartVerification {
   readonly discrepancies: readonly DiscrepancySummary[];
   /** Present exactly for consistent. */
   readonly state: VerificationState | null;
+  /**
+   * Present exactly if a limit of open stakes refused the state: only to be compared with what was
+   * verified before. Nothing continues from it.
+   */
+  readonly limited: VerificationState | null;
   readonly evidence: ReconcilerEvidence;
 }
 
@@ -253,8 +265,10 @@ export interface Verifier {
 }
 
 export interface VerifierOptions extends ReconcilerOptions {
-  /** Most open stakes (default, and at most, MAX_OPEN_STAKES). */
+  /** Most open stakes at the horizon (default, and at most, MAX_OPEN_STAKES). */
   readonly maxOpenStakes?: number;
+  /** Most of them where any other part ends (default, and at most, MAX_HISTORICAL_STAKES). */
+  readonly maxHistoricalStakes?: number;
   /** Longest wait for running writers, in ms (default 5,000). */
   readonly settleTimeoutMs?: number;
   /** Period of that wait, in ms (default 50). */
@@ -271,7 +285,9 @@ const texts = (values: Iterable<unknown>): string[] => [
 ];
 type Row = Record<string, unknown>;
 
-const NOTHING = { reason: null, sqlState: null, discrepancies: [], state: null } as const;
+const NOTHING = {
+  ...{ reason: null, sqlState: null, discrepancies: [], state: null, limited: null },
+} as const;
 const stopped = (stop: SnapshotStop | null) => {
   const { status, reason, sqlState } = stop ?? new SnapshotStop("unavailable", "query");
   return { status, reason, sqlState };
@@ -281,6 +297,7 @@ export class LedgerVerifier implements Verifier {
   readonly limits: ReconcilerLimits;
   private readonly options: VerifierOptions;
   private readonly maxOpenStakes: number;
+  private readonly maxHistoricalStakes: number;
 
   /** `pool` must connect as aquadive_auditor. One connection is used at a time. */
   constructor(
@@ -288,11 +305,13 @@ export class LedgerVerifier implements Verifier {
     options: VerifierOptions = {},
   ) {
     this.limits = reconcilerLimits(options.limits);
-    const stakes = options.maxOpenStakes ?? MAX_OPEN_STAKES;
-    if (!Number.isSafeInteger(stakes) || stakes < 0 || stakes > MAX_OPEN_STAKES) {
-      throw new RangeError("maxOpenStakes");
-    }
-    this.maxOpenStakes = stakes;
+    const limit = (name: "maxOpenStakes" | "maxHistoricalStakes", most: number) => {
+      const value = options[name] ?? most;
+      if (!Number.isSafeInteger(value) || value < 0 || value > most) throw new RangeError(name);
+      return value;
+    };
+    this.maxOpenStakes = limit("maxOpenStakes", MAX_OPEN_STAKES);
+    this.maxHistoricalStakes = limit("maxHistoricalStakes", MAX_HISTORICAL_STAKES);
     this.options = options;
   }
 
@@ -349,13 +368,16 @@ export class LedgerVerifier implements Verifier {
     if (read.value === null) return done(stopped(read.stop));
     // The connection is released: the rest is computation.
     const { part, totals } = read.value;
-    const verified = verifyPart(state, { ...part, economySinceUs }, this.maxOpenStakes);
-    if (verified.status === "open-stake-limit") {
-      return done({ status: "incomplete", reason: verified.status });
-    }
-    if (verified.status === "discrepancies" || totals === null) return done(verified);
-    const discrepancies = compareTotals(verified.state, totals);
-    return done(discrepancies.length > 0 ? { status: "discrepancies", discrepancies } : verified);
+    const atHorizon = totals !== null; // the sums were read exactly then
+    const most = atHorizon ? this.maxOpenStakes : this.maxHistoricalStakes;
+    const verified = verifyPart(state, { ...part, economySinceUs }, most);
+    if (verified.status === "discrepancies") return done(verified);
+    const discrepancies = totals === null ? [] : compareTotals(verified.state, totals);
+    if (discrepancies.length > 0) return done({ status: "discrepancies", discrepancies });
+    // Last: a limit never hides what the part found.
+    if (verified.status === "consistent") return done(verified);
+    const reason = atHorizon ? "open-stake-limit" : "open-stake-memory-limit";
+    return done({ status: "incomplete", reason, limited: verified.state });
   }
 
   async accounts(
@@ -374,7 +396,7 @@ export class LedgerVerifier implements Verifier {
     if (examined.status === "consistent" && !ended) return done(examined);
     const verified =
       examined.status === "consistent" ? confirmAccounts(state, examined.pass) : examined;
-    if (verified.status === "disagreement" || verified.status === "open-stake-limit") {
+    if (verified.status === "disagreement") {
       return done({ status: "incomplete", reason: "pass-disagreement" });
     }
     return done(verified);

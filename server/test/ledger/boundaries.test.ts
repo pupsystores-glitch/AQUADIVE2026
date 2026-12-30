@@ -16,7 +16,7 @@ import {
 } from "../../src/ledger/money";
 import { validatePosting, winEntries } from "../../src/ledger/posting";
 import { reconcile } from "../../src/ledger/reconcile";
-import { MAX_OPEN_STAKES } from "../../src/ledger/verification";
+import { MAX_HISTORICAL_STAKES, MAX_OPEN_STAKES } from "../../src/ledger/verification";
 import { EXPECTED_MIGRATIONS } from "../../src/persistence/ledger-reconciler";
 import { readMigrations } from "../../src/persistence/migrate";
 import { MAX_BETS_PER_ROUND } from "../../src/scheduler/bet-book";
@@ -323,8 +323,9 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("S-2: the limit on open stakes is four completely full rounds of the bet book", () => {
+  it("S-2: the limits on open stakes are 4 and 32 completely full rounds of the bet book", () => {
     expect(MAX_OPEN_STAKES).toBe(4 * MAX_BETS_PER_ROUND);
+    expect(MAX_HISTORICAL_STAKES).toBe(32 * MAX_BETS_PER_ROUND);
   });
 
   it("P8-9c-1: the reader's schema gate is exactly the migration inventory", () => {
