@@ -25,6 +25,7 @@ import { describePg, freshDatabase, MIGRATIONS, type TestDatabase } from "../hel
 import { asLogin, LEDGER_HOLDER, setLease, sqlCode, txCode } from "../helpers/pg-ledger";
 
 const VERSION = "0013_p8_9_verification_records";
+const NEXT = "0014_p8_9_round_admission"; // applied with it; it changes none of the three tables
 const TABLES = ["verification_runs", "verification_results", "verification_clearances"] as const;
 const PRINT = "ab".repeat(32);
 const FINDINGS = [{ code: "digest-mismatch", currency: "AQC", count: 1n, samples: [7n] }];
@@ -76,7 +77,7 @@ const audit = (admin: Pool, action: string, detail: unknown) =>
   });
 
 describePg("migration 0013: application and import", () => {
-  it("through 0012 → 0013: only itself, once; the old records are imported open, also cleared ones; audit_log keeps every row", async () => {
+  it("through 0012 → 0013 (and 0014): each once; the old records are imported open, also cleared ones; audit_log keeps every row", async () => {
     const db = await freshDatabase({ migrate: false });
     try {
       await before0013(db);
@@ -116,7 +117,7 @@ describePg("migration 0013: application and import", () => {
       const log = async () =>
         (await admin.query("SELECT to_jsonb(a) AS a FROM audit_log a ORDER BY id")).rows;
       const before = await log();
-      expect(await upgrade(db)).toEqual([VERSION]);
+      expect(await upgrade(db)).toEqual([VERSION, NEXT]);
       expect(await log()).toEqual(before);
       const rows = async () =>
         (

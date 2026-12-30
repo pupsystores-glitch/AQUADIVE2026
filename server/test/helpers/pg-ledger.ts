@@ -18,6 +18,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import type { ClientBase, Pool, PoolClient } from "pg";
+import { CHAIN_START } from "../../src/ledger/verification";
 import { ROLES } from "../../src/persistence/roles";
 import { freshDatabase, type TestDatabase } from "./pg";
 
@@ -231,9 +232,64 @@ export async function setLease(admin: Pool, epoch: bigint, expired = false): Pro
   }
 }
 
+/**
+ * The verification evidence migration 0014 asks for before a round may open or a stake may be placed: in
+ * the CURRENT epoch, a full and an incremental run of one new instance, both `consistent`, written as
+ * aquadive_verifier under all rules of 0013. It repeats the newest trusted position (or the empty
+ * ledger), so it claims nothing new; a verifier that runs later goes on from the same position. The
+ * incremental run counts for 180 seconds: a longer test calls this again. NOT a way around the rules:
+ * with an uncleared discrepancy, or a later run of another instance, the database still refuses.
+ */
+export async function verified(admin: Pool): Promise<void> {
+  const client = await admin.connect();
+  try {
+    await client.query("BEGIN");
+    await verifiedIn(client);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** The same in the superuser's OPEN transaction on `client`, which goes on as the superuser. */
+export async function verifiedIn(client: ClientBase): Promise<void> {
+  const instance = randomUUID();
+  await client.query(`SET LOCAL SESSION AUTHORIZATION '${ROLES.verifier}'`);
+  const trusted = await client.query(
+    `SELECT ledger_position::text AS p, transactions::text AS t, chain FROM verification_results
+        WHERE outcome = 'consistent' ORDER BY ledger_position DESC, id DESC LIMIT 1`,
+  );
+  const { p, t, chain } = (trusted.rows[0] ?? { p: "0", t: "0", chain: CHAIN_START }) as {
+    p: string;
+    t: string;
+    chain: string;
+  };
+  for (const kind of ["full", "incremental"]) {
+    const run = await client.query(
+      `INSERT INTO verification_runs (instance, kind, authority_epoch)
+         SELECT $1, $2, epoch FROM authority_lease WHERE game = $3 RETURNING id::text AS id`,
+      [instance, kind, GAME],
+    );
+    await client.query(
+      `INSERT INTO verification_results (run_id, outcome, ledger_position, transactions, chain)
+         VALUES ($1::bigint, 'consistent', $2::bigint, $3::bigint, $4)`,
+      [(run.rows[0] as { id: string }).id, p, t, chain],
+    );
+  }
+  await client.query("SET LOCAL SESSION AUTHORIZATION DEFAULT");
+}
+
 let chainRound = 0;
-/** Admits one round under the current lease epoch, as its login; returns its round_number. */
-export async function addRound(admin: Pool, epoch: bigint): Promise<bigint> {
+/**
+ * One round that takes bets under the current lease epoch, by the legal way (migration 0014): admitted,
+ * then opened, as the lease's login. Writes the evidence for it (verified) unless `evidence` is false:
+ * then the caller has a real verifier, or evidence of its own. Returns its round_number.
+ */
+export async function addRound(admin: Pool, epoch: bigint, evidence = true): Promise<bigint> {
+  if (evidence) await verified(admin);
   const chain = randomBytes(32).toString("hex");
   chainRound += 1;
   const login = (await leaseLogin(admin)) ?? ROLES.app;
@@ -246,11 +302,17 @@ export async function addRound(admin: Pool, epoch: bigint): Promise<bigint> {
     const r = await tx.query(
       `INSERT INTO rounds (round_id, chain_id, chain_round, chain_index, authority_epoch, write_epoch,
                          state, admitted_tick)
-     VALUES ($1, $2, $3::integer, $3::bigint, $4::bigint, $4::bigint, 'betting', 0)
+     VALUES ($1, $2, $3::integer, $3::bigint, $4::bigint, $4::bigint, 'admitted', 0)
      RETURNING round_number::text AS n`,
       [randomBytes(32).toString("hex"), chain, chainRound, epoch.toString()],
     );
-    return BigInt((r.rows[0] as { n: string }).n);
+    const { n } = r.rows[0] as { n: string };
+    await tx.query(
+      `UPDATE rounds SET state = 'betting', opened_tick = 0, betting_closes_tick = 300,
+              write_epoch = $2::bigint WHERE round_number = $1::bigint`,
+      [n, epoch.toString()],
+    );
+    return BigInt(n);
   });
 }
 

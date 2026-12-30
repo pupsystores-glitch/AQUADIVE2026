@@ -3,7 +3,7 @@
 //
 // What the eight roles, PUBLIC and every other role may hold in the application database, and the
 // integrity of the objects the fence relies on. The expected side is written down HERE, from the
-// migrations 0001 … 0013 and the role bootstrap (roles.ts); it is never read from a
+// migrations 0001 … 0014 and the role bootstrap (roles.ts); it is never read from a
 // database. test/persistence/privilege-policy.test.ts derives it a second time from the migration
 // files. Each Authority slot is compared with its own list, so a change made to BOTH slots differs
 // from the policy just as a change to one of them does.
@@ -250,10 +250,20 @@ const FUNCTIONS: Readonly<Record<string, readonly [string, string | null, string
     null,
     "d5156994e992c0526c83bc40f15b7be3353642507fe7af288a5d2c1aed165a13",
   ],
+  "round_admission_guard()": [
+    "trigger",
+    PINNED,
+    "7bde00fcee1a7c00746bb87fbb9a064e9aecbb43fde19fb14df4458cd68bae4c",
+  ],
   "rounds_transition()": [
     "trigger",
     null,
     "19a40e5daa272c4b9a25d4af7a900fd45be03ac614878966bf6fb416fa4705f3",
+  ],
+  "stake_round_guard()": [
+    "trigger",
+    PINNED,
+    "3d976a031e863fa645700ba11c3da8d5981ed70780cd80f7b275864a796c5b49",
   ],
   "verification_clearance_guard()": [
     "trigger",
@@ -274,7 +284,7 @@ const columns = (privilege: string, table: string, names: string) =>
 /** Migration 0013: written by aquadive_verifier and aquadive_recovery, read by the slots too. */
 const RECORDS = ["verification_runs", "verification_results", "verification_clearances"];
 
-/** Migrations 0003, 0004, 0006, 0008, 0011, 0012 and 0013 (0010 revoked 0005's): the same for each slot. */
+/** Migrations 0003, 0004, 0006, 0008 and 0011 to 0014 (0010 revoked 0005's): the same for each slot. */
 const SLOT_GRANTS: readonly string[] = [
   "CONNECT database current",
   "USAGE schema public",
@@ -493,6 +503,22 @@ const TRIGGERS: readonly string[] = [
   trigger("audit_log", "audit_log_db_login", "BEFORE INSERT", "audit_db_login"),
   // Rounds, reveals and the audit log.
   trigger("rounds", "rounds_transition", "BEFORE UPDATE", "rounds_transition"),
+  // The admission of rounds and stakes (0014).
+  trigger("rounds", "rounds_insert_guard", "BEFORE INSERT", "round_admission_guard"),
+  trigger(
+    "rounds",
+    "rounds_opening_guard",
+    "BEFORE UPDATE",
+    "round_admission_guard",
+    "ROW",
+    "((old.state = 'admitted'::text) AND (new.state = 'betting'::text))",
+  ),
+  ...[
+    ["ledger_transactions_stake_admission", "round_admission_guard"] as const,
+    ["ledger_transactions_stake_round", "stake_round_guard"] as const,
+  ].map(([name, fn]) =>
+    trigger("ledger_transactions", name, "BEFORE INSERT", fn, "ROW", "(new.kind = 'stake'::text)"),
+  ),
   trigger("round_reveals", "round_reveals_guard", "BEFORE INSERT", "reveal_guard"),
   ...["round_reveals", "audit_log"].flatMap(appendOnly),
   // Identity.

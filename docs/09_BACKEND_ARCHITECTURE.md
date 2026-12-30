@@ -3296,7 +3296,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ### 63.2 Acceptance
 
-- **A10:** all seven cases ended exactly as listed. **The residual risk of cases 2 and 3 is NOT ACCEPTED (owner, 2026-12-30):** a check can pass on a state that has just become wrong (case 2), or on a combination of definitions that never existed (case 3); the next check stops. For isolated local development the schema is changed only while every runtime is stopped.
+- **A10:** all seven cases ended exactly as listed. **The residual risk of cases 2 and 3 was NOT ACCEPTED at that time (owner, 2026-12-30; the later decision: §65):** a check can pass on a state that has just become wrong (case 2), or on a combination of definitions that never existed (case 3); the next check stops. For isolated local development the schema is changed only while every runtime is stopped.
 - **Mutation:** 69 mutants, no survivor, no unexpected result. O-6 saw 61 mutants, all 45 triggers and all 23 functions, but only 7 of 123 constraints and unique indexes.
 - **Performance:** a smoke run only (50 per second for 5 s; 250 of 250 succeeded, p99 7.4 ms). **It is not the qualification at 500 per second,** which is accepted only on Linux, in an environment the owner has approved. Windows results are developmental.
 
@@ -3305,9 +3305,9 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Missing mandatory coverage:** the property test with 100,000 independent sequences (approved 2026-12-28; today 1,000, without replenishments); dump and restore, with privileges and O-6 on the restored database; an older build against a newer database, and the rollback. None of these has an implementation.
 - **Coverage gaps of O-6:** it names 7 constraints. The loss of any other one, such as the unique idempotency key, one settlement for each bet or the balance range, is not reported as drift; nor is a changed column type, NOT NULL, default or identity, nor an UNLOGGED table. Reconciliation finds only damage that has already happened. The extension of the policy closes these gaps (§64).
 - **FI-4 to FI-9:** FI-7 is covered only as "a win is not below its stake", because the payout calculation belongs to P8-10. FI-9 rests on static tests.
-- **A10:** the consistent observation that corrects case 3 is written, not run on PostgreSQL (§65); the decision on the rest of case 2.
+- **A10:** case 3 is corrected and passed its focused Windows run; the rest of case 2 is accepted only for isolated local development (§65).
 - **Not run:** the performance target at 500 per second, the full regression, Linux.
-- **D-6:** design proposed (`server/README.md` §40.7), not decided, nothing implemented. To be decided and implemented **before** the consolidated Windows and Linux qualification; a mandatory blocker before any P8-10 integration. Migration 0014 is reserved for it.
+- **D-6:** decided and implemented locally, not run on PostgreSQL (§66). To be qualified **before** the consolidated Windows and Linux qualification; a mandatory blocker before any P8-10 integration. It uses migration 0014.
 - **Deferred:** B-2, provisionally migration 0015 (before any deployment beyond isolated local development). Earlier sections still name 0014 for B-2.
 
 ## 64. P8-9 O-6 extension: the whole schema (2026-12-30)
@@ -3323,14 +3323,30 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ## 65. P8-9 A10: one consistent observation of the catalog (Stages A and B, 2026-12-30)
 
-**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (139 cases, 41 of them on PostgreSQL, 0 failed; no full regression).** No migration, privilege, setting or dependency changed. Details and limits: `server/README.md` §42. **A10 is NOT fully resolved: the round-opening defect below is open; O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (139 cases, 41 of them on PostgreSQL, 0 failed; no full regression).** No migration, privilege, setting or dependency changed. Details and limits: `server/README.md` §42. **A10 is NOT fully resolved: the round-opening defect below is corrected only in the code, not yet qualified on PostgreSQL (§66); O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 - **Rule:** a privilege check passes only between two equal observations of the catalog's row versions: one in the check's snapshot, one in a new transaction after its last query. A change that was undone still counts.
 - **If they differ:** earlier evidence is withdrawn at once, and the whole check is repeated once, within the same 5 s. If consistency is still not established, startup is refused; a running process has no evidence and follows the existing rules for expired evidence (a publishing Authority drains, exit 3; the lease is not released on such a check).
-- **Confirmed production defect, OPEN:** while the repeat is pending, an Authority that already publishes can still open a round, because its scheduler does not ask the monitor (2 openings in 17 pending windows; exposure at most 5 s). Not accepted. Owner decision: corrected together with D-6; a round that is due then is not opened, and the Authority drains.
+- **Confirmed production defect, corrected in the code with D-6 (§66), OPEN until its PostgreSQL Stage B has passed:** while the repeat was pending, an Authority that already published could still open a round, because its scheduler did not ask the monitor (2 openings in 17 pending windows; exposure at most 5 s). Not accepted. Owner decision: corrected together with D-6; a round that is due then is not opened, and the Authority drains.
 - **Covers:** case 3 in all three known forms, and case 2 up to the second observation. Shown in Stage B (12 of 12 cases of concurrent DDL).
 - **Does not cover:** a change after the second observation (the rest of case 2; accepted by the owner on 2026-12-30 only for isolated local play-money development with every runtime stopped before schema maintenance or administrative changes, never for network or public deployment); objects created and dropped, or role attributes changed and restored, between the observations; the administrator (not accepted, open for B-2). Full list: `server/README.md` §42.4.
 - **Migration 0014 (D-6)** needs no change in this mechanism, only in the policy.
 - **Rule for maintenance, unchanged:** change the schema only while every runtime is stopped.
+
+## 66. P8-9 D-6: the database admits rounds and stakes (migration 0014, Stages A and B, 2026-12-30)
+
+**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (636 cases on the final migration, 0 failed, 11 not run). Two gaps are open.** No full regression, no Linux run, no performance qualification. This replaces what §63 and §65 say about D-6 not being run on PostgreSQL. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Rules, privileges, limits, tests and results: `server/README.md` §43. Local play-money development only. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+- **Owner decisions, 2026-12-30:** D6-1 a database trigger that reads the evidence when it is checked; D6-2 stakes only while the round takes bets, in its own epoch; D6-3 a stop refuses new stakes at once, and accepted ones are settled; D6-4 the independent verifier is mandatory, without a bypass; D6-5 migration 0014 for D-6, 0015 provisionally for B-2; D6-6 a round that is due during a catalog repeat is not opened, and the Authority drains.
+- **Rounds:** inserted only as `admitted`. Opening needs the current, unexpired lease of this login and valid verification evidence (`AQ070`, `AQ001`).
+- **Stakes:** the same, and a round in `betting` of the same epoch (`AQ071`). Lock order: player account → lease → round. Replay and settlement are not concerned.
+- **A10 gap:** the Authority asks its privilege and verification evidence synchronously before an opening is stored and again before it is shown. A refusal is final for the process.
+- **Transactions:** an opening is a transaction of its own, so a refusal cannot undo the previous round's end. A stored round that may no longer be shown is interrupted. An unanswered COMMIT is never published; the next Authority's recovery interrupts the round.
+- **Not a commit-time guarantee:** a discrepancy or expiry between the evidence read and the COMMIT stops the next write, not this one. Stronger serialization is to be evaluated before deployment.
+- **Stage B, production defect corrected:** the stake guard's shared lock let new stakes overtake a waiting closing of the betting, which then failed at its 5 s limit (32 concurrent stakers). The round's row is now locked `FOR NO KEY UPDATE`: stakes and closing take turns, the longest closing was 188 ms. Price: stakes of one round are serialized (median 143 ms instead of 47 ms at 32 stakers, on battery). Accepted provisionally for isolated development; the final decision needs the Linux performance qualification with concurrent stakes and settlements. The target of 500 transactions per second is not shown to be reached.
+- **Stage B, A10:** on real Authorities, 10 openings were due in 29 windows with a pending repeat; all 10 were refused, none was shown and none opened later.
+- **Open gap 1, a queued opening:** one that waits in the publication gate is still sent if the evidence is withdrawn meanwhile (seen 7 ms and 39 ms after the withdrawal). Owner decision, 2026-12-30: to be corrected with a last synchronous check before it is sent.
+- **Open gap 2, stake visibility:** the database takes a stake for a round that is stored but was never shown, until the lease expires or the round is interrupted. Owner decision, 2026-12-30: a mandatory P8-10 entry condition. Stakes only for a round whose opening was published and that is still eligible (`mayStake`); whether the database must enforce it too is to be assessed then.
+- **Also open:** Linux qualification; B-2 (owner, superuser, stolen verifier login).
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

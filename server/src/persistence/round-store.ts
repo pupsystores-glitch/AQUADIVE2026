@@ -9,6 +9,14 @@
 // Exactly once: `seed_chains.last_seq` records the last scheduler event applied for the chain, in
 // the same transaction as the event's effects, so a replayed batch changes nothing.
 //
+// Admission (P8-9 D-6; migration 0014; README §43). An opening (`round.betting`) is always a
+// transaction of its own: what came before it in the batch, the end of the previous round included, is
+// committed first, so a refused opening cannot undo it. The database decides (AQ070); `mayOpen` asks the
+// Authority's own evidence synchronously before the opening is sent. A refusal is an answer
+// (`IngestResult.refused`), not an error, and ends the batch there. Anything else that fails, an
+// unanswered COMMIT included, is thrown: the caller must not publish and must not retry.
+// The rest of a refused round follows `refuseOpening()`: its events only move the chain's cursor.
+//
 // Recovery (docs/09 §21.3 – §21.4, OD-11 open; docs/09 §52 SCOPE-2). A new authority, right after
 // acquiring the lease and before it opens anything, marks every round of an earlier epoch that is
 // not terminal as `interrupted` (reason `authority-failover`), marks every `ended` round whose
@@ -58,6 +66,55 @@ export interface IngestResult {
   readonly applied: number;
   /** Rounds that reached `round.ended` with reveal `deferred` in this batch. */
   readonly ended: readonly EndedRound[];
+  /** The opening that was not stored; no event from it on was applied. */
+  readonly refused: RefusedOpening | null;
+}
+
+export interface RefusedOpening {
+  /** The scheduler's round number within the chain, and the sequence of its `round.betting`. */
+  readonly chainRound: number;
+  readonly seq: number;
+  /** `database` (AQ070), or the word `mayOpen` gave. */
+  readonly reason: string;
+}
+
+export interface IngestOptions {
+  /**
+   * Asked synchronously right before an opening is sent: null, or a fixed word why no round may open.
+   * It must not query. If it throws, the opening is refused.
+   */
+  readonly mayOpen?: () => string | null;
+  /** This round was refused: it and any later round are not stored, only passed over. */
+  readonly withheldFrom?: number;
+}
+
+/** SQLSTATE of a round the database does not admit (migration 0014). */
+export const ROUND_REFUSED = "AQ070";
+const OPENING = "round.betting";
+/** An event of a refused round: only its place in the sequence is recorded. */
+const WITHHELD = "withheld";
+
+function withhold(ev: Event, from: number): Event {
+  if (typeof ev.round === "number" && ev.round >= from) {
+    return { seq: ev.seq, tick: ev.tick, type: WITHHELD };
+  }
+  const cut = ev.interruptedRound;
+  // To the database the refused round was never open, or is interrupted already.
+  return ev.type === "scheduler.halted" && typeof cut === "number" && cut >= from
+    ? { ...ev, interruptedRound: null }
+    : ev;
+}
+
+/** `events` cut so that each opening stands alone. */
+function separateOpenings(events: readonly Event[]): Event[][] {
+  const parts: Event[][] = [];
+  let open = true;
+  for (const ev of events) {
+    if (open || ev.type === OPENING) parts.push([ev]);
+    else parts[parts.length - 1]!.push(ev);
+    open = ev.type === OPENING;
+  }
+  return parts;
 }
 
 /** A released reveal record (Authority protocol `aquadive.authority.reveal` v1). */
@@ -203,9 +260,24 @@ function oneTripStatements(
       endedRound: null,
     };
   }
-  if (type === "scheduler.started" || type === "round.boost")
+  if (type === "scheduler.started" || type === "round.boost" || type === WITHHELD)
     return { statements: [], endedRound: null };
   return bad("type");
+}
+
+/** What one transaction of a batch did. */
+type Stored = Omit<IngestResult, "refused">;
+
+/** A fixed word why no round may open, or null. A check that fails, or answers oddly, refuses. */
+function mayNotOpen(check: (() => string | null) | undefined): string | null {
+  if (check === undefined) return null;
+  try {
+    const reason: unknown = check();
+    if (reason === null) return null;
+    return typeof reason === "string" && WORD.test(reason) ? reason : "check-failed";
+  } catch {
+    return "check-failed";
+  }
 }
 
 /** Phase events: the state they move the round to, and their extra columns. */
@@ -326,9 +398,10 @@ export class RoundStore {
   }
 
   /**
-   * Applies a batch of the chain's scheduler events (in sequence order) in one fenced transaction.
-   * Events at or below the chain's `last_seq` are skipped; a gap or an event that does not fit the
-   * stored round fails closed (PersistenceError) and nothing of the batch commits.
+   * Applies a batch of the chain's scheduler events (in sequence order) in fenced transactions: one,
+   * plus one for each opening and for what follows it (see the file comment). Events at or below the
+   * chain's `last_seq` are skipped; a gap or an event that does not fit the stored round fails closed
+   * (PersistenceError) and nothing of its transaction, or of a later one, commits.
    *
    * Latency (OD-18.9). Once the chain's cursor is known (after the first batch), a batch is sent as
    * ONE fenced message (lease.ts fencedScript): the cursor is checked and advanced in SQL, and each
@@ -337,9 +410,75 @@ export class RoundStore {
    * is repeated on the multi-round-trip path below, which is authoritative: it applies, skips or
    * refuses exactly as before. Same statements, same triggers (F-1 … F-4), same durability.
    */
-  async ingest(chainId: string, events: readonly Event[]): Promise<IngestResult> {
+  async ingest(
+    chainId: string,
+    events: readonly Event[],
+    options: IngestOptions = {},
+  ): Promise<IngestResult> {
     if (!HEX64.test(chainId)) throw new PersistenceError("invalid-chain");
-    if (events.length === 0) return Object.freeze({ applied: 0, ended: Object.freeze([]) });
+    const from = options.withheldFrom;
+    const parts = separateOpenings(
+      from === undefined ? events : events.map((ev) => withhold(ev, from)),
+    );
+    let applied = 0;
+    let refused: RefusedOpening | null = null;
+    const ended: EndedRound[] = [];
+    for (const part of parts) {
+      const opening = part[0]!.type === OPENING ? part[0]! : null;
+      const refuse = (reason: string): RefusedOpening =>
+        Object.freeze({
+          chainRound: int(opening!.round, "round", 1),
+          seq: int(opening!.seq, "seq", 1),
+          reason,
+        });
+      // One that is stored already is only skipped below, whatever holds now.
+      if (opening !== null && int(opening.seq, "seq", 1) > (this.#cursor.get(chainId) ?? 0)) {
+        const reason = mayNotOpen(options.mayOpen);
+        if (reason !== null) {
+          refused = refuse(reason);
+          break;
+        }
+      }
+      try {
+        const done = await this.#ingestPart(chainId, part);
+        applied += done.applied;
+        ended.push(...done.ended);
+      } catch (error) {
+        if (opening === null || sqlState(error) !== ROUND_REFUSED) throw error;
+        refused = refuse("database");
+        break;
+      }
+    }
+    return Object.freeze({ applied, ended: Object.freeze(ended), refused });
+  }
+
+  /**
+   * The safe end of a round whose opening was refused, or was stored but may not be published any more:
+   * whatever the database has of it (`admitted`, or `betting`) becomes `interrupted`, with an audit row.
+   * Nobody was shown the round. True if its opening had been stored. If this fails, the caller must stop
+   * without a release: the next Authority's recovery interrupts the round.
+   */
+  async refuseOpening(chainId: string, chainRound: number, reason: string): Promise<boolean> {
+    if (!HEX64.test(chainId)) throw new PersistenceError("invalid-chain");
+    int(chainRound, "round", 1);
+    word(reason, "reason");
+    return this.#lease.fenced(async (tx) => {
+      const r = await tx.query(
+        `UPDATE rounds SET write_epoch = $3, state = 'interrupted', interrupted_reason =
+                CASE state WHEN 'betting' THEN 'opening-withdrawn' ELSE 'opening-refused' END
+          WHERE chain_id = $1 AND chain_round = $2 AND state IN ('admitted', 'betting')
+        RETURNING round_number::text AS n, opened_tick IS NOT NULL AS opened`,
+        [chainId, chainRound, tx.epoch.toString()],
+      );
+      if (r.rowCount !== 1) throw new PersistenceError("event-mismatch", "no round to refuse");
+      const { n, opened } = r.rows[0]!;
+      await audit(tx, "round.opening-refused", String(n), { chainRound, reason, stored: opened });
+      return opened === true;
+    });
+  }
+
+  /** One transaction. */
+  async #ingestPart(chainId: string, events: readonly Event[]): Promise<Stored> {
     const cursor = this.#cursor.get(chainId);
     if (this.#singleTrip && cursor !== undefined) {
       const pending = events.filter((ev) => int(ev.seq, "seq", 1) > cursor);
@@ -369,7 +508,7 @@ export class RoundStore {
     return this.#oneTrips;
   }
 
-  async #ingestMultiTrip(chainId: string, events: readonly Event[]): Promise<IngestResult> {
+  async #ingestMultiTrip(chainId: string, events: readonly Event[]): Promise<Stored> {
     // Round trips: 1. BEGIN + fence check + chain row lock; 2. one statement per event; 3. the
     // chain's last_seq update together with COMMIT. The literals are a validated 64-hex chain id
     // and integers only.
@@ -409,11 +548,7 @@ export class RoundStore {
   }
 
   /** The one-message path (see ingest). `events` all lie above `cursor`, in order, gap-free. */
-  async #ingestOneTrip(
-    chainId: string,
-    cursor: number,
-    events: readonly Event[],
-  ): Promise<IngestResult> {
+  async #ingestOneTrip(chainId: string, cursor: number, events: readonly Event[]): Promise<Stored> {
     const e = this.#lease.epoch;
     if (e === null) throw new PersistenceError("lease-lost");
     const epoch = e.toString();
@@ -616,7 +751,7 @@ export class RoundStore {
       await audit(tx, "source.failed", chainId, { failure: word(ev.failure, "failure") });
       return null;
     }
-    if (type === "scheduler.started" || type === "round.boost") return null;
+    if (type === "scheduler.started" || type === "round.boost" || type === WITHHELD) return null;
     return bad("type");
   }
 }

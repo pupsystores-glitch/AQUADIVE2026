@@ -498,7 +498,7 @@ describePg("the independent verifier on PostgreSQL (separate processes)", () => 
     );
   const authority = () =>
     start("authority", { AQUADIVE_DATABASE_URL: db.roleUrl("app") }, [
-      ...["--port", "0", "--reconcile", "1", "--debug-commands", "1"],
+      ...["--port", "0", "--debug-commands", "1"],
       ...["--ttl-ms", "3000", "--renew-ms", "500", "--fence-ms", "2000", "--poll-ms", "200"],
     ]);
   const runs = async () =>

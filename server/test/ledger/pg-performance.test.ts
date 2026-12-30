@@ -39,6 +39,7 @@ import {
   ledgerDatabase,
   setLease,
   TEST_CURRENCY,
+  verified as writeEvidence,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
 
@@ -590,6 +591,13 @@ describePerformance("ledger performance on PostgreSQL", () => {
       /** The lease lasts an hour in the fixture; each run renews it first. */
       const run = async (load: Load) => {
         await setLease(admin, 1n);
+        // Every stake needs valid verification evidence (migration 0014), which counts for 180 s. An
+        // error here would show as refused stakes, so it is not hidden.
+        await writeEvidence(admin);
+        const evidence = setInterval(
+          () => void writeEvidence(admin).catch(() => undefined),
+          60_000,
+        );
         await admin.query("ANALYZE ledger_accounts, ledger_transactions, ledger_entries");
         const ids = new Map<number, string>();
         const operation = async (index: number): Promise<OpResult> => {
@@ -628,6 +636,7 @@ describePerformance("ledger performance on PostgreSQL", () => {
         }, 100);
         const samples = await offer(load, operation);
         clearInterval(watch);
+        clearInterval(evidence);
         loop.disable();
         const used = process.cpuUsage(cpu);
         await new Promise((resolve) => setTimeout(resolve, 1_500)); // the server reports with a delay

@@ -2341,7 +2341,7 @@ The code accepts stricter values for R-1 and R-2, never looser ones.
 | `migrations/0013_p8_9_verification_records.sql` | The three protected tables, their guards and grants, the import of old discrepancies                                                                    |
 | `dev/ledger-verifier-dev.cjs`                   | The verifier process                                                                                                                                    |
 | `dev/ledger-recovery-dev.cjs`                   | The recovery tool, run by hand                                                                                                                          |
-| `dev/authority-pg-dev.cjs`                      | `--reconcile 1`: wait until the records allow a round, then play; when the signal goes false, the planned drain and exit code 9                         |
+| `dev/authority-pg-dev.cjs`                      | Always (since D-6, §43): wait until the records allow a round, then play; when the signal goes false, the planned drain and exit code 9                 |
 
 ### 39.3 Checks
 
@@ -2394,8 +2394,8 @@ One command clears one discrepancy; every other open one still stops. Do not res
 ### 39.8 Limitations
 
 - **A stolen Authority login** can no longer write a record that counts: this closes the gap of Stages B to D, in which a false journal could hide that the newest history was deleted. Shown on PostgreSQL in Stage B (§39.10).
-- **The Authority process** evaluates the signal itself. Whoever controls that process can ignore it, until a rule in the database refuses the round (P8-10). It no longer holds the auditor's login.
-- **Without `--reconcile 1`** the harness checks nothing.
+- **The Authority process** evaluates the signal itself. Whoever controls that process can ignore it, but the database refuses the round itself since migration 0014 (§43; not yet run on PostgreSQL). It no longer holds the auditor's login.
+- **There is no way around it since D-6 (§43):** the option `--reconcile` is gone, and a harness without a running verifier never opens a round.
 - **Start:** its duration grows with the whole ledger and was not measured. The Authority holds its lease and waits meanwhile.
 - **A transient failure in a full check** keeps new rounds closed until a new one, from the first transaction, is complete, which on a large ledger can take long. A single failed read of the records is enough for a playing harness to drain and exit 9.
 - **Memory** no longer grows with the number of accounts (§39.11, S-2); measured on PostgreSQL up to 40,000 accounts.
@@ -2790,13 +2790,13 @@ The full check was consistent. 151,072 open stakes are refused as designed. Betw
 
 ## 40. Checkpoint 3: concurrent schema changes, performance, database mutation (2026-12-30)
 
-**Status: TESTS WRITTEN; focused Windows PostgreSQL 16.16 run (Stage B, 2026-12-30): 31 cases passed, 0 failed, 0 skipped.** Three test files and this section, on top of `2ca4236`. No production source, migration, privilege or dependency changed. A passed case means that the outcome was the one written down in advance, not that it is acceptable: **the A10 residual risks (cases 2 and 3) are explicitly NOT accepted.** The performance result is a **smoke run, not a measurement**. No full regression, no Linux. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: TESTS WRITTEN; focused Windows PostgreSQL 16.16 run (Stage B, 2026-12-30): 31 cases passed, 0 failed, 0 skipped.** Three test files and this section, on top of `2ca4236`. No production source, migration, privilege or dependency changed. A passed case means that the outcome was the one written down in advance, not that it is acceptable: **the A10 residual risks (cases 2 and 3) were explicitly NOT accepted;** what became of them: §42. The performance result is a **smoke run, not a measurement**. No full regression, no Linux. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 40.1 Scope and state
 
 | Item                                   | File or place                                | State                                                                                     |
 | -------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| A10, concurrent schema changes         | `test/persistence/concurrent-ddl.test.ts`    | 12 cases passed (Windows). Residual risk **not accepted**                                 |
+| A10, concurrent schema changes         | `test/persistence/concurrent-ddl.test.ts`    | 12 cases passed (Windows). Residual risk since then: §42.4                                |
 | Ledger performance                     | `test/ledger/pg-performance.test.ts`         | 8 cases passed (Windows), **`smoke` profile only**. The target is not measured            |
 | Database mutation                      | `test/ledger/pg-mutation.test.ts`            | 11 cases passed (Windows): 69 mutants, three sweeps                                       |
 | Migration timeouts and connection loss | `migration-timeouts`, `migration-connection` | **Implemented and qualified** (Windows, focused, 2026-12-30): `2af51eb`, `d54d697`, local |
@@ -2914,13 +2914,13 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 | **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                                                               |
 | **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                                                               |
 | FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only                                               |
-| A10                                                                           | Run; the residual risk of cases 2 and 3 is **not accepted**; a design to reduce it is proposed (§41.5)                                                                                                            |
+| A10                                                                           | Case 3 corrected (§42). The rest of case 2 is accepted only for isolated local development (§42.4)                                                                                                                |
 | O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                                                             |
 | Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                                                              |
 | Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                                                                           |
 | J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                                                                      |
 
-### 40.7 D-6: design proposed, not decided, nothing implemented
+### 40.7 D-6: the design as it was proposed (since decided and implemented locally: §43)
 
 **D-6 must be decided and implemented before the consolidated Windows and Linux qualification** (owner, 2026-12-30), because it changes the schema, the policy and the way a round opens. It stays a mandatory blocker before any P8-10 integration. **Migration 0014 is reserved for D-6, migration 0015 provisionally for B-2** (§39 and earlier records still name 0014 for B-2).
 
@@ -2987,7 +2987,7 @@ The checks of sessions, roles, grants, triggers, functions, settings, isolation,
 
 ### 41.5 A10: proposal to reduce the remaining risk
 
-**Point 1 is written since then, not run on PostgreSQL (§42).** Points 2 and 3 are not implemented.
+**Point 1 is implemented since then and passed its focused Windows run (§42).** Points 2 and 3 are not implemented.
 
 1. **Case 3, to be closed in the check.** Record the row versions (`oid`, `xmin`) of the application's rows in `pg_trigger`, `pg_proc`, `pg_constraint`, `pg_index`, `pg_attrdef`, `pg_attribute` and `pg_class` at the start, and read them again in a **new snapshot** after the last query. Every change leaves a new row version, also one that is undone. If anything differs, the check does not pass and is repeated. This needs no migration and no privilege.
 2. **Case 2, to be made harder to reach.** The migration tool refuses to start while a lease is live or a runtime is connected. The rule of §40.2 becomes a check; it binds only that tool.
@@ -3015,7 +3015,7 @@ Windows, a private PostgreSQL 16.16 cluster on loopback. **122 different tests i
 
 ## 42. A10: one consistent observation of the catalog (Stages A and B, 2026-12-30)
 
-**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (§42.6). A10 is NOT fully resolved:** a publishing Authority can still open a round while a repeat is pending (§42.7, a confirmed production defect, OPEN, to be corrected with D-6), and the rest of case 2 is accepted only for isolated local development (§42.4). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (§42.6). A10 is NOT fully resolved:** the round-opening defect of §42.7 is corrected in the code with D-6 (§43), but that is not yet qualified on PostgreSQL, and the rest of case 2 is accepted only for isolated local development (§42.4). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 42.1 The rule
 
@@ -3097,10 +3097,114 @@ An observation (`CATALOG_STAMP_SQL`) is one line for each of 15 catalogs: the nu
 | Five logins at once, median / max | 73 / 87 ms   | 117 / 133 ms |
 | With one repeat, median / max     | –            | 208 / 260 ms |
 
-### 42.7 Confirmed production defect: a round can open while a repeat is pending (OPEN)
+### 42.7 Confirmed production defect: a round can open while a repeat is pending
+
+**Corrected in the code with D-6 (§43.3), uncommitted; OPEN until the PostgreSQL Stage B of D-6 has passed.** What follows describes the state before it.
 
 The evidence is withdrawn at the first difference, but nothing asks the monitor when the scheduler of an Authority that **already publishes** opens a round. Lease acquisition, readiness and the identity runtime do ask. Only the drain stops new rounds, and it begins when the repeat has ended without a pass.
 
 - **Reproduced in Stage B:** 2 openings in 17 pending windows, on two real Authorities.
 - **Exposure:** as long as the repeat, at most the rest of the 5 s.
 - **Not accepted.** Owner decision, 2026-12-30: it must be corrected together with D-6. If a round is due while a repeat is pending, the round is not opened and the Authority drains; an active round is completed.
+
+## 43. D-6: the database admits rounds and stakes (Migration 0014, Stages A and B, 2026-12-30)
+
+**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (§43.9). Two gaps are open (§43.10).** No full regression, no Linux run, no performance qualification. This replaces what §39.10 and §42 say about D-6 not being run on PostgreSQL. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Local play-money development only. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 43.1 Rounds
+
+- **A round begins as `admitted`,** written by its own epoch, with nothing disclosed. Any other insert is refused (`AQ070`).
+- **`admitted` → `betting`** needs all of the following when the database checks it:
+  - **Lease:** its current epoch, held by the login of this session, not expired by the real clock (`AQ001`). The row is locked, so a takeover waits for the writer and the other way round.
+  - **Evidence** (`AQ070`): the rules of §39.10, now in the database. In this epoch, the newest finished full and incremental runs are consistent and of one verifier instance; no other instance has begun; no run was abandoned; no discrepancy is uncleared. The full run began at most 72 hours ago, the incremental one at most 180 seconds ago.
+- **Isolation:** only `READ COMMITTED`. An older snapshot could answer with evidence that no longer holds.
+- **Every other transition is unchanged.** An open round plays to its end, whatever the evidence says.
+
+### 43.2 Stakes
+
+- **A new stake** needs the same lease and evidence, and its round must be `betting` and admitted in the stake's epoch (`AQ071`).
+- **Closing the betting** and a stake exclude each other through the round's row: the closing waits for a stake that has passed, and a stake that waited for the closing is refused. The row is locked `FOR NO KEY UPDATE`, so the stakes of a round and its closing take turns (§43.9).
+- **Lock order:** player account → lease → round.
+- **Not concerned:** settlement, void, grants, and the replay of a stake that is on record. Accepted bets are settled after a stop.
+- **In the store:** `PgLedgerStore` takes `mayStake`, asked synchronously right before a new stake is sent; anything but `true` refuses. The store is still wired nowhere. **P8-10 must supply `mayStake` from the Authority's own evidence,** which the database cannot see.
+
+### 43.3 The Authority: the A10 gap closed
+
+The scheduler still opens a round by itself on the end tick of the one before. That opening counts for nobody until it is stored and shown. `FencedRoundSource` asks twice, synchronously and without a query:
+
+1. **before the opening is sent** to the database;
+2. **after it was stored, before it is shown.** No I/O lies between this answer and the frame.
+
+It asks `PrivilegeMonitor.fresh()` (O-6, A10) and `VerificationAdmission.mayOpenRound()` (§39.4). While a catalog repeat is pending, `fresh()` is false, so a round that is due then is refused at once. It does not wait for the repeat, so no betting time is lost. **A refusal is final for the process,** also if the repeat passes.
+
+### 43.4 Separate transactions, refusal and recovery
+
+An opening is always a transaction of its own. What came before it, the end of the previous round included, is committed first.
+
+| Situation                                  | Result                                                                                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Refused by the Authority or the database   | The previous round's end is stored and shown. The new round becomes `interrupted` (`opening-refused`), never shown. Drain                  |
+| Evidence lost after the opening was stored | The round becomes `interrupted` (`opening-withdrawn`), never shown. Drain                                                                  |
+| COMMIT of the opening without an answer    | Not a refusal: nothing is shown or repeated, the broadcast ends, exit 3. The next Authority's recovery interrupts the round, stored or not |
+| Refused before the broadcaster runs        | The process ends at once and releases the lease. A round that was stored is interrupted by the next Authority's recovery                   |
+| Marking the refused round fails            | The broadcast ends without a release. Recovery interrupts the round                                                                        |
+
+**After a refusal:** the reveals of ended rounds are stored first, then the scheduler is stopped, and its halt is recorded. The spectators see the state between the two rounds. **Exit code:** 3 without privilege evidence, 9 for the verification or a refusal by the database.
+
+### 43.5 The verifier is mandatory
+
+`dev/authority-pg-dev.cjs` always waits for the independent verifier. The option `--reconcile` is gone and there is no switch to replace it. Tests write valid evidence with the verifier's login, or run the verifier.
+
+### 43.6 Privileges
+
+| Role                             | New in 0014                                                      |
+| -------------------------------- | ---------------------------------------------------------------- |
+| `aquadive_app`, `aquadive_app_b` | `EXECUTE` on `round_admission_guard()` and `stake_round_guard()` |
+| Every other role, and `PUBLIC`   | Nothing                                                          |
+
+No table, column, index or table privilege changes. Both functions run with the caller's rights and a fixed `search_path`. O-6 pins 25 functions, 49 triggers and 80 grants for each Authority slot. The migration checks its functions, grants, triggers and conditions itself, and fails as a whole.
+
+### 43.7 Limits
+
+- **From the read to the commit.** The evidence is read in one statement of the writing transaction. A discrepancy or an expiry that comes between that read and the COMMIT does not undo the write; it stops the next one. This is **not a commit-time guarantee**. A lock shared with the verifier would close the interval, but needs new privileges: to be evaluated before any deployment.
+- **From the check to the socket.** The publication gate still waits for its proof of the lease after the frame was built. Evidence lost in that time does not hold the frame back (§43.10).
+- **The database does not see the privilege evidence** of the Authority's process. That part binds only an Authority that runs this code.
+- **The scheduler does not know of a refusal.** The refused round runs on in its process, unseen, until the reveals are stored and it is stopped.
+- **Stakes of one round take turns** from the lock on the round's row to their COMMIT. That keeps constant stakes from holding up the closing of the betting (a shared lock did, §43.9), and limits how many stakes a round can take per second. Accepted provisionally, for isolated development only (owner, 2026-12-30); the final decision needs the Linux performance qualification with concurrent stakes and settlements.
+- **Cost:** each opening is one more transaction, and each stake reads the evidence. Not measured.
+- **Not covered:** the schema owner, a superuser, a stolen verifier login (B-2).
+- **Upgrade and rollback:** only while no Authority, identity runtime or verifier runs. An older build refuses the new schema. Going back needs the verified backup from before the migration, or an approved forward migration.
+
+### 43.8 Tests
+
+- **Without a database (run):** `round-admission.test.ts` drives the real store, source, broadcaster and privilege monitor over a scripted database: order, both kinds of refusal, withdrawal, a lost COMMIT, a pending repeat, the reveal before the stop, stakes. The policy, the pins and the harness's startup are in their existing files.
+- **PostgreSQL (run in Stage B):** the same file has each evidence condition by itself, the lease and a takeover, invalid inserts and stake times, closing against stakes, settlement after a stop, the refused opening, the pending repeat, the lost COMMIT with recovery, the self-check, and the upgrade from 0013 with a failed attempt. `pg-mutation.test.ts` has eight new mutants. The existing ledger and Authority suites were adapted to need evidence.
+- **`os-suspend.test.ts`** runs the independent verifier beside both Authorities since Stage B. Its suspension, takeover and recovery assertions are unchanged.
+
+### 43.9 Stage B on Windows PostgreSQL 16.16 (2026-12-30)
+
+| Run                                                        | Passed | Failed | Skipped |
+| ---------------------------------------------------------- | ------ | ------ | ------- |
+| 20 files against PostgreSQL, final migration               | 636    | 0      | 11      |
+| Pins and units without a database, final code              | 295    | 0      | 0       |
+| Other units, run before the lock change, not touched by it | 282    | 0      | 0       |
+
+- **Skipped, not run:** 9 cases that change the whole cluster, 2 memory measurements.
+- **Catalog:** 23 functions became 25, 45 triggers became 49, nothing was removed. The only new privilege is the one of §43.6.
+- **Production defect found and corrected: constant stakes held up the closing of the betting.** The stake guard locked the round `FOR SHARE`. PostgreSQL lets new shared locks overtake a waiting writer, so the closing waited as long as stakes kept coming. `FOR NO KEY UPDATE` makes both queue; it needs no new privilege. The migration's checksum before the correction was `c7b7b198…`.
+
+| Concurrent stakers | Longest closing, `FOR SHARE`                 | Longest closing, `FOR NO KEY UPDATE` |
+| ------------------ | -------------------------------------------- | ------------------------------------ |
+| 8                  | 252 ms                                       | 39 ms                                |
+| 16                 | 2,968 ms                                     | 74 ms                                |
+| 32                 | 3 of 4 closings failed at the 5 s time limit | 188 ms                               |
+
+- **The price:** at 32 stakers the median stake took 143 ms instead of 47 ms, roughly 200 stakes per second in one round. This was a small check on a laptop on battery, **not a performance qualification**. The target of 500 transactions per second is **not** shown to be reached.
+- **A10, the defect of §42.7, on real Authority processes:** 29 windows with a pending repeat, 10 openings due inside them (2 by themselves, 8 with forced timing). All 10 were refused, 6 before they were stored and 4 before they were shown. None was shown, none opened later. The round before ended and was revealed each time, and the lease was released only after the scheduler's halt was stored.
+- **Suspended process (Windows):** takeover 6.1 s after the freeze, no frame after the resume, exit 5.
+- **Evidence** (outside the repository): `p89-d6-stage-b`, 152 files, SHA-256 of its `SHA256SUMS` `6eb7a7733102ce2ae3492e34c491d67972a560b47dcfcca5ec7fc5b4cb5ef7be`.
+
+### 43.10 Open gaps
+
+1. **A queued opening.** An opening that waits in the publication gate is still sent if the evidence is withdrawn meanwhile. Forced twice: the round was shown 7 ms and 39 ms after the withdrawal. From stored to shown it normally takes about 4 to 11 ms. **Owner decision, 2026-12-30: to be corrected;** a last synchronous check right before the opening is sent.
+2. **A stake for a round that nobody was shown.** Once an opening is stored, the database takes stakes for it, also if the Authority ends before showing it: until the lease expires (about 3 s with the test's timing) or the round is interrupted. After the recovery they are refused. The database does not know what was published. **Owner decision, 2026-12-30: a mandatory entry condition of P8-10.** New stakes only for a round whose opening was published and that is still eligible, through `mayStake`. Whether the database must enforce it too is to be assessed then.

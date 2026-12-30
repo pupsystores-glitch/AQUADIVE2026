@@ -56,8 +56,8 @@ import {
 } from "../helpers/pg-ledger";
 
 const VERSION = "0011_p8_9_holder_binding";
-/** The migration after it (P8-9 Economy): it adds a trigger 0011's self-check does not know. */
-const NEXT = ["0012_p8_9_economy", "0013_p8_9_verification_records"];
+/** The migrations after it: 0012 and 0014 add triggers that 0011's self-check does not know. */
+const NEXT = ["0012_p8_9_economy", "0013_p8_9_verification_records", "0014_p8_9_round_admission"];
 const read = (version: string) =>
   readFileSync(join(MIGRATIONS, `${version}.sql`), "utf8").replace(/\r\n/g, "\n");
 const uncommented = (sql: string) => sql.replace(/--.*$/gm, "");
@@ -879,7 +879,7 @@ describePg("Holder-Binding on PostgreSQL: who may write, grant, renew and releas
 
   it("0011's self-check passes on the real catalog and refuses every changed variant (AQ011; rolled back)", async () => {
     const [pre, , check] = blocks() as [string, string, string];
-    // As 0011 left the catalog: 0012 and 0013 extend the exact lists this check compares.
+    // As 0011 left the catalog: 0012 to 0014 extend the exact lists this check compares.
     const own = await freshDatabase({ migrate: false });
     await through(own, VERSION);
     const c = await own.pool({ max: 1 }).connect();
@@ -1041,7 +1041,7 @@ describePg("Holder-Binding upgrade 0010 → 0011 on PostgreSQL, with a held leas
       );
       expect(epochs.rows).toEqual([{ e: null }, { e: e.toString() }]);
       expect(reconcile(await p.store.snapshot()).findings).toEqual([]);
-      // The reader needs the whole inventory; 0012 and 0013 rewrite no transaction.
+      // The reader needs the whole inventory; 0012 to 0014 rewrite no transaction.
       const { applied } = await migrate(db.rolePool("migrator", { max: 1 }), MIGRATIONS);
       expect(applied).toEqual(NEXT);
       const report = await new LedgerReconciler(db.rolePool("auditor", { max: 1 })).run();

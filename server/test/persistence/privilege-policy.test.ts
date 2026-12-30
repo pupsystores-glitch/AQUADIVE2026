@@ -454,7 +454,7 @@ describe("the policy agrees with the migrations", () => {
     expect(CODE).not.toMatch(/\b(OWNER TO|SECURITY DEFINER|WITH GRANT OPTION)\b/);
   });
 
-  it("pins the last definition of all 23 functions, by body, settings and security mode", () => {
+  it("pins the last definition of all 25 functions, by body, settings and security mode", () => {
     const last = new Map<string, string>();
     for (const m of SQL.matchAll(
       /^CREATE (?:OR REPLACE )?FUNCTION (\w+)\(([^)]*)\) RETURNS (\w+)\s+LANGUAGE (\w+)(?: SET search_path = ([\w, ]+?))? AS \$\$([\s\S]*?)\$\$;/gm,
@@ -468,25 +468,27 @@ describe("the policy agrees with the migrations", () => {
           `config=${m[5] === undefined ? "-" : `search_path=${m[5]}`} ${sha}`,
       );
     }
-    expect(last.size).toBe(23);
+    expect(last.size).toBe(25);
     const created = new Set(
       [...CODE.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION (\w+)/gm)].map((m) => m[1]),
     );
-    expect(created.size).toBe(23); // the pattern above missed none
+    expect(created.size).toBe(25); // the pattern above missed none
     expect(sorted(APP.functions)).toEqual(sorted(last.values()));
   });
 
-  it("pins all 45 triggers with table, events, level, condition, function and argument", () => {
+  it("pins all 49 triggers with table, events, level, condition, function and argument", () => {
     const order = ["INSERT", "DELETE", "UPDATE", "TRUNCATE"]; // as pg_get_triggerdef prints them
     const triggers = [
       ...CODE.matchAll(
         /^CREATE (CONSTRAINT )?TRIGGER (\w+) (BEFORE|AFTER) ([A-Z ]+?) ON (\w+)\s+(DEFERRABLE INITIALLY DEFERRED\s+)?FOR EACH (ROW|STATEMENT)(?: WHEN \((.*)\))?\s+EXECUTE FUNCTION (\w+)\((?:'(\w+)')?\);/gm,
       ),
     ].map(([, constraint = "", name, when, events, table, deferred, level, condition, fn, arg]) => {
-      const printed = condition
+      const parts = condition
         ?.replaceAll("NEW.", "new.")
         .replaceAll("OLD.", "old.")
-        .replace(/'grant'$/, "'grant'::text");
+        .replace(/'\w+'/g, "$&::text")
+        .split(" AND ");
+      const printed = parts?.length === 1 ? parts[0] : parts?.map((p) => `(${p})`).join(" AND ");
       return (
         `trigger O public.${fn} ${arg ? Buffer.from(`${arg}\0`).toString("hex") : "-"} ` +
         `CREATE ${constraint}TRIGGER ${name} ${when} ` +
@@ -498,8 +500,8 @@ describe("the policy agrees with the migrations", () => {
         (printed ? ` WHEN ((${printed}))` : "")
       );
     });
-    expect(triggers).toHaveLength(45);
-    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(45);
+    expect(triggers).toHaveLength(49);
+    expect(CODE.match(/^CREATE (CONSTRAINT )?TRIGGER /gm)).toHaveLength(49);
     expect(CODE).not.toMatch(
       /\b(DROP|DISABLE|ENABLE) (TRIGGER|FUNCTION|ROW LEVEL)|\bCREATE (RULE|POLICY)\b/,
     );
@@ -630,7 +632,7 @@ describe("the policy agrees with the migrations", () => {
       APP.access
         .filter((e) => e.startsWith(`grant ${role} `))
         .map((e) => e.replace(`${role} `, ""));
-    expect(of(ROLES.app)).toHaveLength(78); // CONNECT, USAGE, 17 table, 42 column, 17 function
+    expect(of(ROLES.app)).toHaveLength(80); // CONNECT, USAGE, 17 table, 42 column, 19 function
     expect(of(ROLES.appB)).toEqual(of(ROLES.app));
     for (const r of RUNTIMES) {
       const { session, ...rest } = expectedEntries(r);

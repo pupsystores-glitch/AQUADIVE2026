@@ -12,6 +12,9 @@
 //      publishes NOTHING (the spectator receives no frame emitted after the freeze), self-fences
 //      (exit 5), and every epoch-1 write is ordered before B's acquisition.
 //
+// The independent verifier (dev/ledger-verifier-dev.cjs) runs beside both and is never frozen: without
+// it no Authority opens a round (P8-9 D-6), and B needs its evidence for epoch 2.
+//
 // What this does NOT cover (an infrastructure assumption, server README §24.2): a hypervisor pause that
 // freezes the guest's clocks together with the process. Here the OS clocks keep running.
 import { spawn, type ChildProcess } from "node:child_process";
@@ -52,33 +55,38 @@ afterAll(async () => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-function start(name: string) {
-  const proc = spawn(
-    process.execPath,
-    [
-      RUNNER,
-      "--port",
-      "0",
-      "--chain",
-      "random",
-      "--dist",
-      dist,
-      "--debug-commands",
-      "1",
-      ...TIMING,
-    ],
+const start = (name: string) =>
+  startProgram(
+    name,
+    RUNNER,
+    ["--port", "0", "--chain", "random", "--dist", dist, "--debug-commands", "1", ...TIMING],
+    { AQUADIVE_DATABASE_URL: db.roleUrl("app") },
+  );
+
+/** The independent verifier of both Authorities (P8-9 D-6). It follows every new epoch. */
+const startVerifier = () =>
+  startProgram(
+    "verifier",
+    join(SERVER, "dev", "ledger-verifier-dev.cjs"),
+    ["--dist", dist, "--stop-on-stdin-end", "1"],
     {
-      cwd: SERVER,
-      env: {
-        ...process.env,
-        NODE_ENV: "test",
-        NODE_PATH: join(SERVER, "node_modules"),
-        AQUADIVE_DATABASE_URL: db.roleUrl("app"),
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
+      AQUADIVE_AUDITOR_DATABASE_URL: db.roleUrl("auditor"),
+      AQUADIVE_VERIFIER_DATABASE_URL: db.roleUrl("verifier"),
     },
   );
+
+function startProgram(name: string, program: string, args: string[], env: Record<string, string>) {
+  const proc = spawn(process.execPath, [program, ...args], {
+    cwd: SERVER,
+    env: {
+      ...process.env,
+      NODE_ENV: "test",
+      NODE_PATH: join(SERVER, "node_modules"),
+      ...env,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
   procs.push(proc);
   const lines: Line[] = [];
   let err = "";
@@ -179,6 +187,7 @@ async function rows(sql: string, values: unknown[] = []) {
 
 describePg("OS-level suspend/resume of a real Authority harness (OD-18.10)", () => {
   it("short freeze survived; freeze past the TTL → takeover, no frame after resume, exit 5", async () => {
+    const verifier = startVerifier();
     const A = start("A");
     const readyA = await A.next((l) => l.ready, 90_000);
     expect(readyA).toMatchObject({ role: "authority", epoch: "1" });
@@ -228,5 +237,7 @@ describePg("OS-level suspend/resume of a real Authority harness (OD-18.10)", () 
     );
     B.proc.stdin!.end();
     B.proc.kill();
+    verifier.proc.stdin!.end();
+    expect(await verifier.exited).toBe(0); // it ran, unharmed, until the end
   }, 300_000);
 });

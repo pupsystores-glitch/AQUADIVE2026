@@ -197,7 +197,7 @@ describePg("P8-7 migrations", () => {
         gate.release();
       }
       // One runner applied everything; the other three found nothing left to do.
-      expect(results.map((r) => r.applied.length).sort((a, b) => a - b)).toEqual([0, 0, 0, 13]);
+      expect(results.map((r) => r.applied.length).sort((a, b) => a - b)).toEqual([0, 0, 0, 14]);
       expect(results.flatMap((r) => r.applied)).toEqual([
         "0001_p8_7_rounds_lease",
         "0002_p8_7_lease_observation",
@@ -212,6 +212,7 @@ describePg("P8-7 migrations", () => {
         "0011_p8_9_holder_binding",
         "0012_p8_9_economy",
         "0013_p8_9_verification_records",
+        "0014_p8_9_round_admission",
       ]);
       const again = await migrate(pools[0]!, MIGRATIONS);
       expect(again.applied).toEqual([]);
@@ -342,7 +343,7 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
     expect(rec.rows).toEqual([{ sha256: f.sha256 }]);
   });
 
-  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read; 0010 revokes the app's identity privileges; 0011 leaves the held lease unbound and adds the login column's grants and slot b's; 0013 adds only the verifier's lease read", async () => {
+  it("applies on top of a database migrated through 0006: lease values and grants unchanged (0007, 0008); 0009 adds only the auditor's lease read; 0010 revokes the app's identity privileges; 0011 leaves the held lease unbound and adds the login column's grants and slot b's; 0013 adds only the verifier's lease read; 0014 changes neither", async () => {
     const other = await freshDatabase({ migrate: false });
     const dir = mkdtempSync(join(tmpdir(), "aqd-0006-"));
     try {
@@ -358,6 +359,7 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
         "0011_p8_9_holder_binding",
         "0012_p8_9_economy",
         "0013_p8_9_verification_records",
+        "0014_p8_9_round_admission",
       ]);
       const stage = (version: string) =>
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
@@ -401,13 +403,15 @@ describePg("P8-9d-3 migration 0007: authority_lease epoch is a row-lock key colu
       // P8-9 Holder-Binding: 0011 on top of 0010 keeps every value of the held lease and leaves its
       // holder_login NULL (nobody's until the next acquisition).
       // P8-9 Economy: 0012 changes neither the lease nor any privilege on it. Correction B-1: 0013
-      // adds exactly the verifier's column SELECT on (game, epoch).
+      // adds exactly the verifier's column SELECT on (game, epoch). D-6: 0014 only adds guards that
+      // read and lock the lease with the privileges the slots have.
       expect((await migrate(migrator, MIGRATIONS)).applied).toEqual([
         "0009_p8_9_security_roles",
         "0010_p8_9_identity_revoke",
         "0011_p8_9_holder_binding",
         "0012_p8_9_economy",
         "0013_p8_9_verification_records",
+        "0014_p8_9_round_admission",
       ]);
       const after = await snapshot();
       expect(after.lease).toEqual(

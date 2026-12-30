@@ -139,6 +139,8 @@ export const EXPECTED_MIGRATIONS: Readonly<Record<string, string>> = Object.free
   // P8-9 Correction B-1: the verification records, aquadive_verifier and aquadive_recovery.
   "0013_p8_9_verification_records":
     "61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e",
+  // P8-9 D-6: the guards of round openings and stakes.
+  "0014_p8_9_round_admission": "4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85",
 });
 
 /** The only role a run accepts (migration 0009; roles.ts ROLES.auditor). */

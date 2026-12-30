@@ -6,7 +6,7 @@
 // lease holder's login passes the fences, so the ledger units run as aquadive_app (`asApp`).
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
 import { assertLeastPrivilege, ROLES } from "../../src/persistence/roles";
 import {
@@ -17,6 +17,7 @@ import {
   setLease,
   sqlCode,
   txCode,
+  verified,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
 import { describePg, MIGRATIONS } from "../helpers/pg";
@@ -126,6 +127,7 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     await setLease(admin, 1n);
     round = await addRound(admin, 1n);
   }, 120_000);
+  beforeEach(() => verified(admin)); // for the stakes (migration 0014)
   afterAll(async () => {
     await setLease(admin, 1n).catch(() => undefined);
     await db?.drop();
@@ -248,8 +250,9 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
         }),
       ]),
     ).toBe("23514");
-    // Only a grant's epoch may be NULL (0011's CHECK), and a new grant's may not (its trigger).
-    expect(await asApp([txSql({ ...base, epoch: undefined })])).toBe("23514");
+    // Only a grant's epoch may be NULL (0011's CHECK), and a new grant's may not (its trigger). A
+    // stake's is refused before the CHECK, as nobody's epoch (0014); a settlement's by the CHECK, below.
+    expect(await asApp([txSql({ ...base, epoch: undefined })])).toBe("AQ001");
     expect(await asApp([txSql({ ...base, amount: 0n, stake: 0n })])).toBe("23514");
     // 10^18 fits a bigint but exceeds MAX_MINOR (10^18 − 1): the CHECK, not an overflow, refuses it.
     const over = "1000000000000000000";
@@ -257,6 +260,8 @@ describePg("P8-9b migration 0006 (real PostgreSQL)", () => {
     expect(await asApp([txSql({ ...base, amount: 11n })])).toBe("23514");
     expect(await asApp([txSql({ ...base, count: 1 })])).toBe("23514");
     expect(await asApp([...stake(p, bet, 10n, round)])).toBe("ok");
+    const loss = { ...base, key: `loss:${bet}`, kind: "loss", epoch: undefined };
+    expect(await asApp([txSql(loss)])).toBe("23514");
     expect(
       await asApp([
         txSql({

@@ -11,6 +11,22 @@
 // - ended rounds' reveals are fetched from the Authority (it releases them after the round's end,
 //   P8-4b-3) and stored; the database accepts them only for ended rounds.
 //
+// Openings (P8-9 D-6; README §43). The scheduler opens a round by itself, on the previous round's end
+// tick. That opening counts for nobody until it is stored and shown here, and it is neither unless
+// `mayOpen()` says null: asked synchronously right before it is sent to the database, and again, with
+// no I/O in between, right before the snapshot that shows it is handed to the broadcaster. The
+// database applies its own rules in the same transaction (migration 0014). To be able to refuse,
+// `snapshot()` reads and stores everything a snapshot shows before it returns it.
+//
+// Refused, by either: final for this source. `onRefused` is called at once (the caller drains). The
+// broadcaster gets the state between the two rounds: the previous round's end is shown, the refused
+// round never. The round becomes `interrupted` in the database (RoundStore.refuseOpening). The
+// scheduler knows nothing of it and would play on, so it is stopped (`stop()`), but only once the
+// reveals of the rounds that did end are stored: a stop cancels a pending one. Its remaining events
+// are read and only move the chain's cursor, its halt is stored as usual.
+// An opening whose COMMIT got no answer is not a refusal: it throws, nothing is shown, and the next
+// Authority's recovery interrupts the round if it was stored.
+//
 // `gateFrames` adds the last, synchronous check right before each frame reaches a socket: a
 // listener wrapper that drops the frame unless `canPublish()` (a frame built before a pause is not
 // sent after it). It decides on the local clocks only; since OD-18.10 the development harness uses
@@ -18,8 +34,9 @@
 // queued). This module never imports the Authority (structural types only).
 
 import type { SpectateSource } from "../gateway/spectate/broadcaster";
+import { PersistenceError } from "./db";
 import type { LeaseKeeper } from "./lease";
-import type { EndedRound, RoundStore } from "./round-store";
+import type { EndedRound, RefusedOpening, RoundStore } from "./round-store";
 
 /** The Authority relay's reads this source needs (AuthorityRelay has exactly these). */
 export interface AuthorityReads extends SpectateSource {
@@ -28,6 +45,8 @@ export interface AuthorityReads extends SpectateSource {
     readonly status: string;
     readonly record: Readonly<Record<string, unknown>> | null;
   }>;
+  /** The immediate stop of the scheduler: only after a refused opening. */
+  stop(): Promise<unknown>;
 }
 
 export interface FencedSourceStats {
@@ -38,22 +57,62 @@ export interface FencedSourceStats {
   readonly pendingReveals: number;
 }
 
+/** Why, and which, round was not opened. `stored`: its opening was committed, but never shown. */
+export interface OpeningRefusal {
+  readonly chainRound: number;
+  readonly reason: string;
+  readonly stored: boolean;
+}
+
+export interface FencedSourceOptions {
+  /**
+   * Null, or a fixed word why no round may open now. Synchronous, no query. Required: there is no
+   * way to open rounds without it.
+   */
+  readonly mayOpen: () => string | null;
+  /** Called once, synchronously, before anything else is done about a refusal. */
+  readonly onRefused?: (refusal: OpeningRefusal) => void;
+}
+
+type PublicEvent = Readonly<Record<string, unknown>>;
+type Snapshot = { readonly snapshot: PublicEvent };
+/** Batches read for one snapshot; more means the source is faster than the database. */
+const MAX_READS = 16;
+
 export class FencedRoundSource implements SpectateSource {
   readonly #source: AuthorityReads;
   readonly #store: RoundStore;
   readonly #lease: LeaseKeeper;
   readonly #chainId: string;
+  readonly #o: FencedSourceOptions;
   readonly #pending: EndedRound[] = [];
+  /** Stored, not yet handed to the broadcaster. */
+  #unshown: PublicEvent[] = [];
+  /** The last event read from the source, and the last one a returned snapshot covers. */
+  #readSeq = 0;
+  #shownSeq = 0;
+  #refusal: OpeningRefusal | null = null;
+  /** After a refusal: the last state that may be shown. */
+  #between: Snapshot | null = null;
+  #stopSent = false;
   #batches = 0;
   #events = 0;
   #revealed = 0;
   #lost = 0;
 
-  constructor(source: AuthorityReads, store: RoundStore, lease: LeaseKeeper, chainId: string) {
+  constructor(
+    source: AuthorityReads,
+    store: RoundStore,
+    lease: LeaseKeeper,
+    chainId: string,
+    options: FencedSourceOptions,
+  ) {
+    if (typeof options?.mayOpen !== "function") throw new PersistenceError("no-admission-check");
     this.#source = source;
     this.#store = store;
     this.#lease = lease;
     this.#chainId = chainId;
+    this.#o = options;
   }
 
   get stats(): FencedSourceStats {
@@ -66,29 +125,141 @@ export class FencedRoundSource implements SpectateSource {
     });
   }
 
-  async snapshot(): Promise<{ readonly snapshot: Readonly<Record<string, unknown>> }> {
-    this.#lease.assertPublish();
-    const s = await this.#source.snapshot();
-    // Reveals are released some ticks after a round's end, often while no new event arrives: ask
-    // for a pending one at every poll.
-    await this.#pumpReveal();
-    this.#lease.assertPublish();
-    return s;
+  /** The refused opening, or null. Final. */
+  get refusal(): OpeningRefusal | null {
+    return this.#refusal;
   }
 
-  async events(limit?: number): Promise<{
-    readonly events: readonly Readonly<Record<string, unknown>>[];
+  async snapshot(): Promise<Snapshot> {
+    this.#lease.assertPublish();
+    if (this.#between !== null) await this.#windDown();
+    else {
+      const s = await this.#source.snapshot();
+      const lastSeq = s.snapshot.lastSeq as number;
+      for (let i = 0; i < MAX_READS && this.#between === null && this.#readSeq < lastSeq; i++) {
+        if (!(await this.#read())) break;
+      }
+      // Reveals are released some ticks after a round's end, often while no new event arrives: ask
+      // for a pending one at every poll.
+      await this.#pumpReveal();
+      const withdrawal = this.#withdrawal();
+      if (withdrawal === null) {
+        // From the check in there to the frame nothing waits for I/O, so no answer comes in between.
+        this.#lease.assertPublish();
+        this.#shownSeq = Math.max(this.#shownSeq, Math.min(lastSeq, this.#readSeq));
+        return s;
+      }
+      await withdrawal;
+    }
+    this.#lease.assertPublish();
+    this.#shownSeq = this.#between!.snapshot.lastSeq as number;
+    return this.#between!;
+  }
+
+  /** The stored events up to the last snapshot; without a snapshot, the next batch of the source. */
+  async events(limit = 256): Promise<{
+    readonly events: readonly PublicEvent[];
     readonly more: boolean;
   }> {
     this.#lease.assertPublish();
+    const shown = () => this.#unshown.filter((ev) => (ev.seq as number) <= this.#shownSeq).length;
+    if (shown() === 0 && this.#between === null) {
+      await this.#read(limit);
+      await this.#pumpReveal();
+      const withdrawal = this.#withdrawal();
+      if (withdrawal === null) this.#shownSeq = Math.max(this.#shownSeq, this.#readSeq);
+      else {
+        await withdrawal;
+        this.#shownSeq = this.#between!.snapshot.lastSeq as number;
+      }
+      this.#lease.assertPublish();
+    }
+    const events = this.#unshown.splice(0, Math.min(limit, shown()));
+    return { events, more: shown() > 0 };
+  }
+
+  /** Reads one batch and stores it. False: there was nothing to read. */
+  async #read(limit?: number): Promise<boolean> {
     const batch = await this.#source.events(limit);
-    const result = await this.#store.ingest(this.#chainId, batch.events);
+    const { events } = batch;
     this.#batches += 1;
+    if (events.length === 0) return batch.more;
+    const result = await this.#store.ingest(this.#chainId, events, { mayOpen: this.#o.mayOpen });
     this.#events += result.applied;
     this.#pending.push(...result.ended);
+    this.#readSeq = events[events.length - 1]!.seq as number;
+    this.#unshown.push(...events);
+    if (result.refused !== null) await this.#refuse(result.refused, false);
+    return true;
+  }
+
+  /**
+   * The check right before a stored opening is shown. Null: all that is stored may be shown. Otherwise
+   * an opening was refused, now or before: what to wait for.
+   */
+  #withdrawal(): Promise<void> | null {
+    if (this.#between !== null) return Promise.resolve();
+    const openings = this.#unshown.filter((ev) => ev.type === "round.betting");
+    const reason = openings.length === 0 ? null : this.#mayNotOpen();
+    if (reason === null) return null;
+    // Two unshown openings: a poll that took longer than a round. Nothing is shown any more.
+    if (openings.length > 1) throw new PersistenceError("openings-behind");
+    const { round, seq } = openings[0] as { round: number; seq: number };
+    return this.#refuse({ chainRound: round, seq, reason }, true);
+  }
+
+  #mayNotOpen(): string | null {
+    try {
+      return this.#o.mayOpen();
+    } catch {
+      return "check-failed";
+    }
+  }
+
+  async #refuse({ chainRound, seq, reason }: RefusedOpening, stored: boolean): Promise<void> {
+    const opening = this.#unshown.find((ev) => ev.seq === seq)!;
+    const rest = this.#unshown.filter((ev) => (ev.seq as number) >= seq);
+    this.#unshown = this.#unshown.filter((ev) => (ev.seq as number) < seq);
+    this.#refusal = Object.freeze({ chainRound, reason, stored });
+    this.#between = Object.freeze({
+      snapshot: Object.freeze({
+        schema: "aquadive.scheduler.snapshot",
+        version: 1,
+        state: "running",
+        tick: opening.tick,
+        lastSeq: seq - 1,
+        lastRound: chainRound - 1,
+        round: null,
+        halting: null,
+        halted: null,
+      }),
+    });
+    try {
+      this.#o.onRefused?.(this.#refusal);
+    } catch {
+      // a failing listener must not leave the round open
+    }
+    await this.#store.refuseOpening(this.#chainId, chainRound, reason);
+    if (!stored) await this.#pass(rest);
+  }
+
+  /** Records that events of the refused round, and the scheduler's end, went by. */
+  async #pass(events: readonly PublicEvent[]): Promise<void> {
+    const withheldFrom = this.#refusal!.chainRound;
+    const result = await this.#store.ingest(this.#chainId, events, { withheldFrom });
+    this.#events += result.applied;
+  }
+
+  /** One step after a refusal: the reveals still due, then the scheduler's stop and its halt. */
+  async #windDown(): Promise<void> {
     await this.#pumpReveal();
-    this.#lease.assertPublish();
-    return batch;
+    if (this.#pending.length === 0 && !this.#stopSent) {
+      this.#stopSent = true;
+      await this.#source.stop();
+    }
+    const { events } = await this.#source.events();
+    this.#batches += 1;
+    if (events.length > 0) await this.#pass(events);
   }
 
   /** At most one reveal lookup per batch (the oldest pending round). */

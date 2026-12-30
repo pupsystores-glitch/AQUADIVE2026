@@ -61,6 +61,7 @@ import {
   ledgerDatabase,
   setLease,
   TEST_CURRENCY,
+  verified,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
 
@@ -266,8 +267,20 @@ async function bulkBets(
   ]);
 }
 
-/** A fresh ledger with AQC and XTS activity: settled bets, one open, a replenishment. */
-async function fixture() {
+/**
+ * Takes the fixture's evidence away again (helpers/pg-ledger.ts verified, needed by its stakes): the
+ * tests of the records begin with none.
+ */
+const forget = (db: LedgerTestDatabase) =>
+  alter(db, [
+    `TRUNCATE verification_runs, verification_results, verification_clearances RESTART IDENTITY`,
+  ]);
+
+/**
+ * A fresh ledger with AQC and XTS activity: settled bets, one open, a replenishment. No verification is
+ * on record, so no further stake is possible, unless `staking`.
+ */
+async function fixture(staking = false) {
   const db = await ledgerDatabase();
   await setLease(db.admin, 1n);
   const round = await addRound(db.admin, 1n);
@@ -306,6 +319,7 @@ async function fixture() {
       payoutMinor: 90n,
     }),
   );
+  if (!staking) await forget(db);
   const reader = db.rolePool("auditor", { max: 1 });
   const verifier = (options: VerifierOptions = {}) => new LedgerVerifier(reader, options);
   return { db, round, players, app, wallet, own, stake, poor, open, reader, verifier };
@@ -373,7 +387,7 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
   });
 
   it("writers at work: every incremental check is consistent, and ends where a full one does", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     try {
       let state = (await verify(f.verifier())).state!;
       const { transactions } = state;
@@ -466,7 +480,7 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
 
 describeAltered("altered ledgers (superuser, triggers off, a database of their own)", () => {
   it("24 hours to the microsecond, in one part and across two", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     try {
       // A second replenishment, written as the store would, but at a chosen time.
       ok(await f.wallet.settleLoss({ ...f.own(f.poor), betId: await f.stake(f.poor, 50_000n) }));
@@ -1390,7 +1404,9 @@ describePg("the verifier's schedule and the Authority's signal on PostgreSQL (B-
 
   it("more open stakes than the limit: on record as incomplete, no round; below it again: allowed (S-2 D3)", async () => {
     const { c, options } = clock();
+    await verified(f.db.admin);
     const second = await f.stake(f.players[3]!, 5n); // with the fixture's own: two
+    await forget(f.db);
     const { monitor } = start(1n, options, { maxOpenStakes: 1 });
     await monitor.start();
     const { admission, reason } = signal(1n);

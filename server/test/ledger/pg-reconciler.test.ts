@@ -33,6 +33,7 @@ import {
   TEST_CURRENCY,
   ledgerDatabase,
   setLease,
+  verified,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
 import { describePg, PG_URL, sleep } from "../helpers/pg";
@@ -382,6 +383,7 @@ describePg("P8-9c-1 LedgerReconciler (real PostgreSQL, R-A: aquadive_auditor, RE
   it("writes committed between pages are invisible to the run (one snapshot), visible to the next", async () => {
     const before = await counts(admin);
     const [p] = await addPlayers(admin, 1);
+    await verified(admin); // for the stake below (migration 0014)
     let wrote = false;
     const r = await reconcileWith(reader, {
       limits: { pageSize: 7 },

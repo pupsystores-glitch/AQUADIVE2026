@@ -8,7 +8,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { AQC, INITIAL_GRANT_MINOR, REPLENISHMENT_MINOR } from "../../src/ledger/economy";
 import { digestOf, grantKey, replenishKey } from "../../src/ledger/keys";
 import { reconcile } from "../../src/ledger/reconcile";
@@ -34,18 +34,19 @@ import {
   takeLease,
   TEST_CURRENCY,
   txCode,
+  verified,
 } from "../helpers/pg-ledger";
 
 const VERSION = "0012_p8_9_economy";
 const REFUSED = "AQ043";
 const HOUR = 3_600_000n;
 
-/** Applies, as aquadive_migrator, the migrations before 0012. */
-async function before0012(db: TestDatabase): Promise<void> {
+/** Applies, as aquadive_migrator, the migrations before 0012, or up to it. */
+async function before0012(db: TestDatabase, itself = false): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "aqd-eco-"));
   try {
     for (const { version } of readMigrations(MIGRATIONS)) {
-      if (version < VERSION)
+      if (version < VERSION || (itself && version === VERSION))
         copyFileSync(join(MIGRATIONS, `${version}.sql`), join(dir, `${version}.sql`));
     }
     await migrate(db.rolePool("migrator", { max: 1 }), dir);
@@ -168,10 +169,11 @@ describePg("the AquaCoin economy on PostgreSQL (migration 0012)", () => {
     admin = db.admin;
     free.push(...(await addPlayers(admin, 60)));
     epoch = await takeLease(admin, "economy-test");
-    round = await addRound(admin, epoch);
+    round = await addRound(admin, epoch); // with the evidence every stake needs (0014)
     store = new PgLedgerStore(db.rolePool("app", { max: 8 }));
     wallet = new AquaCoinWallet(store);
   }, 60_000);
+  beforeEach(() => verified(admin)); // it counts for 180 seconds
   afterAll(async () => {
     await db?.drop();
   });
@@ -431,6 +433,10 @@ describePg("the AquaCoin economy on PostgreSQL (migration 0012)", () => {
   it("the self-check refuses every changed variant (AQ011; rolled back)", async () => {
     const text = readFileSync(join(MIGRATIONS, `${VERSION}.sql`), "utf8").replace(/\r\n/g, "\n");
     const check = text.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm)!.at(-1)!;
+    // As 0012 left the catalog: 0014 adds two triggers to the table whose triggers it counts.
+    const own = await freshDatabase({ migrate: false });
+    await before0012(own, true);
+    const root = own.pool({ max: 1 });
     const T = "ledger_transactions";
     const rules = `${T}_grant_rules`;
     for (const [ddl, want] of [
@@ -451,7 +457,7 @@ describePg("the AquaCoin economy on PostgreSQL (migration 0012)", () => {
       [`ALTER TABLE ${T} ADD CHECK (idempotency_key <> 'x')`, "AQ011"],
       ["DROP INDEX audit_log_action_idx", "42P01"], // the ::regclass itself fails
     ] as const) {
-      const c = await admin.connect();
+      const c = await root.connect();
       try {
         await c.query("BEGIN");
         await c.query(ddl);
@@ -465,7 +471,8 @@ describePg("the AquaCoin economy on PostgreSQL (migration 0012)", () => {
         c.release();
       }
     }
-  });
+    await own.drop();
+  }, 60_000);
 
   // Last: over everything the tests above committed.
   it("both reconciliations find the whole ledger consistent", async () => {
@@ -523,7 +530,11 @@ describePg("Economy upgrade 0011 → 0012 on PostgreSQL", () => {
              (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.code) FROM ledger_currencies c) AS c`)
         ).rows[0] as object;
       const before = await all();
-      expect(await upgrade(db)).toEqual([VERSION, "0013_p8_9_verification_records"]);
+      expect(await upgrade(db)).toEqual([
+        VERSION,
+        "0013_p8_9_verification_records",
+        "0014_p8_9_round_admission",
+      ]);
       expect(await all()).toEqual(before);
 
       const store = new PgLedgerStore(db.rolePool("app", { max: 2 }));

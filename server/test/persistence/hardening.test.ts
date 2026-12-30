@@ -36,7 +36,13 @@ import {
   sleep,
   type TestDatabase,
 } from "../helpers/pg";
-import { addPlayers, TEST_CURRENCY, ledgerDatabase, takeLease } from "../helpers/pg-ledger";
+import {
+  addPlayers,
+  TEST_CURRENCY,
+  ledgerDatabase,
+  takeLease,
+  verified,
+} from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -850,6 +856,7 @@ describePg(
       const pool = db.rolePool("app", { max: 2 });
       const k = keeper(db, name);
       expect(await k.tryAcquire()).toBe(true);
+      await verified(db.pool({ max: 1 })); // round 1 opens (migration 0014)
       const store = new RoundStore(k);
       const chainId = hex();
       await store.registerChain({ chainId, chainLength: 100, fv: 1 });

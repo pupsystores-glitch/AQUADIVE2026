@@ -8,7 +8,7 @@ import { afterAll, expect, it } from "vitest";
 import { LeaseKeeper, type LeaseOptions } from "../../src/persistence/lease";
 import { RoundStore } from "../../src/persistence/round-store";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
-import { auditedAcquire, takeLease } from "../helpers/pg-ledger";
+import { auditedAcquire, takeLease, verified } from "../helpers/pg-ledger";
 
 const FAST = { ttlMs: 3_000, renewEveryMs: 500, fenceAfterMs: 2_000 } as const;
 const hex = () => randomBytes(32).toString("hex");
@@ -32,7 +32,9 @@ async function setup(holder: string, singleTrip: boolean, extra: Partial<LeaseOp
   });
   keepers.push(k);
   expect(await k.tryAcquire()).toBe(true);
-  return { db, k, store: new RoundStore(k, { singleTrip }), probe: db.pool({ max: 1 }) };
+  const probe = db.pool({ max: 1 });
+  await verified(probe); // openings need it (migration 0014)
+  return { db, k, store: new RoundStore(k, { singleTrip }), probe };
 }
 
 /** Every event type the store knows: a floor round, a crash round, a cut round, the halt. */
@@ -120,7 +122,9 @@ describePg("P8-7 one-round-trip ingest (real PostgreSQL)", () => {
       });
     }
     const [one, multi] = out;
-    expect(one!.oneTrips).toBe(batches.length - 1); // all but the first (cursor unknown)
+    // Every transaction but the first (cursor unknown). An opening stands alone (P8-9 D-6): the third
+    // and the eighth batch take two transactions, the fifth takes three.
+    expect(one!.oneTrips).toBe(batches.length + 4 - 1);
     expect(one!.fallbacks).toBe(0);
     expect(multi!.oneTrips).toBe(0);
     expect(one!.results).toEqual(multi!.results);
@@ -143,7 +147,10 @@ describePg("P8-7 one-round-trip ingest (real PostgreSQL)", () => {
     await store.registerChain({ chainId, chainLength: 100, fv: 1 });
     await store.ingest(chainId, events.slice(0, 3));
     await store.ingest(chainId, events.slice(3, 5));
-    expect(await store.ingest(chainId, events.slice(0, 5))).toEqual({ applied: 0, ended: [] });
+    expect(await store.ingest(chainId, events.slice(0, 5))).toEqual({
+      ...{ applied: 0, ended: [] },
+      refused: null,
+    });
     // A second writer of the same authority advances the chain: this store's cursor goes stale.
     const other = new RoundStore(k);
     expect((await other.ingest(chainId, events.slice(0, 7))).applied).toBe(2);

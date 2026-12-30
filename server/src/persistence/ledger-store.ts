@@ -17,7 +17,9 @@
 //   3  every kind, grants included: the P8-7 lease check   G-2: … epoch … FOR KEY SHARE (0 rows:
 //                                                 fenced). The epoch is the plan's, never a read one
 //   4  INSERT the transaction (fence triggers: epoch, expiry and the holder's login, migration
-//      0011; AQ001 → fenced), its legs, the projection
+//      0011; AQ001 → fenced), its legs, the projection. A stake also needs `mayStake`, asked right
+//      before it, and passes the guards of migration 0014: valid ledger verification, and its round
+//      in `betting` (AQ071 → StakeRefusedError). No other kind does
 //   COMMIT — sent alone, and only if ≥ 1 append succeeded, nothing was fenced and no statement
 //   failed; otherwise ROLLBACK (a refused, replayed or fenced unit leaves nothing, not even an
 //   empty account: G-4; migration 0006 refuses one at COMMIT too).
@@ -38,7 +40,7 @@
 // D3). On ONE account a unique violation is a defect; it is never reported as a replay.
 //
 // Lock order (G-3), the same in every unit: player account row FOR UPDATE → lease row FOR KEY SHARE
-// (then the inserts: unique keys and foreign-key KEY SHARE locks). A unit holds one player account
+// → for a stake, its round FOR NO KEY UPDATE (then the inserts: unique keys and foreign-key KEY SHARE locks). A unit holds one player account
 // at most. Taking the lease first and an account second (LeaseKeeper.fenced() around a ledger unit)
 // would invert it: P8-10 must not do that.
 //
@@ -156,6 +158,28 @@ export function subjectOfKey(key: string): string | null {
   const bet = BET_KEY.exec(key);
   if (bet !== null) return isLedgerId(bet[1]) ? `bet:${bet[1]}` : null;
   return null;
+}
+
+/**
+ * A stake the database or the caller's own evidence does not admit (P8-9 D-6). Nothing was applied, and
+ * the same command may be sent again. Unlike other `rejected` failures it is no defect: betting closed,
+ * or new bets are stopped. Accepted stakes and their settlement are not concerned.
+ */
+export class StakeRefusedError extends LedgerStoreError {
+  /** `database`: AQ071. `admission`: `mayStake` did not answer true. */
+  constructor(readonly by: "database" | "admission") {
+    super("rejected", `stake refused (${by})`);
+  }
+}
+
+export interface PgLedgerStoreOptions {
+  /**
+   * Asked synchronously right before a new stake is sent (never for a replay or a settlement): anything
+   * but `true`, or a throw, refuses it. It must not query. Whoever wires this store (P8-10) must give
+   * it the Authority's own evidence, which the database cannot see; the database applies its own rules
+   * (migration 0014) in any case.
+   */
+  readonly mayStake?: () => boolean;
 }
 
 /** How a failed statement inside a unit (before COMMIT) is reported. Nothing was applied. */
@@ -445,6 +469,7 @@ class PgUnit {
 
     let seq: bigint;
     if (this.closed) throw defect("ledger unit ended");
+    if (plan.kind === "stake" && !this.store.mayStake()) throw new StakeRefusedError("admission");
     try {
       const r = await this.client.query(
         `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency, bet_id,
@@ -475,6 +500,7 @@ class PgUnit {
         this.poisoned = true;
         return STALE;
       }
+      if (sqlState(error) === "AQ071") throw new StakeRefusedError("database");
       throw statementFailure(error, "transaction");
     }
 
@@ -570,7 +596,21 @@ export class PgLedgerStore implements LedgerStore, EconomyStore {
   /** Per currency: its house, escrow and issuance account ids (immutable rows). */
   readonly systemAccounts = new Map<string, SystemAccounts>();
 
-  constructor(private readonly pool: LedgerPool) {}
+  constructor(
+    private readonly pool: LedgerPool,
+    private readonly options: PgLedgerStoreOptions = {},
+  ) {}
+
+  /** Whether the caller's own evidence admits a new stake now. */
+  mayStake(): boolean {
+    const { mayStake } = this.options;
+    if (mayStake === undefined) return true;
+    try {
+      return mayStake() === true;
+    } catch {
+      return false;
+    }
+  }
 
   async transact<T>(work: (scope: EconomyScope) => Promise<T>): Promise<T> {
     let client: LedgerClient;

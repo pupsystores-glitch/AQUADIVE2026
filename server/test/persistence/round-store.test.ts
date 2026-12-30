@@ -16,7 +16,7 @@ import { latestRounds } from "../../src/persistence/history";
 import { LeaseKeeper, type LeaseOptions } from "../../src/persistence/lease";
 import { RoundStore } from "../../src/persistence/round-store";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
-import { releaseLease } from "../helpers/pg-ledger";
+import { releaseLease, verified } from "../helpers/pg-ledger";
 
 // Ratios as the defaults; a 1.5 s stall tolerance (fence − renew) survives the full parallel suite
 // on this machine (600 ms did not: a loaded acquisition then self-fences, correctly but uselessly).
@@ -103,6 +103,7 @@ describePg("P8-7 round store (real PostgreSQL)", () => {
   it("persists public events exactly once; refuses gaps and impossible transitions", async () => {
     const a = keeper("store-a");
     expect(await a.tryAcquire()).toBe(true);
+    await verified(probe);
     const store = new RoundStore(a);
     const chainId = hex();
     await store.registerChain({ chainId, chainLength: 100, fv: 1 });
@@ -156,6 +157,7 @@ describePg("P8-7 round store (real PostgreSQL)", () => {
   it("reveals: refused before the end, refused with a wrong link, stored once after the end", async () => {
     const a = keeper("reveal-a");
     expect(await a.tryAcquire()).toBe(true);
+    await verified(probe);
     const store = new RoundStore(a);
     const chainId = hex();
     await store.registerChain({ chainId, chainLength: 100, fv: 1 });
@@ -206,6 +208,7 @@ describePg("P8-7 round store (real PostgreSQL)", () => {
   it("restart recovery: in-flight rounds become interrupted, missing reveals lost, nothing fabricated", async () => {
     const a = keeper("rec-a", { now: frozen });
     expect(await a.tryAcquire()).toBe(true);
+    await verified(probe);
     const storeA = new RoundStore(a);
     const chainId = hex();
     await storeA.registerChain({ chainId, chainLength: 100, fv: 1 });
@@ -309,6 +312,9 @@ function fakeRelay(
       cursor += out.length;
       return { events: out, more: cursor < visible };
     },
+    async stop() {
+      throw new Error("stop: only after a refused opening");
+    },
     async reveal(round: number) {
       if (round !== 1) return { round, status: "not-ended", record: null };
       return {
@@ -337,13 +343,14 @@ describePg("P8-7 fenced publishing (real PostgreSQL + the unchanged M1 broadcast
   it("persists before publishing, stores the reveal after the end, and goes silent on lease loss", async () => {
     const a = keeper("pub-a", { now: frozen });
     expect(await a.tryAcquire()).toBe(true);
+    await verified(probe);
     const store = new RoundStore(a);
     const chainId = hex();
     await store.registerChain({ chainId, chainLength: 100, fv: 1 });
     const ids = { r1: hex(), r2: hex() };
     const seed = hex();
     const relay = fakeRelay(chainId, ids, seed);
-    const source = new FencedRoundSource(relay, store, a, chainId);
+    const source = new FencedRoundSource(relay, store, a, chainId, { mayOpen: () => null });
     let failure: string | null = null;
     const broadcaster = new SpectateBroadcaster(source, { onFailure: (w) => (failure = w) });
     const frames: string[] = [];

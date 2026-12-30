@@ -41,6 +41,7 @@ import {
   ledgerDatabase,
   setLease,
   TEST_CURRENCY,
+  verifiedIn,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
 
@@ -164,6 +165,9 @@ const stake = (f: Fixture, more: Partial<Tx> = {}): Tx => {
   const own = { kind: "stake" as const, player: f.rich, bet: BET, round: f.round };
   return { ...own, amount, stake: amount, ...more };
 };
+/** The loss of the open bet: the fences refuse it, the stake guards of 0014 do not concern it. */
+const settlement = (f: Fixture, more: Partial<Tx> = {}): Tx =>
+  stake(f, { kind: "loss", bet: f.openBet, amount: 100n, ...more });
 const replenish = (player: string, amount = 50_000n): Tx => ({
   ...{ kind: "grant", player, amount, currency: AQC, key: replenishKey(player, REQUEST) },
 });
@@ -178,13 +182,34 @@ const reveal = (round: bigint, link: string) =>
       write_epoch)
    SELECT round_number, chain_id, chain_index, '${SEED}', '${link}', '${SEED}', '{}', 1
      FROM rounds WHERE round_number = ${round}`;
-const verificationRun = (kind: string, epoch = 1) =>
+const verificationRun = (kind: string, epoch = 1, instance: string = randomUUID()) =>
   `INSERT INTO verification_runs (instance, kind, authority_epoch)
-   VALUES ('${randomUUID()}', '${kind}', ${epoch})`;
+   VALUES ('${instance}', '${kind}', ${epoch})`;
 const LAST_RUN = "(SELECT max(id) FROM verification_runs)";
 const consistentResult = (position: number) =>
   `INSERT INTO verification_results (run_id, outcome, ledger_position, transactions, chain)
    VALUES (${LAST_RUN}, 'consistent', ${position}, 10, '${"a".repeat(64)}')`;
+
+const DISCREPANCY = `INSERT INTO verification_results (run_id, outcome, fingerprint, findings)
+   VALUES (${LAST_RUN}, 'discrepancy', '${"b".repeat(64)}',
+           '[{"code": "key-mismatch", "count": "1", "currency": null, "samples": []}]')`;
+/** For a probe that needs more than one login: the rest of it runs as this one. */
+const from = (login: RoleKey) => `SET LOCAL SESSION AUTHORIZATION '${ROLES[login]}'`;
+/** Another verifier has begun: the evidence is no longer of one instance. */
+const OTHER_VERIFIER = [from("verifier"), verificationRun("full"), from("app")];
+/** A found discrepancy that nobody cleared, and valid evidence after it. */
+const UNCLEARED = [
+  ...[from("verifier"), verificationRun("full"), DISCREPANCY],
+  ...[verificationRun("full", 1, REQUEST), consistentResult(10)],
+  ...[verificationRun("incremental", 1, REQUEST), consistentResult(10), from("app")],
+];
+const NEXT_ROUND = "cd".repeat(32);
+const nextRound = (f: Fixture, state: string) =>
+  `INSERT INTO rounds (round_id, chain_id, chain_round, chain_index, authority_epoch, write_epoch, state,
+                       admitted_tick)
+   SELECT '${NEXT_ROUND}', chain_id, chain_round + 1, chain_index + 1, 1, 1, '${state}', 0
+     FROM rounds WHERE round_number = ${f.round}`;
+const OPEN_NEXT = `UPDATE rounds SET state = 'betting' WHERE round_id = '${NEXT_ROUND}'`;
 
 // ── The inventory ───────────────────────────────────────────────────────────────────────────────
 
@@ -563,35 +588,38 @@ const MUTANTS: readonly Mutant[] = [
       "constraint-integrity",
     ),
     as: "app",
-    probe: (f) => post(stake(f, { epoch: null })),
+    probe: (f) => post(settlement(f, { epoch: null })),
     ...{ baseline: "23514", mutant: "ok", reconcile: ["invalid-field"] },
   },
   {
     id: "fence-trigger",
     ...without("ledger_transactions_fence", "ledger_transactions"),
     as: "app",
-    probe: (f) => post(stake(f, { epoch: 2n })),
+    probe: (f) => post(settlement(f, { epoch: 2n })),
     ...{ baseline: "AQ001", mutant: "ok" },
   },
   {
     id: "fence-epoch",
     ...body("fence_epoch", "l.epoch = claimed", "true"),
     as: "app",
-    probe: (f) => post(stake(f, { epoch: 2n })),
+    probe: (f) => post(settlement(f, { epoch: 2n })),
     ...{ baseline: "AQ001", mutant: "ok" },
   },
   {
     id: "fence-expiry",
     ...body("fence_epoch", "l.expires_at > now()", "true"),
     as: "app",
-    probe: (f) => [lease(`${RENEW}, expires_at = now() - interval '1 second'`), ...post(stake(f))],
+    probe: (f) => [
+      lease(`${RENEW}, expires_at = now() - interval '1 second'`),
+      ...post(settlement(f)),
+    ],
     ...{ baseline: "AQ001", mutant: "ok" },
   },
   {
     id: "fence-login",
     ...body("fence_epoch", "l.holder_login = session_user::text", "true"),
     as: "appB",
-    probe: (f) => post(stake(f)),
+    probe: (f) => post(settlement(f)),
     ...{ baseline: "AQ001", mutant: "ok" },
   },
   {
@@ -766,6 +794,64 @@ const MUTANTS: readonly Mutant[] = [
     ],
     ...{ baseline: "AQ001", mutant: "ok" },
   },
+  // The admission of rounds and stakes (migration 0014).
+  {
+    id: "round-begins-admitted",
+    ...without("rounds_insert_guard", "rounds"),
+    as: "app",
+    probe: (f) => [nextRound(f, "betting")],
+    ...{ baseline: "AQ070", mutant: "ok" },
+  },
+  {
+    id: "round-opening-trigger",
+    ...without("rounds_opening_guard", "rounds"),
+    probe: (f) => [...OTHER_VERIFIER, nextRound(f, "admitted"), OPEN_NEXT],
+    ...{ baseline: "AQ070", mutant: "ok" },
+  },
+  {
+    id: "stake-admission-trigger",
+    ...without("ledger_transactions_stake_admission", "ledger_transactions"),
+    probe: (f) => [...OTHER_VERIFIER, ...post(stake(f))],
+    ...{ baseline: "AQ071", mutant: "ok" },
+  },
+  {
+    id: "admission-needs-evidence",
+    ...body("round_admission_guard", "IF valid IS NOT TRUE THEN", "IF false THEN"),
+    probe: (f) => [...OTHER_VERIFIER, nextRound(f, "admitted"), OPEN_NEXT, ...post(stake(f))],
+    ...{ baseline: "AQ070", mutant: "ok" },
+  },
+  {
+    id: "admission-uncleared-discrepancy",
+    ...body("round_admission_guard", "x.outcome = 'discrepancy'", "false"),
+    probe: (f) => [...UNCLEARED, ...post(stake(f))],
+    ...{ baseline: "AQ071", mutant: "ok" },
+  },
+  {
+    // The fence compares with now(), the start of the transaction, and lets this one pass.
+    id: "admission-expiry-by-the-clock",
+    ...body("round_admission_guard", "(expiry > clock_timestamp()) IS NOT TRUE", "false"),
+    as: "app",
+    probe: (f) => [
+      lease(`${RENEW}, expires_at = clock_timestamp() + interval '100 milliseconds'`),
+      "SELECT pg_sleep(0.2)",
+      ...post(stake(f)),
+    ],
+    ...{ baseline: "AQ001", mutant: "ok" },
+  },
+  {
+    id: "stake-round-trigger",
+    ...without("ledger_transactions_stake_round", "ledger_transactions"),
+    as: "app",
+    probe: (f) => post(stake(f, { round: f.ended })),
+    ...{ baseline: "AQ071", mutant: "ok" },
+  },
+  {
+    id: "stake-needs-a-betting-round",
+    ...body("stake_round_guard", "r.state = 'betting'", "true"),
+    as: "app",
+    probe: (f) => post(stake(f, { round: f.ended })),
+    ...{ baseline: "AQ071", mutant: "ok" },
+  },
   {
     id: "reveal-matches-its-link",
     ...body(
@@ -847,8 +933,8 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "clearance-guard",
     ...without("verification_clearances_guard", "verification_clearances"),
-    as: "recovery",
     probe: () => [
+      ...[from("verifier"), verificationRun("full"), DISCREPANCY, from("recovery")],
       `INSERT INTO verification_clearances (result_id, fingerprint, clean_run_id, approval)
        SELECT id, fingerprint, (SELECT min(id) FROM verification_runs), 'mutant-probe'
          FROM verification_results WHERE outcome = 'discrepancy'`,
@@ -990,7 +1076,7 @@ describe("the mutation inventory without a database", () => {
       }),
     );
     const pinned = POLICY.functions.map((e) => /^function public\.(\w+)\(/.exec(e)![1]!);
-    expect(pinned).toHaveLength(23);
+    expect(pinned).toHaveLength(25);
     expect(pinned.filter((fn) => !covered.has(fn)).sort()).toEqual(
       Object.keys(EXEMPT_FUNCTIONS).sort(),
     );
@@ -1073,7 +1159,7 @@ describeMutation("database mutations on PostgreSQL", () => {
       if (m.as !== undefined) await become(tx, m.as);
       for (const s of m.probe(f)) await tx.query(s);
       await tx.query("SET CONSTRAINTS ALL IMMEDIATE");
-      if (m.as !== undefined) await tx.query("SET LOCAL SESSION AUTHORIZATION DEFAULT");
+      await tx.query("SET LOCAL SESSION AUTHORIZATION DEFAULT");
       return "ok";
     } catch (error) {
       return sqlState(error) ?? "no-sqlstate";
@@ -1216,12 +1302,6 @@ describeMutation("database mutations on PostgreSQL", () => {
     const verifier = db.rolePool("verifier", { max: 1 });
     await verifier.query(verificationRun("full"));
     await verifier.query(consistentResult(10));
-    await verifier.query(verificationRun("full"));
-    await verifier.query(
-      `INSERT INTO verification_results (run_id, outcome, fingerprint, findings)
-       VALUES (${LAST_RUN}, 'discrepancy', '${"b".repeat(64)}',
-               '[{"code": "key-mismatch", "count": "1", "currency": null, "samples": []}]')`,
-    );
 
     f = {
       ...{ round, ended, rich, openBet, lostBet, other },
@@ -1255,8 +1335,13 @@ describeMutation("database mutations on PostgreSQL", () => {
     for (const m of MUTANTS) {
       let seen: { baseline: string; mutant: string; policy: string[]; reconcile: string[] };
       try {
-        const baseline = await rolledBack((tx) => attempt(tx, m));
+        // Its own evidence each time (migration 0014): the fixture's counts for 180 seconds.
+        const baseline = await rolledBack(async (tx) => {
+          await verifiedIn(tx);
+          return attempt(tx, m);
+        });
         const [mutant, codes] = await rolledBack(async (tx) => {
+          await verifiedIn(tx);
           await apply(tx, m.change);
           const code = await attempt(tx, m);
           return [code, code === "ok" ? await findings(tx) : []] as const;

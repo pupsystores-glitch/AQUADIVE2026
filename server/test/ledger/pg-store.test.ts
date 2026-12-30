@@ -23,6 +23,7 @@ import {
   ledgerDatabase,
   setLease,
   sqlCode,
+  verified,
   type CommitProxy,
   type LedgerTestDatabase,
 } from "../helpers/pg-ledger";
@@ -143,6 +144,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
   }, 120_000);
   afterEach(async () => {
     await setLease(admin, 1n);
+    await verified(admin); // for the stakes of the next test: it counts for 180 seconds
     const report = reconcile(await store.snapshot());
     expect(report.findings).toEqual([]);
   }, 30_000);
@@ -682,7 +684,7 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         const ownWallet = new InternalLedgerWallet(ownStore);
         const [p, q] = await addPlayers(mine.admin, 2);
         await setLease(mine.admin, 1n);
-        const ownRound = await addRound(mine.admin, 1n);
+        let ownRound = await addRound(mine.admin, 1n);
         const ownStake = (betId: string, authorityEpoch: bigint) =>
           ownWallet.reserveStake({
             betId,
@@ -706,6 +708,10 @@ describePg("P8-9b PgLedgerStore (real PostgreSQL)", () => {
         expect(await ownStake(b, 2n)).toEqual({ status: "stale-epoch" });
         await setLease(mine.admin, 2n);
         expect(await ownStake(b, 1n)).toEqual({ status: "stale-epoch" });
+        // Migration 0014: a round takes stakes only in the epoch that admitted it.
+        await verified(mine.admin);
+        expect(await ownStake(b, 2n)).toEqual(REFUSED);
+        ownRound = await addRound(mine.admin, 2n);
         expect((await ownStake(b, 2n)).status).toBe("ok");
         await setLease(mine.admin, 2n, true);
         expect(await ownWallet.settleLoss({ ...own(b, p!), authorityEpoch: 2n })).toEqual({

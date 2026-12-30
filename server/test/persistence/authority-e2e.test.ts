@@ -165,6 +165,33 @@ function startProgram(
   };
 }
 
+/**
+ * The independent verifier for the Authorities on `own` (P8-9 D-6: without one, none opens a round). It
+ * follows every new epoch.
+ */
+const startVerifier = (name: string, own: TestDatabase) =>
+  startProgram(
+    name,
+    join(SERVER, "dev", "ledger-verifier-dev.cjs"),
+    ["--dist", dist, "--stop-on-stdin-end", "1"],
+    {
+      AQUADIVE_AUDITOR_DATABASE_URL: own.roleUrl("auditor"),
+      AQUADIVE_VERIFIER_DATABASE_URL: own.roleUrl("verifier"),
+    },
+  );
+
+/**
+ * `h` ready to open rounds, with a verifier that runs only until then: its evidence holds for 180
+ * seconds, and the test may then change the database without a second program reacting to it.
+ */
+async function readyWith(h: Harness, own: TestDatabase, ms = 90_000): Promise<Line> {
+  const verifier = startVerifier("verifier", own);
+  const ready = await h.next((l) => l.ready, ms);
+  verifier.proc.stdin!.end();
+  expect(await verifier.exited).toBe(0);
+  return ready;
+}
+
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -192,6 +219,7 @@ describePg(
         args: ["--slot", "b"],
         env: { AQUADIVE_DATABASE_URL: db.roleUrl("appB") },
       };
+      startVerifier("verifier", db); // for all four, whose epochs it follows
       const A = start("A", "vectors-A");
       const readyA = await A.next((l) => l.ready, 90_000);
       expect(readyA).toMatchObject({ role: "authority", epoch: "1", recovery: { interrupted: 0 } });
@@ -489,7 +517,7 @@ describePg("P8-9 O-6: privilege drift under a running Authority (its own databas
 
   it("stop: the holder ends at once without release, the standby refuses too; a restart is refused until the grant is gone, then takes over", async () => {
     const holder = start("stop-a", "random", a());
-    const ready = await holder.next((l) => l.ready, 90_000);
+    const ready = await readyWith(holder, own);
     const standby = start("stop-b", "random", b());
     const { holder: standbyId } = await standby.next((l) => l.standby);
     await openRound(ready.chainId);
@@ -524,7 +552,7 @@ describePg("P8-9 O-6: privilege drift under a running Authority (its own databas
       await admin.query("ALTER TABLE rounds ENABLE TRIGGER rounds_fence");
     }
     const next = start("stop-next", "random", b());
-    const taken = await next.next((l) => l.ready, 90_000); // through the check after acquisition
+    const taken = await readyWith(next, own); // through the check after acquisition
 
     // Who owned the lease since, from the audit log. The standby may legitimately have taken the
     // expired lease before its own next check found the drift; its check after the acquisition then
@@ -581,7 +609,7 @@ describePg("P8-9 O-6: privilege drift under a running Authority (its own databas
 
   it("drain: the open round completes and is revealed, the lease is released, exit 8", async () => {
     const holder = start("drain-a", "random", a());
-    const ready = await holder.next((l) => l.ready, 90_000);
+    const ready = await readyWith(holder, own);
     await openRound(ready.chainId);
     await admin.query("GRANT SELECT ON players TO aquadive_reader");
     try {
@@ -599,7 +627,7 @@ describePg("P8-9 O-6: privilege drift under a running Authority (its own databas
 
   it("O-6 FIX1: stop drift that appears during a drain is never followed by a release", async () => {
     const holder = start("drain-stop", "random", a());
-    const ready = await holder.next((l) => l.ready, 90_000);
+    const ready = await readyWith(holder, own);
     await openRound(ready.chainId);
     holder.proc.stdin!.write("drain\n");
     await holder.next((l) => l.draining);
@@ -624,149 +652,136 @@ describePg("P8-9 O-6: privilege drift under a running Authority (its own databas
 
 // Checkpoint 2 (first run in Stage B); with the independent verifier and the recovery tool of Correction
 // B-1: three programs, three sets of credentials (prepared in its Stage A, NOT RUN there).
-describePg(
-  "ledger verification under a running Authority (--reconcile 1, its own database)",
-  () => {
-    const systemId = process.env.AQUADIVE_PG_EXPECT_SYSTEM_ID ?? "";
-    it.skipIf(!/^[0-9]{1,20}$/.test(systemId))(
-      "a discrepancy: the open round completes, none opens after it, exit 9; a restart plays only once it is cleared",
-      async () => {
-        const own = await freshDatabase();
-        try {
-          const admin = own.pool({ max: 2 });
-          const server = await admin.query(
-            "SELECT system_identifier::text AS id, current_database() AS name FROM pg_control_system()",
-          );
-          expect(server.rows).toEqual([{ id: systemId, name: own.name }]);
-          const [player] = await addPlayers(admin, 1);
-          await setLease(admin, 1n);
-          const granted = await new AquaCoinWallet(
-            new PgLedgerStore(own.rolePool("app", { max: 1 })),
-          ).grantInitial({ playerId: player!, authorityEpoch: 1n });
-          expect(granted.status).toBe("ok");
-          await releaseLease(admin);
-          const change = async (delta: number) => {
-            const c = await admin.connect();
-            try {
-              await c.query("BEGIN");
-              await c.query("SET LOCAL session_replication_role = replica");
-              await c.query(
-                "UPDATE ledger_accounts SET balance_minor = balance_minor + $1::bigint WHERE owner_kind = 'player'",
-                [delta],
-              );
-              await c.query("COMMIT");
-            } finally {
-              c.release();
-            }
-          };
-          const launch = (name: string) =>
-            start(name, "random", {
-              args: ["--reconcile", "1"],
-              env: { AQUADIVE_DATABASE_URL: own.roleUrl("app") },
-            });
-          const verifier = (name: string) =>
-            startProgram(
-              name,
-              join(SERVER, "dev", "ledger-verifier-dev.cjs"),
-              ["--dist", dist, "--stop-on-stdin-end", "1"],
-              {
-                AQUADIVE_AUDITOR_DATABASE_URL: own.roleUrl("auditor"),
-                AQUADIVE_VERIFIER_DATABASE_URL: own.roleUrl("verifier"),
-              },
+describePg("ledger verification under a running Authority (its own database)", () => {
+  const systemId = process.env.AQUADIVE_PG_EXPECT_SYSTEM_ID ?? "";
+  it.skipIf(!/^[0-9]{1,20}$/.test(systemId))(
+    "a discrepancy: the open round completes, none opens after it, exit 9; a restart plays only once it is cleared",
+    async () => {
+      const own = await freshDatabase();
+      try {
+        const admin = own.pool({ max: 2 });
+        const server = await admin.query(
+          "SELECT system_identifier::text AS id, current_database() AS name FROM pg_control_system()",
+        );
+        expect(server.rows).toEqual([{ id: systemId, name: own.name }]);
+        const [player] = await addPlayers(admin, 1);
+        await setLease(admin, 1n);
+        const granted = await new AquaCoinWallet(
+          new PgLedgerStore(own.rolePool("app", { max: 1 })),
+        ).grantInitial({ playerId: player!, authorityEpoch: 1n });
+        expect(granted.status).toBe("ok");
+        await releaseLease(admin);
+        const change = async (delta: number) => {
+          const c = await admin.connect();
+          try {
+            await c.query("BEGIN");
+            await c.query("SET LOCAL session_replication_role = replica");
+            await c.query(
+              "UPDATE ledger_accounts SET balance_minor = balance_minor + $1::bigint WHERE owner_kind = 'player'",
+              [delta],
             );
-          const recovery = async (args: string[]) => {
-            const tool = join(SERVER, "dev", "ledger-recovery-dev.cjs");
-            const p = startProgram("recovery", tool, ["--dist", dist, ...args], {
-              AQUADIVE_RECOVERY_DATABASE_URL: own.roleUrl("recovery"),
-            });
-            return { code: await p.exited, lines: p.lines };
+            await c.query("COMMIT");
+          } finally {
+            c.release();
+          }
+        };
+        const launch = (name: string) =>
+          start(name, "random", {
+            env: { AQUADIVE_DATABASE_URL: own.roleUrl("app") },
+          });
+        const verifier = (name: string) => startVerifier(name, own);
+        const recovery = async (args: string[]) => {
+          const tool = join(SERVER, "dev", "ledger-recovery-dev.cjs");
+          const p = startProgram("recovery", tool, ["--dist", dist, ...args], {
+            AQUADIVE_RECOVERY_DATABASE_URL: own.roleUrl("recovery"),
+          });
+          return { code: await p.exited, lines: p.lines };
+        };
+        const list = async () => {
+          const { code, lines } = await recovery(["--list", "1"]);
+          expect(code).toBe(0);
+          return {
+            open: lines.filter((l) => l.open).map((l) => l.open as string),
+            newestFull: lines.at(-1).newestFull,
           };
-          const list = async () => {
-            const { code, lines } = await recovery(["--list", "1"]);
-            expect(code).toBe(0);
-            return {
-              open: lines.filter((l) => l.open).map((l) => l.open as string),
-              newestFull: lines.at(-1).newestFull,
-            };
-          };
-          const clear = (name: string, run: string) =>
-            recovery(["--clear", name, "--evidence-run", run, "--approval", "TEST-APPROVAL-1"]);
+        };
+        const clear = (name: string, run: string) =>
+          recovery(["--clear", name, "--evidence-run", run, "--approval", "TEST-APPROVAL-1"]);
 
-          const first = verifier("verifier-a");
-          const holder = launch("reconcile-a");
-          const ready = await holder.next((l) => l.ready, 90_000);
-          await until(async () => {
-            const r = await admin.query(
-              "SELECT 1 FROM rounds WHERE chain_id = $1 AND state IN ('betting', 'diving')",
-              [ready.chainId],
-            );
-            return r.rows.length > 0;
-          }, 60_000);
-          await change(1);
-          const found = await first.next((l) => l.verification === "discrepancy", 90_000);
-          expect(await first.exited).toBe(9); // on record, then it ends itself
-          await holder.next((l) => l.reconciliation === "stop" && l.reason === "discrepancy");
-          const { drained } = await holder.next((l) => l.drained, 120_000);
-          expect(drained).toMatchObject({ outcome: "completed", interrupted: [] });
-          expect(await holder.exited).toBe(9);
-          const after = await admin.query(
-            `SELECT (SELECT count(*)::int FROM rounds WHERE state IN ('betting', 'diving')) AS open,
+        const first = verifier("verifier-a");
+        const holder = launch("reconcile-a");
+        const ready = await holder.next((l) => l.ready, 90_000);
+        await until(async () => {
+          const r = await admin.query(
+            "SELECT 1 FROM rounds WHERE chain_id = $1 AND state IN ('betting', 'diving')",
+            [ready.chainId],
+          );
+          return r.rows.length > 0;
+        }, 60_000);
+        await change(1);
+        const found = await first.next((l) => l.verification === "discrepancy", 90_000);
+        expect(await first.exited).toBe(9); // on record, then it ends itself
+        await holder.next((l) => l.reconciliation === "stop" && l.reason === "discrepancy");
+        const { drained } = await holder.next((l) => l.drained, 120_000);
+        expect(drained).toMatchObject({ outcome: "completed", interrupted: [] });
+        expect(await holder.exited).toBe(9);
+        const after = await admin.query(
+          `SELECT (SELECT count(*)::int FROM rounds WHERE state IN ('betting', 'diving')) AS open,
                   (SELECT count(*)::int FROM rounds WHERE state = 'interrupted'
                       AND opened_tick IS NOT NULL) AS interrupted,
                   (SELECT count(*)::int FROM rounds WHERE state = 'interrupted'
                       AND opened_tick IS NULL) AS withdrawn,
                   (SELECT count(*)::int FROM audit_log WHERE action = 'authority.released'
                       AND write_epoch = $1) AS released`,
-            [ready.epoch],
-          );
-          // A round that was admitted when the drain began, but never opened, is withdrawn.
-          const withdrawn = (drained as { notOpened: number[] }).notOpened.length;
-          expect(after.rows[0]).toMatchObject({ open: 0, interrupted: 0, withdrawn, released: 1 });
+          [ready.epoch],
+        );
+        // A round that was admitted when the drain began, but never opened, is withdrawn.
+        const withdrawn = (drained as { notOpened: number[] }).notOpened.length;
+        expect(after.rows[0]).toMatchObject({ open: 0, interrupted: 0, withdrawn, released: 1 });
 
-          // The finding is still there: a new verifier records it again, and nothing can be cleared.
-          const one = await list();
-          expect(one.open).toHaveLength(1);
-          expect(one.open[0]).toMatch(new RegExp(`^[0-9]+:${found.fingerprint}$`));
-          await setLease(admin, BigInt(ready.epoch) + 1n);
-          expect(await verifier("verifier-b").exited).toBe(9);
-          const two = await list();
-          expect([two.open.length, two.newestFull.outcome]).toEqual([2, "discrepancy"]);
-          expect(await clear(two.open[0]!, two.newestFull.run)).toMatchObject({
-            code: 9,
-            lines: [{ clearance: "refused", reason: "rule" }],
-          });
-          // Repaired and verified again, but not cleared: no round.
-          await change(-1);
-          const third = verifier("verifier-c");
-          await third.next((l) => l.verification === "consistent" && l.check === "full");
-          await releaseLease(admin);
-          const refused = launch("reconcile-refused");
-          expect(await refused.exited).toBe(9);
-          expect(refused.lines.some((l) => l.ready)).toBe(false);
-          // Each record by itself, on the newest full run that is finished.
-          for (const name of two.open) {
-            let cleared: number | null = 9;
-            await until(async () => {
-              const { newestFull } = await list(); // the verifier may have begun a new epoch meanwhile
-              ({ code: cleared } = await clear(name, newestFull.run));
-              return cleared === 0;
-            }, 30_000);
-          }
-          expect((await list()).open).toEqual([]);
-          const next = launch("reconcile-next");
-          await next.next((l) => l.ready, 90_000);
-          next.proc.stdin!.write("drain\n");
-          expect(await next.exited).toBe(0);
-          third.proc.stdin!.end();
-          expect(await third.exited).toBe(0);
-        } finally {
-          await own.drop();
+        // The finding is still there: a new verifier records it again, and nothing can be cleared.
+        const one = await list();
+        expect(one.open).toHaveLength(1);
+        expect(one.open[0]).toMatch(new RegExp(`^[0-9]+:${found.fingerprint}$`));
+        await setLease(admin, BigInt(ready.epoch) + 1n);
+        expect(await verifier("verifier-b").exited).toBe(9);
+        const two = await list();
+        expect([two.open.length, two.newestFull.outcome]).toEqual([2, "discrepancy"]);
+        expect(await clear(two.open[0]!, two.newestFull.run)).toMatchObject({
+          code: 9,
+          lines: [{ clearance: "refused", reason: "rule" }],
+        });
+        // Repaired and verified again, but not cleared: no round.
+        await change(-1);
+        const third = verifier("verifier-c");
+        await third.next((l) => l.verification === "consistent" && l.check === "full");
+        await releaseLease(admin);
+        const refused = launch("reconcile-refused");
+        expect(await refused.exited).toBe(9);
+        expect(refused.lines.some((l) => l.ready)).toBe(false);
+        // Each record by itself, on the newest full run that is finished.
+        for (const name of two.open) {
+          let cleared: number | null = 9;
+          await until(async () => {
+            const { newestFull } = await list(); // the verifier may have begun a new epoch meanwhile
+            ({ code: cleared } = await clear(name, newestFull.run));
+            return cleared === 0;
+          }, 30_000);
         }
-      },
-      420_000,
-    );
-  },
-);
+        expect((await list()).open).toEqual([]);
+        const next = launch("reconcile-next");
+        await next.next((l) => l.ready, 90_000);
+        next.proc.stdin!.write("drain\n");
+        expect(await next.exited).toBe(0);
+        third.proc.stdin!.end();
+        expect(await third.exited).toBe(0);
+      } finally {
+        await own.drop();
+      }
+    },
+    420_000,
+  );
+});
 
 async function until(
   predicate: () => Promise<boolean>,
@@ -1269,11 +1284,12 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     });
   }, 60_000);
 
-  it("has no option to clear, approve or steer a verification", async () => {
+  it("has no option to clear, approve or steer a verification, or to run without it (D-6)", async () => {
     for (const args of [
       ["--reconcile", "0"],
-      ["--reconcile", "1", "--clear-discrepancy", `7:${"a".repeat(64)}`],
-      ["--reconcile", "1", "--approval", "X-1"],
+      ["--reconcile", "1"],
+      ["--clear-discrepancy", `7:${"a".repeat(64)}`],
+      ["--approval", "X-1"],
     ]) {
       const { harness, events } = run({}, args);
       expect(await harness.exited).toBe(2);
@@ -1298,9 +1314,9 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     ["the records cannot be read", failing("42501"), "records-unavailable"],
     ["the answer is not understood", [], "records-unavailable"],
   ])(
-    "--reconcile 1, %s: it holds the lease and waits; it launches nothing and opens no round",
+    "D-6, always: %s: it holds the lease and waits; it launches nothing and opens no round",
     async (_name, admission, reason) => {
-      const { harness, events } = run({ ...HOLDS, admission }, ["--reconcile", "1"]);
+      const { harness, events } = run({ ...HOLDS, admission });
       await harness.next((l) => l.reconciliation === "stop" && l.reason === reason, 20_000);
       await waitFor(() => events().filter((e) => e.endsWith(" admission")).length >= 3, 10_000);
       expect(harness.lines.some((l) => l.ready || l.reconciliation === "allowed")).toBe(false);
@@ -1312,11 +1328,11 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
     40_000,
   );
 
-  it("--reconcile 1 with an open discrepancy on record: exit 9, never ready", async () => {
-    const { harness, events } = run(
-      { ...HOLDS, admission: [none("full", true), none("incremental", true)] },
-      ["--reconcile", "1"],
-    );
+  it("an open discrepancy on record: exit 9, never ready", async () => {
+    const { harness, events } = run({
+      ...HOLDS,
+      admission: [none("full", true), none("incremental", true)],
+    });
     expect(await harness.exited).toBe(9);
     expect(harness.lines.some((l) => l.ready)).toBe(false);
     expect(harness.lines.filter((l) => l.reconciliation).at(-1)).toMatchObject({
@@ -1696,7 +1712,7 @@ describePgExclusive(
 
         await owner.query(`DROP DATABASE ${foreign}`);
         const again = start("isolated", "random", { env: app });
-        expect(await again.next((l) => l.ready)).toMatchObject({ role: "authority" });
+        expect(await readyWith(again, ready)).toMatchObject({ role: "authority" });
         again.proc.kill("SIGKILL");
         await again.exited;
       } finally {
@@ -1785,7 +1801,7 @@ describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
         last.sha256,
       ]);
       const h = start("restored", "random", { env: app });
-      expect(await h.next((l) => l.ready)).toMatchObject({ role: "authority", epoch: "1" });
+      expect(await readyWith(h, own)).toMatchObject({ role: "authority", epoch: "1" });
       h.proc.kill("SIGKILL");
       await h.exited;
     } finally {
@@ -1818,7 +1834,8 @@ describePg("authority harness startup refusals on PostgreSQL (D-O9-4)", () => {
       expect(await relations()).toBe(0);
       await harden(owner);
       const h = start("migrate-hardened", "random", options);
-      await h.next((l) => l.ready);
+      await h.next((l) => l.standby); // migrated: a verifier refuses an older schema
+      await readyWith(h, own);
       h.proc.kill("SIGKILL");
       await h.exited;
       expect(await relations()).toBeGreaterThan(0);

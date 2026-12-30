@@ -60,15 +60,22 @@
 //      released and expires. Between checks drift is not seen. Nothing is repaired; do not restart
 //      after exit 8 before the database is corrected.
 //
-//   9. ledger verification (P8-9 Economy, Checkpoint 2, Correction B-1; only with --reconcile 1): this
-//      process verifies NOTHING itself. It reads the records of the independent verifier
-//      (dev/ledger-verifier-dev.cjs, a program of its own that you start separately) with its own
-//      login, every second (persistence/verification-admission.ts), and cannot write them. After the
+//   9. ledger verification (P8-9 Economy, Checkpoint 2, Correction B-1; D-6: ALWAYS, there is no
+//      switch to run without it): this process verifies NOTHING itself. It reads the records of the
+//      independent verifier (dev/ledger-verifier-dev.cjs, a program of its own that you start
+//      separately) with its own login, every second (persistence/verification-admission.ts), and cannot write them. After the
 //      acquisition it waits, as the lease holder, until that verifier has verified the whole ledger
 //      in the NEW epoch: without a verifier it waits for ever and opens no round. Once a new round is
 //      no longer allowed, the planned drain of 7 follows: the open round completes, none opens after
-//      it, the lease is released, exit 9. Without the flag nothing is checked. A test of the signal,
-//      not a betting integration (P8-10). A discrepancy is cleared with dev/ledger-recovery-dev.cjs.
+//      it, the lease is released, exit 9. Not a betting integration (P8-10). A discrepancy is cleared
+//      with dev/ledger-recovery-dev.cjs;
+//
+//  10. every opening (P8-9 D-6, migration 0014, persistence/fenced-source.ts) needs, at that moment, a
+//      current privilege check (8; none while a check is being repeated) and the signal of 9, asked
+//      synchronously before it is stored and before it is shown; and the database's own yes. Otherwise
+//      the round is not opened: the round before it has ended durably, the refused one becomes
+//      `interrupted` and is never shown, no other one opens, and the planned drain of 7 follows
+//      (exit 3 for the privilege check, 9 for the verification or the database).
 //
 // Credentials (B-1): with a credential of the auditor, the verifier, the recovery role, the
 // administrator or another role in its environment it refuses to start (exit 2). The migrator's is
@@ -86,7 +93,6 @@
 //     [--slot a|b] [--port 8796] [--chain random|vectors-A|vectors-B] [--dist <build>] [--migrate 1]
 //     [--ttl-ms 5000 --renew-ms 1000 --fence-ms 3000 --poll-ms 1000] [--stop-on-stdin-end 1]
 //     [--drain-max-ms 45000 --drain-halt-ms 5000]
-//     [--reconcile 1]
 //     [--debug-commands 1] [--allow-origin http://127.0.0.1:<vite port>]…
 //
 // --debug-commands 1 (tests): stdin lines `pause <ms>` block this process's event loop for <ms>
@@ -131,7 +137,6 @@ function parseArgs(argv) {
     drainHaltMs: 5000,
     stdinStop: false,
     debug: false,
-    reconcile: false,
     extraOrigins: [],
   };
   const int = (v, min, max, f) => {
@@ -156,7 +161,6 @@ function parseArgs(argv) {
     else if (flag === "--drain-max-ms") a.drainMaxMs = int(value, 100, 600000, flag);
     else if (flag === "--drain-halt-ms") a.drainHaltMs = int(value, 100, 600000, flag);
     else if (flag === "--stop-on-stdin-end") a.stdinStop = value === "1" ? true : fail("bad flag");
-    else if (flag === "--reconcile") a.reconcile = value === "1" ? true : fail("bad --reconcile");
     else if (flag === "--debug-commands") a.debug = value === "1" ? true : fail("bad flag");
     else if (flag === "--allow-origin") {
       if (!/^http:\/\/(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})$/.test(value)) {
@@ -329,7 +333,7 @@ async function main() {
     // While the lease is still to be handed over the checks go on (the subscriber below).
     const handover = release !== null && lease.state === "held";
     if (!handover) monitor.stop();
-    admission?.stop();
+    admission.stop();
     if (reason) say(reason);
     // Synchronous part first: nothing more is broadcast from here on.
     readiness?.markDraining();
@@ -390,9 +394,32 @@ async function main() {
   const probe = new PersistenceReadiness(dataPool, lease, expected, { privileges: monitor });
 
   // Ledger verification: only what the independent verifier has on record, read as this slot.
-  const admission = args.reconcile
-    ? new VerificationAdmission((of) => readAdmissionRecords(dataPool, of), lease)
-    : null;
+  const admission = new VerificationAdmission((of) => readAdmissionRecords(dataPool, of), lease);
+
+  // D-6: why no round may open now, or null. Both answers are synchronous and send no query.
+  const mayOpen = () => {
+    if (ending) return "ending";
+    if (!monitor.fresh()) return "privilege-evidence";
+    return admission.mayOpenRound() ? null : "ledger-verification";
+  };
+  const onRefused = (refusal) => {
+    if (!draining) {
+      if (refusal.reason === "privilege-evidence") staleDrain = true;
+      else roundsStopped = true;
+    }
+    void planned();
+    out({ openingRefused: refusal, holder });
+  };
+  // An opening that was stored but never shown was withdrawn on purpose: the drain counts it as an
+  // interrupted round, but nothing else may have gone wrong.
+  const onlyWithdrawn = (report) =>
+    source?.refusal?.stored === true &&
+    report.outcome === "failed" &&
+    report.haltReason !== null &&
+    report.revealsLost === 0 &&
+    report.revealsPending === 0 &&
+    report.interrupted.length === 1 &&
+    report.interrupted[0].chainRound === source.refusal.chainRound;
 
   // Planned stop: drain when this process is the publishing authority, else stop at once.
   // Idempotent: a repeated request during a drain changes nothing (OD-18.10).
@@ -427,7 +454,7 @@ async function main() {
     }
     // Release only for a durable halt: then nothing of this chain is open in the database.
     if (!report.haltDurable) return end(6, "drain failed closed: halt not durable");
-    return end(report.outcome === "completed" ? 0 : 6, null, {
+    return end(report.outcome === "completed" || onlyWithdrawn(report) ? 0 : 6, null, {
       drain: report.outcome,
       lastOpened: report.lastOpened,
     });
@@ -459,7 +486,7 @@ async function main() {
   });
 
   // Fixed words and SQLSTATEs only (verification-admission.ts). Acts first, then reports.
-  admission?.subscribe(({ type, ...detail }) => {
+  admission.subscribe(({ type, ...detail }) => {
     if (type === "stop" && detail.reason !== "stopped" && broadcaster?.state === "running") {
       if (!draining) roundsStopped = true;
       void planned();
@@ -532,8 +559,9 @@ async function main() {
     readiness: probe.detail(),
     lease: lease.stats(),
     privileges: monitor.stats(),
-    reconciliation: admission ? admission.stats() : null,
+    reconciliation: admission.stats(),
     stats: source ? source.stats : null,
+    openingRefused: source ? source.refusal : null,
     gate: gate ? gate.stats() : null,
     drain: drain ? (drain.report ?? drain.state) : null,
   }));
@@ -569,14 +597,12 @@ async function main() {
   const recovery = await store.recover();
   if (ending) return;
   // The ledger is verified, in this epoch and by the independent verifier, before any round can open.
-  if (admission) {
-    admission.start();
-    const allowed = await admission.settled();
-    if (ending) return;
-    if (!allowed) {
-      const { reason } = admission.stats();
-      return end(RECONCILIATION_STOP_EXIT_CODE, `no new round: ${reason}`, {});
-    }
+  admission.start();
+  const allowed = await admission.settled();
+  if (ending) return;
+  if (!allowed) {
+    const { reason } = admission.stats();
+    return end(RECONCILIATION_STOP_EXIT_CODE, `no new round: ${reason}`, {});
   }
 
   // 4. The Authority and its durable chain commitment.
@@ -588,7 +614,7 @@ async function main() {
     .then(() => void end(3, "authority exited"))
     .catch(() => undefined);
   // Asked synchronously right before the scheduler, which opens the rounds, is started.
-  if (admission && !admission.mayOpenRound()) {
+  if (!admission.mayOpenRound()) {
     const { reason } = admission.stats();
     return end(RECONCILIATION_STOP_EXIT_CODE, `no new round: ${reason}`, {});
   }
@@ -605,14 +631,14 @@ async function main() {
   await store.registerChain(chain);
 
   // 5. Fenced publishing.
-  source = new FencedRoundSource(relay, store, lease, chain.chainId);
+  source = new FencedRoundSource(relay, store, lease, chain.chainId, { mayOpen, onRefused });
   gate = new PublicationGate(lease, { onRevoked: () => terminateSockets() });
   broadcaster = new SpectateBroadcaster(source, {
     onFailure: (why) => void end(lease.state === "held" ? 3 : 5, `broadcast stopped: ${why}`),
   });
   if (!lease.canPublish()) return end(5, `self-fenced: ${lease.lostReason}`);
   broadcaster.start();
-  if (admission && !admission.mayOpenRound()) {
+  if (!admission.mayOpenRound()) {
     roundsStopped = true; // changed since the scheduler was started
     return void planned();
   }

@@ -50,7 +50,8 @@ const ADAPTERS = [LEDGER_ADAPTER, ...READERS, RECONCILIATION_MONITOR];
  * Stage A's and A.1's (the lease bound to the holder's login, grants fenced by epoch; its content:
  * persistence/holder-binding.test.ts); 0012 is P8-9 Economy Stage A's (the currency AQC, the
  * replenishment keys and the grant rules; its numbers: ledger/economy.test.ts); 0013 is Correction
- * B-1 Stage A's (the independent verification records and their two roles).
+ * B-1 Stage A's (the independent verification records and their two roles); 0014 is D-6 Stage A's (a
+ * round opens, and takes a stake, only with valid evidence).
  */
 const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0001_p8_7_rounds_lease": "a5486aeb783bb34c9ac0c3a798ee70596f83404216462a3b8e5d76472a19bc5b",
@@ -67,6 +68,7 @@ const MIGRATION_SHA256: Readonly<Record<string, string>> = {
   "0012_p8_9_economy": "16a9dce1c62a74d79ae97f1dc46269c323e6b8d0ca5a77358f9db60d4d0dfaf0",
   "0013_p8_9_verification_records":
     "61dac371f134a62edd48cc7897c787b9d26d1f0aafde5f709ec960a5982cb82e",
+  "0014_p8_9_round_admission": "4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85",
 };
 
 const walk = (dir: string): string[] =>
@@ -343,7 +345,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     }
   });
 
-  it("migration inventory: 0013 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0012 unchanged", () => {
+  it("migration inventory: 0014 is the last; 0006 is LF-only, seeds no currency (D-1 B); 0001–0013 unchanged", () => {
     const migrations = readdirSync(MIGRATIONS_DIR)
       .filter((n) => n.endsWith(".sql"))
       .sort();
@@ -361,6 +363,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
       "0011_p8_9_holder_binding.sql",
       "0012_p8_9_economy.sql",
       "0013_p8_9_verification_records.sql",
+      "0014_p8_9_round_admission.sql",
     ]);
     // Normalized (LF) SHA-256, as migrate() records it: an applied migration never changes.
     expect(
@@ -738,6 +741,75 @@ describe("Correction B-1 migration 0013 (static contract; the catalog is qualifi
       "INSERT INTO public.verification_results",
     ]);
     expect(sql).not.toMatch(/reconciliation\.cleared/);
+  });
+});
+
+describe("D-6 migration 0014 (static contract; the catalog is qualified on PostgreSQL)", () => {
+  const raw = readFileSync(join(MIGRATIONS_DIR, "0014_p8_9_round_admission.sql"));
+  const sql = raw
+    .toString("utf8")
+    .split("\n")
+    .map((line) => line.replace(/--.*$/, ""))
+    .join("\n");
+  const blocks = sql.match(/^DO \$\$\n[\s\S]*?^END \$\$;$/gm) ?? [];
+  const functions = sql.match(/^CREATE FUNCTION [\s\S]*?^END \$\$;$/gm) ?? [];
+  const [admission, stake] = functions as [string, string];
+
+  it("LF only; two functions, four triggers, EXECUTE for the two slots, a self-check, and nothing else", () => {
+    expect(raw.includes(0x0d)).toBe(false);
+    expect([blocks.length, functions.length]).toEqual([1, 2]);
+    expect(sql.trimEnd().endsWith("END $$;")).toBe(true);
+    const statements = [...blocks, ...functions]
+      .reduce((rest, block) => rest.replace(block, () => ""), sql)
+      .split(";")
+      .map((x) => x.replace(/\s+/g, " ").trim())
+      .filter((x) => x !== "");
+    const names = "round_admission_guard(), stake_round_guard()";
+    expect(statements).toEqual([
+      "CREATE TRIGGER rounds_insert_guard BEFORE INSERT ON rounds FOR EACH ROW EXECUTE FUNCTION round_admission_guard()",
+      "CREATE TRIGGER rounds_opening_guard BEFORE UPDATE ON rounds FOR EACH ROW WHEN (OLD.state = 'admitted' AND NEW.state = 'betting') EXECUTE FUNCTION round_admission_guard()",
+      "CREATE TRIGGER ledger_transactions_stake_admission BEFORE INSERT ON ledger_transactions FOR EACH ROW WHEN (NEW.kind = 'stake') EXECUTE FUNCTION round_admission_guard()",
+      "CREATE TRIGGER ledger_transactions_stake_round BEFORE INSERT ON ledger_transactions FOR EACH ROW WHEN (NEW.kind = 'stake') EXECUTE FUNCTION stake_round_guard()",
+      `REVOKE ALL ON FUNCTION ${names} FROM PUBLIC`,
+      `GRANT EXECUTE ON FUNCTION ${names} TO aquadive_app, aquadive_app_b`,
+    ]);
+    expect(sql).not.toMatch(/\b(DROP|ALTER|OR REPLACE|SECURITY DEFINER|WITH GRANT OPTION)\b/);
+  });
+
+  it("the guards write nothing, lock the lease and then the round, and hold the fixed SQLSTATEs", () => {
+    for (const f of functions) {
+      expect(f).toMatch(/LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS/);
+      expect(f).not.toMatch(/\b(INSERT INTO|UPDATE \w+ SET|DELETE FROM|EXECUTE)\b|NEW\.\w+ :=/);
+    }
+    expect(new Set(admission.match(/AQ\d{3}/g))).toEqual(new Set(["AQ001", "AQ070", "AQ071"]));
+    expect(new Set(stake.match(/AQ\d{3}/g))).toEqual(new Set(["AQ071"]));
+    // The lease is locked before the evidence is read, and the real clock is asked after the wait.
+    const lock = admission.indexOf("FOR KEY SHARE");
+    expect(lock).toBeGreaterThan(admission.indexOf("'read committed'"));
+    expect(admission.indexOf("clock_timestamp()")).toBeGreaterThan(lock);
+    expect(admission.indexOf("verification_runs")).toBeGreaterThan(lock);
+    expect(admission).not.toMatch(/\bnow\(\)|\bFOR (UPDATE|NO KEY UPDATE)\b/);
+    expect(stake).toMatch(/FOR NO KEY UPDATE;/); // not FOR SHARE: it would overtake the closing
+    // Triggers of one event fire by name: the fences, then the lease, then the round.
+    const order = [
+      "fence",
+      "grant_fence",
+      "grant_rules",
+      "guard",
+      "stake_admission",
+      "stake_round",
+    ];
+    expect([...order].sort()).toEqual(order);
+    expect(["rounds_fence", "rounds_insert_guard", "rounds_opening_guard"].sort()[0]).toBe(
+      "rounds_fence",
+    );
+  });
+
+  it("its ages are those of the Authority's own signal", () => {
+    const signal = codeOf(VERIFICATION_ADMISSION);
+    expect(admission).toMatch(/'full' THEN interval '72 hours' ELSE interval '180 seconds'/);
+    expect(signal).toMatch(/maxAgeMs: 180_000,/);
+    expect(signal).toMatch(/fullStopMs: 72 \* HOUR,/);
   });
 });
 

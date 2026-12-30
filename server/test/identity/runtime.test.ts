@@ -392,8 +392,11 @@ describe("migrations directory and state", () => {
   });
 
   it("current only when every file is applied with its checksum (the P8-7 readiness rule)", () => {
-    expect(EXPECTED.map((m) => m.version).at(-1)).toBe("0013_p8_9_verification_records");
-    expect(EXPECTED.map((m) => m.version).at(-2)).toBe("0012_p8_9_economy");
+    expect(EXPECTED.map((m) => m.version).slice(-3)).toEqual([
+      "0012_p8_9_economy",
+      "0013_p8_9_verification_records",
+      "0014_p8_9_round_admission",
+    ]);
     expect(migrationState(EXPECTED, appliedRows())).toBe("current");
     // A database migrated only through 0012 (before the verification records), 0011 (before
     // P8-9 Economy) or 0010 is behind, never current.
