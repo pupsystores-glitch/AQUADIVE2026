@@ -2158,7 +2158,7 @@ O-6 stops on a critical finding, for **every** runtime of the database: both Aut
 
 - **A10:** concurrent schema changes. It needs a test strategy on a disposable database and a separately approved residual-risk decision (§32, D-A10).
 - **OD-15a** (permanent currency and its seed migration) and **OD-15b** (grant amount, top-up). _(2026-12-29: decided and implemented; §38.)_
-- **Property tests:** whether 1,000 sequences × 100 operations meets "10^5 random operation sequences" (docs/09 §29, §54.3).
+- **Property tests:** whether 1,000 sequences × 100 operations meets "10^5 random operation sequences" (docs/09 §29, §54.3). _(2026-12-28: decided, 100,000 sequences; run on 2026-12-31, §44.)_
 - **Ledger performance:** p99 < 20 ms at 500 tx/s, not measured.
 - Also recorded as open in docs/09 §54.4: scheduled reconciliation with alerts and stop-new-rounds, PostgreSQL mutation testing, and final financial-integrity acceptance.
 - The final closure gate itself (D-CLOSE).
@@ -2646,14 +2646,14 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 
 #### Owner decisions (2026-12-29)
 
-| No.     | Decision                                                                                                                                                       |
-| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **D-1** | **Approved:** this design, migration 0013 and exactly the 32 paths                                                                                             |
-| **D-2** | **Approved:** every old discrepancy is imported as open, cleared ones included. An old clearance is not trusted evidence                                       |
-| **D-3** | **Approved:** confirmed loss or rewriting of history is a permanent stop. A way to accept a new history needs its own approved design and independent evidence |
-| **D-4** | **Approved:** separate operating-system accounts are deferred for isolated local development only. They and B-2 are mandatory before anything beyond it        |
-| **D-5** | **Approved for local qualification:** at most 180 seconds until a silent verifier stops new rounds. Known failures and unreadable records stop at once         |
-| **D-6** | **OPEN: mandatory blocker before any P8-10 integration.** The database rule for opening a round. Admission is not instantaneous (below)                        |
+| No.     | Decision                                                                                                                                                                      |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **D-1** | **Approved:** this design, migration 0013 and exactly the 32 paths                                                                                                            |
+| **D-2** | **Approved:** every old discrepancy is imported as open, cleared ones included. An old clearance is not trusted evidence                                                      |
+| **D-3** | **Approved:** confirmed loss or rewriting of history is a permanent stop. A way to accept a new history needs its own approved design and independent evidence                |
+| **D-4** | **Approved:** separate operating-system accounts are deferred for isolated local development only. They and B-2 are mandatory before anything beyond it                       |
+| **D-5** | **Approved for local qualification:** at most 180 seconds until a silent verifier stops new rounds. Known failures and unreadable records stop at once                        |
+| **D-6** | **Decided 2026-12-30 and implemented** (migration 0014, §43): the database rule for opening a round. Focused Windows run passed. Two entry conditions of P8-10 remain (below) |
 
 #### What remains even with B-1
 
@@ -2661,7 +2661,7 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 - A stolen verifier login can write false runs. It cannot clear, move the position back or change the ledger.
 - An error in the verifier's own rules is not found by it. Both programs come from the same source tree.
 - An Authority can block verification, for example with a transaction that does not end. That stops new rounds; it never opens one.
-- **D-6, unresolved, blocks P8-10 integration:** admission is not instantaneous. The Authority reads once per second, so a round can still open for about one second after a stop is on record. If a read hangs instead of failing, the last good one counts for up to 5 seconds.
+- **D-6, implemented (§43); focused Windows PostgreSQL 16.16 run passed, not finally accepted.** Once a stop is on record, the database refuses every new opening and stake. **What remains:** an opening that was already stored can still be shown until the Authority has read the discrepancy (it reads once a second; 41 ms observed), and stakes are not yet tied to rounds that were shown (§43.10). Both block P8-10 integration.
 - Under one operating-system account a process can read another one's environment or end it (D-4).
 - A large jump forward of the clock can end the full evidence until the next full check.
 
@@ -2908,19 +2908,19 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 
 ### 40.6 Mandatory qualification that is missing
 
-| Requirement                                                                   | State                                                                                                                                                                                                             |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Property test: 100,000 independent sequences** (approved 2026-12-28)        | **MISSING.** `property.test.ts` has a fixed 1,000 sequences of 100 operations, cannot be split over processes, and never replenishes. Needs a change to that file. This decision replaces the open interpretation |
-| **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                                                               |
-| **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                                                               |
-| FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only                                               |
-| A10                                                                           | Case 3 corrected (§42). The rest of case 2 is accepted only for isolated local development (§42.4)                                                                                                                |
-| O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                                                             |
-| Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                                                              |
-| Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                                                                           |
-| J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                                                                      |
+| Requirement                                                                   | State                                                                                                                                                                 |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Property test: 100,000 independent sequences** (approved 2026-12-28)        | **PASSED on 2026-12-31 (§44)**, against the in-memory store: 100,000 sequences of 100 operations, with replenishments. This decision replaces the open interpretation |
+| **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                   |
+| **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                   |
+| FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only   |
+| A10                                                                           | Case 3 corrected (§42). The rest of case 2 is accepted only for isolated local development (§42.4)                                                                    |
+| O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                 |
+| Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                  |
+| Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                               |
+| J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                          |
 
-### 40.7 D-6: the design as it was proposed (since decided and implemented locally: §43)
+### 40.7 D-6: the design as it was proposed (since decided, implemented and tested on Windows PostgreSQL: §43)
 
 **D-6 must be decided and implemented before the consolidated Windows and Linux qualification** (owner, 2026-12-30), because it changes the schema, the policy and the way a round opens. It stays a mandatory blocker before any P8-10 integration. **Migration 0014 is reserved for D-6, migration 0015 provisionally for B-2** (§39 and earlier records still name 0014 for B-2).
 
@@ -3015,7 +3015,7 @@ Windows, a private PostgreSQL 16.16 cluster on loopback. **122 different tests i
 
 ## 42. A10: one consistent observation of the catalog (Stages A and B, 2026-12-30)
 
-**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (§42.6). A10 is NOT fully resolved:** the round-opening defect of §42.7 is corrected in the code with D-6 (§43), but that is not yet qualified on PostgreSQL, and the rest of case 2 is accepted only for isolated local development (§42.4). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (§42.6). A10 is NOT fully resolved:** the round-opening defect of §42.7 is corrected with D-6, and that passed its focused run on Windows PostgreSQL 16.16 (§43.9, §43.11); but the rest of case 2 is accepted only for isolated local development (§42.4). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 42.1 The rule
 
@@ -3099,7 +3099,7 @@ An observation (`CATALOG_STAMP_SQL`) is one line for each of 15 catalogs: the nu
 
 ### 42.7 Confirmed production defect: a round can open while a repeat is pending
 
-**Corrected in the code with D-6 (§43.3), uncommitted; OPEN until the PostgreSQL Stage B of D-6 has passed.** What follows describes the state before it.
+**Corrected with D-6 (§43.3), committed locally as `8d23b8d` and `b6c3444`; the focused Stage B on Windows PostgreSQL 16.16 passed:** all 10 openings that were due while a repeat was pending were refused (§43.9). Not run: Linux, the full regression. What follows describes the state before it.
 
 The evidence is withdrawn at the first difference, but nothing asks the monitor when the scheduler of an Authority that **already publishes** opens a round. Lease acquisition, readiness and the identity runtime do ask. Only the drain stops new rounds, and it begins when the repeat has ended without a pass.
 
@@ -3109,7 +3109,7 @@ The evidence is withdrawn at the first difference, but nothing asks the monitor 
 
 ## 43. D-6: the database admits rounds and stakes (Migration 0014, Stages A and B, 2026-12-30)
 
-**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (§43.9). The publication gate was corrected afterwards (§43.11). Stake visibility is open (§43.10).** No full regression, no Linux run, no performance qualification. This replaces what §39.10 and §42 say about D-6 not being run on PostgreSQL. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Local play-money development only. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (§43.9). The publication gate was corrected afterwards (§43.11). Stake visibility is open (§43.10).** No full regression, no Linux run, no performance qualification. Committed locally as `8d23b8d`, the gate correction as `b6c3444`; not pushed. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Local play-money development only. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 43.1 Rounds
 
@@ -3209,6 +3209,16 @@ No table, column, index or table privilege changes. Both functions run with the 
 1. **A queued opening: corrected (§43.11).** Stage B found that an opening that waited in the publication gate was still sent if the evidence was withdrawn meanwhile. Forced twice: the round was shown 7 ms and 39 ms after the withdrawal. From stored to shown it normally takes about 4 to 11 ms.
 2. **A stake for a round that nobody was shown.** Once an opening is stored, the database takes stakes for it, also if the Authority ends before showing it: until the lease expires (about 3 s with the test's timing) or the round is interrupted. After the recovery they are refused. The database does not know what was published. **Owner decision, 2026-12-30: a mandatory entry condition of P8-10.** New stakes only for a round whose opening was published and that is still eligible, through `mayStake`. Whether the database must enforce it too is to be assessed then.
 
+**Open requirements (owner, 2026-12-31).** The gate correction is accepted as a local development checkpoint only. **The requirement that no invalid opening is ever shown is NOT fully satisfied.**
+
+| Open                                                                                                             | Needed                                                |
+| ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| An opening is shown before the Authority has learned of a discrepancy that is already on record (41 ms observed) | A decision on closing or accepting the interval       |
+| The database takes stakes for a round that is stored but was not shown                                           | Solved before P8-10                                   |
+| `mayStake` is optional, and leaving it out allows stakes                                                         | Mandatory, before P8-10                               |
+| The database does not know what was published                                                                    | Assess a durable publication record (a new migration) |
+| `concurrent-ddl.test.ts`, case 12, sometimes runs into its time limit (§43.11)                                   | A correction of the test, not yet authorized          |
+
 ### 43.11 The publication gate checks openings (2026-12-30)
 
 **Published** means: the frame with the round's `round.betting` was handed to a listener. `PublicationGate` decides that once per round, for all spectators:
@@ -3241,3 +3251,89 @@ No table, column, index or table privilege changes. Both functions run with the 
 - **Not caused by this change:** case 12 of `concurrent-ddl.test.ts` failed twice and then passed. Its `VACUUM` waits to truncate `pg_shdepend` while the check under test holds a transaction open, and runs into its time limit. It happens only if that shared catalog has empty pages at its end (reproduced). The test is unchanged.
 - **Skipped:** 2 cases that change the whole cluster.
 - **Evidence** (outside the repository): `p89-d6-gate`.
+
+## 44. Property qualification: 100,000 operation sequences (2026-12-31)
+
+**Status: PASSED. 100,000 of 100,000 sequences, 10,000,000 operations, 0 failures; no production defect found.** Uncommitted, on top of `b6c3444`; only `test/ledger/property.test.ts` and the documentation changed. **This is no PostgreSQL evidence:** the store is the in-memory oracle (§44.4). **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 44.1 What a sequence is
+
+- **100 operations** by four players: two with AQC, two with test currencies whose amounts reach the representability bound.
+- **Operations:** initial grants, replenishments, stakes, cash-outs, jackpots, losses, voids, balance reads, the clock (rarely backwards), and a new lease epoch.
+- **The reference model** predicts every outcome on its own. The approved values are literals in the test: 1,000.00 AQC once, 500.00 AQC, below 10.00 AQC, 24 hours. No production rule or constant is imported.
+- **After every operation:** balances, sequence numbers, transaction count, house, escrow and issuance equal the model's, and every currency sums to zero.
+- **After every sequence:** the full reconciliation finds nothing, and the grants on record are read directly: at most one initial grant per player, exact amounts, 24 hours apart.
+- **Faults** hit about 1 % of the operations: the store is unreachable, or a COMMIT gets no answer and was or was not applied. Most of these commands are sent again, some of them by the next lease holder.
+- **A failure** reports seed, sequence and step, and is reduced to the few steps that still fail the same way.
+
+### 44.2 Running it
+
+```sh
+# Routine: 1,000 sequences and the concurrent batches (part of npm test, a few seconds)
+npx vitest run test/ledger/property.test.ts
+# One range (first index : count); its record goes to an existing directory, never over an old one
+LEDGER_PROPERTY_RANGE=0:5000 LEDGER_PROPERTY_OUT=<dir> npx vitest run test/ledger/property.test.ts
+# All ranges done: each index of 0 to 99,999 exactly once, passed, coverage reached; prints the totals
+LEDGER_PROPERTY_VERIFY=<dir> npx vitest run test/ledger/property.test.ts --reporter=verbose
+# One sequence again
+LEDGER_PROPERTY_SEED=0x89a5eed1 LEDGER_PROPERTY_SEQUENCE=<index> npx vitest run test/ledger/property.test.ts
+```
+
+- **Seeds:** the first 16 bytes of the SHA-256 of `aquadive.ledger-property.v2|89a5eed1|serial|<index>`. The master seed is `0x89a5eed1`.
+- **Record of a range:** `.seq` has one line per sequence (index, seed, operations, SHA-256 of its transcript); `.json` has the counts, the hash of the `.seq` file, and a hash of the test, the oracle, the wallet and `src/ledger/`. The check refuses records of other code.
+- **Another machine** must give the same `.seq` files. Times and process numbers are only in the `.json` files.
+
+### 44.3 Results (Windows laptop, Node 24.21.0)
+
+| Run                                          | Sequences | Operations | Failed | Duration                    |
+| -------------------------------------------- | --------- | ---------- | ------ | --------------------------- |
+| Pilot, indices 100,000 to 101,999            | 2,000     | 200,000    | 0      | 5 s, 4 processes            |
+| **Primary, indices 0 to 99,999** (20 ranges) | 100,000   | 10,000,000 | 0      | 163 s, up to 4 processes    |
+| Repeat of 35,000 to 39,999 in a new process  | 5,000     | 500,000    | 0      | 22 s; record byte-identical |
+
+The pilot and the repeat do not count towards the 100,000. All 100,000 seeds and transcripts differ. SHA-256 over the primary `.seq` files in index order: `2f2a339136bcb38f9cd54f2415553fd2dc2a8fe6ec705740d8882f27c072653d`. A process used at most 131 MiB, and at least 1.2 GiB of memory stayed free.
+
+**Operations by outcome, primary run** ("other": malformed or not representable; "no answer": an injected fault):
+
+| Operation     | Total     | Applied   | Replayed | Conflict | Already settled | Unknown bet | Refused by a rule | Stale epoch | Other   | No answer |
+| ------------- | --------- | --------- | -------- | -------- | --------------- | ----------- | ----------------- | ----------- | ------- | --------- |
+| Initial grant | 419,930   | 185,061   | 127,820  | 86,108   |                 |             |                   | 310         | 16,671  | 3,960     |
+| Generic grant | 621,748   | 205,931   | 65,414   | 264,578  |                 |             | 12,875            | 1,058       | 66,468  | 5,424     |
+| Replenishment | 1,499,622 | 424,939   | 56,178   |          |                 |             | 952,264           | 1,545       | 50,164  | 14,532    |
+| Stake         | 3,255,184 | 1,986,641 | 391,372  | 173,075  |                 |             | 560,351           | 45,100      | 66,494  | 32,151    |
+| Cash-out      | 812,410   | 322,372   | 80,969   | 94,989   | 135,913         | 56,471      |                   | 8,926       | 105,516 | 7,254     |
+| Jackpot       | 413,195   | 106,985   | 26,953   | 37,924   | 147,931         | 57,039      |                   | 2,977       | 29,500  | 3,886     |
+| Loss          | 1,612,926 | 1,150,279 | 265,879  | 30,312   | 36,061          | 67,948      |                   | 13,599      | 33,139  | 15,709    |
+| Void          | 391,308   | 108,003   | 26,901   | 17,298   | 142,228         | 56,556      |                   | 3,000       | 33,808  | 3,514     |
+
+The rest: 340,434 balance reads, 505,488 clock steps, 127,755 epoch changes. "Refused by a rule" is, for a stake, too little balance; for a generic grant, a wrong initial AQC amount.
+
+| Required situation                                 | Count            |
+| -------------------------------------------------- | ---------------- |
+| Replenishment 1 ms before the 24 hours: refused    | 50,249           |
+| Exactly at 24 hours: credited                      | 117,514          |
+| 1 ms after: credited; later: credited              | 38,038; 95,557   |
+| First replenishment, no wait                       | 173,830          |
+| Balance 9.99: credited; balance 10.00: refused     | 123,911; 197,971 |
+| Refused: balance not low; 24 hours not over        | 435,436; 113,623 |
+| Refused: open bet; no initial grant                | 86,648; 316,557  |
+| A committed command sent again: always replayed    | 442,078          |
+| COMMIT applied, no answer, sent again: replayed    | 11,533           |
+| COMMIT not applied, no answer, sent again: applied | 9,516            |
+| Settlement that names another account: refused     | 87,362           |
+
+The test demands a minimum for 82 outcomes and situations, per 1,000 sequences and set before the pilot. Each was reached at least 2.2 times over.
+
+**Does it find errors?** In a copy outside the repository, 12 rules of the economy and the wallet were broken one at a time, for example the threshold, the 24 hours by 1 ms, an amount, or the replay. All 12 were found, within the first 5 sequences.
+
+**Two errors in the test itself** were found and corrected before the pilot, so no result had to be discarded: in the concurrent part the model named the sequence number of a balance too early, and balance reads were sent again as if they were commits.
+
+**Evidence** (outside the repository): `p89-property-100k`.
+
+### 44.4 Limits
+
+- **In memory only.** The oracle runs one unit at a time. Constraints, triggers, row locks, isolation, the lease and the round rules of 0014 are tested only by the PostgreSQL files, with far fewer operations.
+- **Sequences are serial.** Concurrent batches are in the routine test only (40 sequences, about 10,000 operations).
+- **A replenishment cannot conflict:** its key and the fixed amount are its whole content.
+- **Not covered:** payout calculation (P8-10), more than four players in one ledger, long histories, several units of one player at the database at once.
+- **Noticed while reading, not changed:** `reconcile()` accepts a replenishment if the player has an initial grant in any currency; the wallet requires one in AQC. The wallet is the stricter of the two, and AQC is the only permanent currency.
