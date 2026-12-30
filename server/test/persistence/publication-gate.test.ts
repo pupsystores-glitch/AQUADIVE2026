@@ -12,6 +12,8 @@ import { LeaseKeeper, type LeaseOptions, type LostReason } from "../../src/persi
 import {
   PublicationGate,
   type GateLease,
+  type GateOpening,
+  type GateOpenings,
   type RevokeReason,
 } from "../../src/persistence/publication-gate";
 import { describePg, freshDatabase, sleep, type TestDatabase } from "../helpers/pg";
@@ -42,12 +44,30 @@ class ScriptedLease implements GateLease {
   }
 }
 
+/** A frame of the broadcaster between two rounds, under a name. */
+const named = (name: string) =>
+  JSON.stringify({ name, join: false, events: [], state: { lastSeq: 0, round: null } });
+const nameOf = (frame: string) => (JSON.parse(frame) as { name: string }).name;
+/** For frames that open nothing. */
+const NO_OPENINGS: GateOpenings = {
+  mayPublish: () => "not-asked",
+  published: () => undefined,
+  withheld: () => undefined,
+};
+/** `wrap` for named frames. */
+const wrapNamed = (gate: PublicationGate, listener: (name: string) => void) => {
+  const l = gate.wrap((f) => listener(nameOf(f)));
+  return (name: string) => l(named(name));
+};
+
 function setup(opts: { now?: () => number; maxQueued?: number } = {}) {
   const lease = new ScriptedLease();
   const sent: string[] = [];
   const revokes: RevokeReason[] = [];
-  const gate = new PublicationGate(lease, { ...opts, onRevoked: (r) => revokes.push(r) });
-  const listener = gate.wrap((f) => sent.push(f));
+  const gate = new PublicationGate(lease, NO_OPENINGS, {
+    ...{ ...opts, onRevoked: (r) => revokes.push(r) },
+  });
+  const listener = wrapNamed(gate, (f) => sent.push(f));
   return { lease, sent, revokes, gate, listener };
 }
 
@@ -117,7 +137,7 @@ describe("publication gate (scripted lease): nothing leaves without a later proo
   it("a clock discontinuity in the middle of a delivery stops it at that frame", async () => {
     const { lease, sent, revokes, gate } = setup();
     let n = 0;
-    const listener = gate.wrap((f) => {
+    const listener = wrapNamed(gate, (f) => {
       sent.push(f);
       if (++n === 2) lease.clocksOk = false; // canPublish() fails before frame 3
     });
@@ -163,14 +183,237 @@ describe("publication gate (scripted lease): nothing leaves without a later proo
   it("a failing listener never blocks the others", async () => {
     const { lease, gate } = setup();
     const got: string[] = [];
-    gate.wrap(() => {
+    wrapNamed(gate, () => {
       throw new Error("socket gone");
     })("x");
-    gate.wrap((f) => got.push(f))("y");
+    wrapNamed(gate, (f) => got.push(f))("y");
     await lease.answer(true);
     await lease.answer(true);
     expect(got).toEqual(["y"]);
     expect(gate.state).toBe("open");
+  });
+});
+
+// ---- Openings (P8-9 D-6) ------------------------------------------------------------------------------
+
+const ROUND_2 = "b".repeat(64);
+const ended1 = { seq: 8, tick: 925, type: "round.ended", round: 1, outcome: "crash", reveal: "x" };
+const betting = (round: number, seq: number, tick = 925) => ({
+  ...{ seq, tick, type: "round.betting", round, roundId: ROUND_2, closesAtTick: tick + 300 },
+});
+const inRound = (number: number, phase = "betting") => ({ number, roundId: ROUND_2, phase });
+const update = (
+  events: (typeof ended1 | ReturnType<typeof betting>)[],
+  round: object | null,
+  lastSeq: number,
+  join = false,
+) =>
+  JSON.stringify({
+    ...{ t: "spectate.update", v: 0, join, events },
+    state: {
+      state: "running",
+      tick: 930,
+      lastSeq,
+      lastRound: 2,
+      round,
+      halting: null,
+      halted: null,
+    },
+  });
+/** The end of round 1 and, on the same tick, the opening of round 2. */
+const OPENING = update([ended1, betting(2, 9)], inRound(2), 9);
+const BETWEEN = {
+  ...{ state: "running", tick: 925, lastSeq: 8, lastRound: 1 },
+  ...{ round: null, halting: null, halted: null },
+};
+const CUT = { t: "spectate.update", v: 0, join: false, events: [ended1], state: BETWEEN };
+
+/** Round 1 has been published; `listeners` spectators and the witness, called as the broadcaster does. */
+async function opened(listeners = 2) {
+  const lease = new ScriptedLease();
+  const log: string[] = [];
+  const evidence = { answer: (): string | null => null };
+  const revokes: RevokeReason[] = [];
+  const withheld: [GateOpening, string][] = [];
+  const gate = new PublicationGate(
+    {
+      ...{ fenceAfterMs: lease.fenceAfterMs, confirm: () => lease.confirm() },
+      get state() {
+        return lease.state;
+      },
+      canPublish: () => (log.push("lease"), lease.canPublish()),
+      revoke: (r) => lease.revoke(r),
+    },
+    {
+      mayPublish: () => (log.push("ask"), evidence.answer()),
+      published: (r) => void log.push(`published ${r}`),
+      withheld: (o, reason) => void withheld.push([o, reason]),
+    },
+    { onRevoked: (r) => revokes.push(r) },
+  );
+  const got: string[][] = Array.from({ length: listeners }, () => []);
+  const spectators = got.map((frames, i) =>
+    gate.wrap((f) => {
+      log.push(`send ${i}`);
+      frames.push(f);
+    }),
+  );
+  const broadcast = (frame: string) => [gate.witness, ...spectators].forEach((l) => l(frame));
+  broadcast(update([betting(1, 3, 240)], inRound(1), 3));
+  await Promise.resolve();
+  await lease.answer(true);
+  await gate.idle();
+  expect(gate.stats()).toMatchObject({ published: 1, withheld: null, queued: 0 });
+  for (const frames of got) frames.length = 0;
+  log.length = 0;
+  return { lease, log, evidence, revokes, withheld, gate, got, spectators, broadcast };
+}
+
+describe("publication gate: openings", () => {
+  it("a valid opening: one confirmation, then lease, evidence and every hand-over in one turn", async () => {
+    const t = await opened();
+    t.broadcast(OPENING);
+    await sleep(5);
+    expect(t.lease.pending).toHaveLength(1);
+    expect(t.got).toEqual([[], []]);
+    t.log.length = 0;
+    t.lease.pending.shift()!(true);
+    await Promise.resolve(); // microtasks only: no I/O, no timer
+    await t.gate.idle();
+    expect(t.log).toEqual([
+      ...["lease", "ask", "published 2"], // to the witness, which sends nothing
+      ...["lease", "send 0", "lease", "send 1"],
+    ]);
+    expect(t.got).toEqual([[OPENING], [OPENING]]); // unchanged
+    expect(t.gate.stats()).toMatchObject({ confirmations: 2, published: 2, withheld: null });
+    expect([t.withheld, t.revokes]).toEqual([[], []]);
+  });
+
+  it.each([
+    ["privilege evidence", () => "privilege-evidence", "privilege-evidence"],
+    ["the ledger verification", () => "ledger-verification", "ledger-verification"],
+    [
+      "a check that throws",
+      () => {
+        throw new Error("x");
+      },
+      "check-failed",
+    ],
+  ])("withdrawn by %s: only what came before the opening leaves", async (_by, answer, reason) => {
+    // In the very turn of the hand-over, so that only the last question can see it; or before.
+    for (const early of [false, true]) {
+      const t = await opened();
+      t.broadcast(OPENING);
+      await sleep(5);
+      t.evidence.answer = answer;
+      if (early) await sleep(5);
+      expect(t.withheld).toHaveLength(early ? 1 : 0);
+      await t.lease.answer(true);
+      expect(t.got.map((g) => g.map((f) => JSON.parse(f)))).toEqual([[CUT], [CUT]]);
+      expect(t.withheld).toEqual([[{ chainRound: 2, seq: 9, tick: 925 }, reason]]);
+      expect(t.gate.stats()).toMatchObject({ state: "open", published: 1, withheld: 2 });
+    }
+  });
+
+  it("evidence that went and came back while the opening waited has withdrawn it, for good", async () => {
+    const t = await opened();
+    t.broadcast(OPENING);
+    await sleep(5);
+    t.evidence.answer = () => "privilege-evidence";
+    await new Promise((r) => setImmediate(r)); // one turn of the event loop
+    t.evidence.answer = () => null;
+    t.lease.pending.shift()!(true);
+    await t.gate.idle();
+    t.broadcast(update([], inRound(2), 9));
+    while (t.lease.pending.length > 0) await t.lease.answer(true);
+    for (const g of t.got) {
+      expect(g.map((f) => JSON.parse(f))).toEqual([CUT, { ...CUT, events: [] }]);
+    }
+    expect(t.withheld).toHaveLength(1);
+  });
+
+  it("no queued or later frame shows a withdrawn round, a join frame included", async () => {
+    const t = await opened(1);
+    t.broadcast(update([{ ...ended1, seq: 7, type: "round.crashed" }], inRound(1, "crashed"), 7));
+    t.broadcast(OPENING);
+    t.broadcast(update([{ ...betting(2, 10), type: "round.dive" }], inRound(2, "diving"), 10));
+    t.spectators[0]!(update([], inRound(2), 10, true));
+    t.evidence.answer = () => "ledger-verification";
+    while (t.lease.pending.length > 0) await t.lease.answer(true);
+    t.broadcast(update([betting(3, 14)], inRound(3), 14)); // whatever may come
+    while (t.lease.pending.length > 0) await t.lease.answer(true);
+    const frames = t.got[0]!.map((f) => JSON.parse(f));
+    expect(frames).toMatchObject([
+      { events: [{ seq: 7 }], state: { lastSeq: 7, round: { number: 1 } } }, // from before it
+      CUT,
+      { events: [], state: BETWEEN, join: false },
+      { events: [], state: BETWEEN, join: true },
+      { events: [], state: BETWEEN, join: false },
+    ]);
+    expect(t.got[0]!.slice(1).join()).not.toMatch(new RegExp(`betting|${ROUND_2}`));
+    expect([t.withheld.length, t.revokes]).toEqual([1, []]);
+  });
+
+  it("a lease lost before the hand-over: nothing leaves, and it is no withdrawal", async () => {
+    for (const how of ["clocks", "refused"] as const) {
+      const t = await opened();
+      t.broadcast(OPENING);
+      await sleep(5);
+      if (how === "clocks") t.lease.clocksOk = false;
+      else t.lease.state = "lost";
+      await t.lease.answer(how === "clocks");
+      expect([t.got, t.withheld]).toEqual([[[], []], []]);
+      expect(t.revokes).toEqual([how === "clocks" ? "lease-lost" : "confirm-refused"]);
+      const { length } = t.log;
+      await sleep(5);
+      expect(t.log).toHaveLength(length); // it is asked no more
+    }
+  });
+
+  it("a published round plays on, whatever the evidence says", async () => {
+    const t = await opened(1);
+    t.evidence.answer = () => "privilege-evidence";
+    const dive = update([{ ...ended1, seq: 4, type: "round.dive" }], inRound(1, "diving"), 4);
+    t.broadcast(dive);
+    await t.lease.answer(true);
+    expect(t.got).toEqual([[dive]]);
+    expect(t.log).not.toContain("ask");
+  });
+
+  it("nobody watches: the round is decided all the same; a later spectator sees only a decided one", async () => {
+    const t = await opened(0);
+    t.gate.witness(update([], inRound(1), 5)); // opens nothing: not queued
+    expect(t.gate.stats().queued).toBe(0);
+    t.gate.witness(OPENING);
+    t.evidence.answer = () => "privilege-evidence";
+    await sleep(0);
+    await t.lease.answer(true);
+    expect(t.withheld).toHaveLength(1);
+    const late: string[] = [];
+    t.gate.wrap((f) => late.push(f))(update([], inRound(2), 9, true));
+    await t.lease.answer(true);
+    expect(late.map((f) => JSON.parse(f).state)).toEqual([BETWEEN]);
+  });
+
+  it.each([
+    ["is unreadable", "{"],
+    ["has no state", "{}"],
+    ["opens two rounds", update([betting(2, 9), betting(3, 14)], inRound(3), 14)],
+    ["shows a round whose opening never came", update([], inRound(2), 9)],
+  ])("a frame that %s ends the publishing", async (_what, frame) => {
+    const t = await opened();
+    t.spectators[0]!(frame);
+    expect(t.revokes).toEqual(["frame-unexpected"]);
+    expect(t.lease.revoked).toEqual(["publication-unconfirmed"]);
+    expect(t.got).toEqual([[], []]);
+  });
+
+  it("without a check no gate can be made", () => {
+    for (const openings of [undefined, {}, { mayPublish: true }]) {
+      expect(() => new PublicationGate(new ScriptedLease(), openings as never)).toThrow(
+        "no-admission-check",
+      );
+    }
   });
 });
 
@@ -210,8 +453,8 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
     const probe = db.pool({ max: 1 });
     const before = (await probe.query("SELECT renewals FROM authority_lease")).rows[0].renewals;
     const sent: string[] = [];
-    const gate = new PublicationGate(k);
-    const l = gate.wrap((f) => sent.push(f));
+    const gate = new PublicationGate(k, NO_OPENINGS);
+    const l = wrapNamed(gate, (f) => sent.push(f));
     l("a");
     l("b");
     await gate.idle();
@@ -230,8 +473,8 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
       await blocker.query("SELECT 1 FROM authority_lease WHERE game = 'aquadive' FOR UPDATE");
       const sent: string[] = [];
       const revokes: RevokeReason[] = [];
-      const gate = new PublicationGate(k, { onRevoked: (r) => revokes.push(r) });
-      gate.wrap((f) => sent.push(f))("queued-before-takeover");
+      const gate = new PublicationGate(k, NO_OPENINGS, { onRevoked: (r) => revokes.push(r) });
+      wrapNamed(gate, (f) => sent.push(f))("queued-before-takeover");
       await sleep(300); // the confirmation UPDATE now waits for the row lock
       expect(sent).toEqual([]);
       await auditedAcquire(blocker, "standby-x"); // within the blocker's open transaction
@@ -251,8 +494,8 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
     await leasePool.end(); // every later lease statement fails
     const sent: string[] = [];
     const revokes: RevokeReason[] = [];
-    const gate = new PublicationGate(k, { onRevoked: (r) => revokes.push(r) });
-    gate.wrap((f) => sent.push(f))("f");
+    const gate = new PublicationGate(k, NO_OPENINGS, { onRevoked: (r) => revokes.push(r) });
+    wrapNamed(gate, (f) => sent.push(f))("f");
     await gate.idle();
     expect(sent).toEqual([]);
     expect(revokes).toEqual(["confirm-failed"]);
@@ -263,8 +506,8 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
     const { k } = await keeper("gate-pause");
     const sent: string[] = [];
     const revokes: RevokeReason[] = [];
-    const gate = new PublicationGate(k, { onRevoked: (r) => revokes.push(r) });
-    gate.wrap((f) => sent.push(f))("built-before-pause");
+    const gate = new PublicationGate(k, NO_OPENINGS, { onRevoked: (r) => revokes.push(r) });
+    wrapNamed(gate, (f) => sent.push(f))("built-before-pause");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, FAST.fenceAfterMs + 500);
     await gate.idle();
     expect(sent).toEqual([]);
@@ -282,8 +525,10 @@ describePg("publication gate on a real PostgreSQL (OD-18.10)", () => {
     expect(k.canPublish()).toBe(true); // the local clocks alone would still allow publishing
     const sent: string[] = [];
     const revokes: RevokeReason[] = [];
-    const gate = new PublicationGate(k, { now: () => t, onRevoked: (r) => revokes.push(r) });
-    gate.wrap((f) => sent.push(f))("stale");
+    const gate = new PublicationGate(k, NO_OPENINGS, {
+      ...{ now: () => t, onRevoked: (r) => revokes.push(r) },
+    });
+    wrapNamed(gate, (f) => sent.push(f))("stale");
     await gate.idle();
     expect(sent).toEqual([]);
     expect(revokes).toEqual(["confirm-refused"]);

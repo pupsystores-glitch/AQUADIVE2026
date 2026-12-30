@@ -3109,7 +3109,7 @@ The evidence is withdrawn at the first difference, but nothing asks the monitor 
 
 ## 43. D-6: the database admits rounds and stakes (Migration 0014, Stages A and B, 2026-12-30)
 
-**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (§43.9). Two gaps are open (§43.10).** No full regression, no Linux run, no performance qualification. This replaces what §39.10 and §42 say about D-6 not being run on PostgreSQL. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Local play-money development only. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED; the focused Stage B run on Windows PostgreSQL 16.16 passed (§43.9). The publication gate was corrected afterwards (§43.11). Stake visibility is open (§43.10).** No full regression, no Linux run, no performance qualification. This replaces what §39.10 and §42 say about D-6 not being run on PostgreSQL. SHA-256 of migration 0014: `4cc7d3829ccf171e8d2f98639e65ec99251a020796dde9e01e8cbdcb92789a85`. Local play-money development only. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 43.1 Rounds
 
@@ -3144,7 +3144,7 @@ An opening is always a transaction of its own. What came before it, the end of t
 | Situation                                  | Result                                                                                                                                     |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | Refused by the Authority or the database   | The previous round's end is stored and shown. The new round becomes `interrupted` (`opening-refused`), never shown. Drain                  |
-| Evidence lost after the opening was stored | The round becomes `interrupted` (`opening-withdrawn`), never shown. Drain                                                                  |
+| Evidence lost after the opening was stored | The round becomes `interrupted` (`opening-withdrawn`), never shown, also if its frame already waits in the gate (§43.11). Drain            |
 | COMMIT of the opening without an answer    | Not a refusal: nothing is shown or repeated, the broadcast ends, exit 3. The next Authority's recovery interrupts the round, stored or not |
 | Refused before the broadcaster runs        | The process ends at once and releases the lease. A round that was stored is interrupted by the next Authority's recovery                   |
 | Marking the refused round fails            | The broadcast ends without a release. Recovery interrupts the round                                                                        |
@@ -3167,7 +3167,7 @@ No table, column, index or table privilege changes. Both functions run with the 
 ### 43.7 Limits
 
 - **From the read to the commit.** The evidence is read in one statement of the writing transaction. A discrepancy or an expiry that comes between that read and the COMMIT does not undo the write; it stops the next one. This is **not a commit-time guarantee**. A lock shared with the verifier would close the interval, but needs new privileges: to be evaluated before any deployment.
-- **From the check to the socket.** The publication gate still waits for its proof of the lease after the frame was built. Evidence lost in that time does not hold the frame back (§43.10).
+- **What the Authority has not read yet.** It reads the verifier's records once a second. A discrepancy that was recorded but not read yet does not hold an opening back (§43.11). The database refuses new stakes and openings from the record on.
 - **The database does not see the privilege evidence** of the Authority's process. That part binds only an Authority that runs this code.
 - **The scheduler does not know of a refusal.** The refused round runs on in its process, unseen, until the reveals are stored and it is stopped.
 - **Stakes of one round take turns** from the lock on the round's row to their COMMIT. That keeps constant stakes from holding up the closing of the betting (a shared lock did, §43.9), and limits how many stakes a round can take per second. Accepted provisionally, for isolated development only (owner, 2026-12-30); the final decision needs the Linux performance qualification with concurrent stakes and settlements.
@@ -3204,7 +3204,40 @@ No table, column, index or table privilege changes. Both functions run with the 
 - **Suspended process (Windows):** takeover 6.1 s after the freeze, no frame after the resume, exit 5.
 - **Evidence** (outside the repository): `p89-d6-stage-b`, 152 files, SHA-256 of its `SHA256SUMS` `6eb7a7733102ce2ae3492e34c491d67972a560b47dcfcca5ec7fc5b4cb5ef7be`.
 
-### 43.10 Open gaps
+### 43.10 Gaps found in Stage B
 
-1. **A queued opening.** An opening that waits in the publication gate is still sent if the evidence is withdrawn meanwhile. Forced twice: the round was shown 7 ms and 39 ms after the withdrawal. From stored to shown it normally takes about 4 to 11 ms. **Owner decision, 2026-12-30: to be corrected;** a last synchronous check right before the opening is sent.
+1. **A queued opening: corrected (§43.11).** Stage B found that an opening that waited in the publication gate was still sent if the evidence was withdrawn meanwhile. Forced twice: the round was shown 7 ms and 39 ms after the withdrawal. From stored to shown it normally takes about 4 to 11 ms.
 2. **A stake for a round that nobody was shown.** Once an opening is stored, the database takes stakes for it, also if the Authority ends before showing it: until the lease expires (about 3 s with the test's timing) or the round is interrupted. After the recovery they are refused. The database does not know what was published. **Owner decision, 2026-12-30: a mandatory entry condition of P8-10.** New stakes only for a round whose opening was published and that is still eligible, through `mayStake`. Whether the database must enforce it too is to be assessed then.
+
+### 43.11 The publication gate checks openings (2026-12-30)
+
+**Published** means: the frame with the round's `round.betting` was handed to a listener. `PublicationGate` decides that once per round, for all spectators:
+
+- **The last check.** When the lease's confirmation has arrived, the gate checks the lease and asks `mayOpen()` again (§43.3), both synchronous. Nothing is awaited between the answers and the hand-over.
+- **While the opening waits,** `mayOpen()` is asked in every turn of the event loop. Evidence that went and came back meanwhile has still withdrawn the opening.
+- **A withdrawal is final.** From then on nothing from that opening on leaves the gate: not in frames that are queued, not in later ones, not for a spectator who joins. Such a frame carries only the events before the opening, so the previous round's end and its disclosures arrive, and the state between the two rounds. The frame format is unchanged.
+- **Then as in §43.4:** the round becomes `interrupted` (`opening-withdrawn`), the reveals still due are stored, the scheduler is stopped, exit 3 or 9. Nothing is tried again.
+- **Until the gate has decided,** the source reads no further events. Nothing more of the round is stored or shown. Reveals of earlier rounds go on.
+- **Nobody watches:** `gate.witness` queues each opening for nobody, so that it is decided all the same. It costs one confirmation per round.
+- **A published round plays on,** whatever the evidence says later.
+- **A lost lease is no withdrawal.** Nothing more is sent, and the next Authority's recovery interrupts the round (`authority-failover`). The same follows if the COMMIT of the withdrawal gets no answer.
+- **Ends the publishing:** a frame the gate cannot read, two undecided openings at once, or a round whose opening never came by.
+
+**Limits:**
+
+- A withdrawal counts from when the Authority knows of it. In one run a discrepancy was recorded while the opening waited, but not read yet: the round was shown 41 ms later.
+- If reading and storing fall behind by a whole betting window, the withdrawal can no longer be recorded. The Authority then ends (exit 3) and recovery interrupts the round.
+
+**Results (Windows, 2026-12-30 and 31; focused, no full regression):**
+
+| Run                                                                  | Passed | Failed | Skipped |
+| -------------------------------------------------------------------- | ------ | ------ | ------- |
+| 7 files against PostgreSQL 16.16, final code                         | 205    | 0      | 2       |
+| 9 further unit files without a database                              | 253    | 0      | 0       |
+| Faulty variants of the gate and the source that the tests must catch | 8 of 8 |        |         |
+
+- **The two scenarios of Stage B,** repeated on PostgreSQL with a real catalog repeat, confirmation 7 ms and 39 ms after the withdrawal, the repeat pending or already passed: all 4 refused, never shown.
+- **Real processes:** 12 openings whose evidence was gone, as far as the Authority knew, before they were sent: 12 refused, 0 shown. In 6 of them the gate's own state was recorded and shows that the gate refused. In 4 crashes between storing and showing, recovery interrupted the round.
+- **Not caused by this change:** case 12 of `concurrent-ddl.test.ts` failed twice and then passed. Its `VACUUM` waits to truncate `pg_shdepend` while the check under test holds a transaction open, and runs into its time limit. It happens only if that shared catalog has empty pages at its end (reproduced). The test is unchanged.
+- **Skipped:** 2 cases that change the whole cluster.
+- **Evidence** (outside the repository): `p89-d6-gate`.

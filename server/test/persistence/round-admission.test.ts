@@ -28,6 +28,7 @@ import {
   type LedgerQueryResult,
 } from "../../src/persistence/ledger-store";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
+import { PublicationGate, type GateLease } from "../../src/persistence/publication-gate";
 import { PrivilegeMonitor } from "../../src/persistence/privilege-monitor";
 import { CATALOG_STAMP_SQL } from "../../src/persistence/privilege-policy";
 import { ROLES } from "../../src/persistence/roles";
@@ -265,8 +266,39 @@ class ScriptedDatabase {
   }
 }
 
+/** `lease`, whose confirmations wait while `hold` is set: a frame then stays queued in the gate. */
+function heldConfirm(lease: Pick<GateLease, "canPublish"> & Partial<GateLease>) {
+  const gate = { hold: null as Promise<void> | null, waiting: false };
+  const held: GateLease = {
+    fenceAfterMs: 2_000,
+    get state() {
+      return lease.state ?? "held";
+    },
+    canPublish: () => lease.canPublish(),
+    revoke: (r) => lease.revoke?.(r),
+    confirm: async () => {
+      if (gate.hold !== null) {
+        gate.waiting = true;
+        await gate.hold;
+        gate.waiting = false;
+      }
+      return lease.confirm === undefined ? true : lease.confirm();
+    },
+  };
+  /** The next frames wait until the function it returns is called. */
+  const block = () => {
+    let release = () => undefined as void;
+    gate.hold = new Promise<void>((r) => (release = r));
+    return () => {
+      gate.hold = null;
+      release();
+    };
+  };
+  return { held, gate, block };
+}
+
 /** Everything between the scheduler and the spectators, with `mayOpen` in the test's hands. */
-function pipeline(n = 3, singleTrip = true) {
+function pipeline(n = 3, singleTrip = true, gated = false) {
   const database = new ScriptedDatabase();
   const relay = new Relay(rounds(n));
   const store = new RoundStore(database.lease, { singleTrip });
@@ -282,14 +314,23 @@ function pipeline(n = 3, singleTrip = true) {
     intervalMs: 100_000,
     onFailure: (why) => void failures.push(why),
   });
-  broadcaster.subscribe((f) => void frames.push(JSON.parse(f)));
+  const confirm = heldConfirm(database.lease);
+  const spectator = (f: string) => void frames.push(JSON.parse(f));
+  let gate: PublicationGate | null = null;
+  if (gated) {
+    gate = new PublicationGate(confirm.held, source.publication());
+    broadcaster.subscribe(gate.witness);
+  }
+  broadcaster.subscribe(gate === null ? spectator : gate.wrap(spectator));
   return {
+    ...{ gate, confirm },
     ...{ database, relay, store, evidence, refusals, source, frames, failures, broadcaster },
     shown: () => frames.flatMap((f) => f.events),
     poll: async () => {
       if (broadcaster.state === "idle") broadcaster.start();
       await broadcaster.poll();
       await broadcaster.poll(); // the first may have joined the one of start()
+      if (confirm.gate.hold === null) await gate?.idle();
     },
   };
 }
@@ -455,6 +496,106 @@ describe.each([true, false])("rounds and openings (scripted; one round trip: %s)
       expect(p.shown().at(-1)).toMatchObject({ type, round: 1 });
     }
     expect([p.refusals, p.failures, p.database.state.get(1)]).toEqual([[], [], "ended"]);
+  });
+});
+
+describe("openings that wait in the publication gate (scripted)", () => {
+  /** Round 1 is about to end, and the frame with that end and the opening of round 2 is queued. */
+  async function queued() {
+    const p = started(pipeline(3, true, true));
+    p.relay.upTo("round.crashed", 1);
+    await p.poll();
+    expect(opensOf(p.shown())).toEqual([1]);
+    const release = p.confirm.block();
+    p.relay.upTo("round.betting", 2);
+    await p.poll();
+    expect(p.confirm.gate.waiting).toBe(true);
+    expect([p.database.state.get(1), p.database.state.get(2)]).toEqual(["ended", "betting"]);
+    return { ...p, release };
+  }
+
+  it("still valid: sent, in order, and the round plays on; nothing of it is stored before that", async () => {
+    const p = await queued();
+    p.relay.upTo("round.dive", 2);
+    p.relay.revealed.add(1);
+    await p.poll();
+    // The previous round's reveal does not wait.
+    expect(p.database.writes.slice(-2)).toEqual(["betting 2", "reveal 1"]);
+    expect(p.shown().at(-1)).toMatchObject({ type: "round.crashed", round: 1 });
+    p.release();
+    await p.gate!.idle();
+    expect(opensOf(p.shown())).toEqual([1, 2]);
+    await p.poll();
+    p.relay.upTo("round.betting", 3);
+    await p.poll();
+    expect(opensOf(p.shown())).toEqual([1, 2, 3]);
+    expect(p.shown().map((ev) => ev.seq)).toEqual(p.shown().map((_, i) => i + 1));
+    expect([p.refusals, p.failures, p.relay.log]).toEqual([[], [], []]);
+  });
+
+  it.each(["privilege-evidence", "ledger-verification"])(
+    "withdrawn (%s): round 1's end and reveal stand, round 2 is interrupted and never shown",
+    async (reason) => {
+      const p = await queued();
+      p.evidence.answer = () => reason;
+      await sleep(5);
+      expect(p.refusals).toMatchObject([{ chainRound: 2, reason, stored: true }]);
+      p.evidence.answer = () => null; // valid again: too late
+      p.relay.upTo("round.betting", 3); // and the scheduler plays on
+      p.release();
+      await p.gate!.idle();
+      await p.poll();
+      expect([p.database.state.get(1), p.database.state.get(2)]).toEqual(["ended", "interrupted"]);
+      expect(p.shown().at(-1)).toMatchObject({ type: "round.ended", round: 1 });
+      expect(p.relay.log).toEqual([]); // round 1's reveal is still due
+      p.relay.revealed.add(1);
+      await p.poll();
+      await p.poll();
+      const late: string[] = [];
+      p.broadcaster.subscribe(p.gate!.wrap((f) => late.push(f)));
+      await p.gate!.idle();
+      const { writes } = p.database;
+      expect(writes.slice(writes.indexOf("betting 2") + 1)).toEqual([
+        ...["withdrawn 2", "reveal 1", "halted"],
+      ]);
+      expect(p.relay.log).toEqual(["stop"]);
+      expect(p.source.stats).toMatchObject({ revealsStored: 1, pendingReveals: 0, revealsLost: 0 });
+      expect(opensOf(p.shown())).toEqual([1]);
+      expect(p.shown().map((ev) => ev.seq)).toEqual(p.shown().map((_, i) => i + 1));
+      for (const { state } of [...p.frames.slice(-3), JSON.parse(late[0]!)]) {
+        expect(state).toMatchObject({ round: null, lastRound: 1, lastSeq: p.shown().length });
+      }
+      expect(p.database.lastSeq).toBe(p.relay.visible);
+      expect([p.failures, p.broadcaster.state, p.gate!.state]).toEqual([[], "running", "open"]);
+    },
+  );
+
+  it("the withdrawal's COMMIT got no answer: not repeated, nothing shown; recovery follows", async () => {
+    for (const applied of [true, false]) {
+      const p = await queued();
+      p.database.loseCommit = { write: "withdrawn 2", applied };
+      p.evidence.answer = () => "privilege-evidence";
+      await sleep(5);
+      p.release();
+      await p.gate!.idle();
+      await p.poll();
+      expect(p.failures).toEqual(["source-failed"]);
+      expect(opensOf(p.shown())).toEqual([1]);
+      expect(p.database.state.get(2)).toBe(applied ? "interrupted" : "betting");
+      expect(p.database.writes.filter((w) => w === "withdrawn 2")).toHaveLength(applied ? 1 : 0);
+    }
+  });
+
+  it("the lease is lost: nothing more is shown or stored; the round is left to recovery", async () => {
+    const p = await queued();
+    p.database.publishes = false;
+    p.release();
+    await p.gate!.idle();
+    await p.poll();
+    expect(p.gate!.stats()).toMatchObject({ state: "revoked", revokeReason: "lease-lost" });
+    expect(opensOf(p.shown())).toEqual([1]);
+    expect(p.shown().at(-1)).toMatchObject({ type: "round.crashed", round: 1 });
+    expect([p.database.state.get(2), p.refusals]).toEqual(["betting", []]);
   });
 });
 
@@ -635,6 +776,9 @@ describe("A10 at the round boundary (real PrivilegeMonitor, scripted catalog)", 
     expect(code).toContain(
       "new FencedRoundSource(relay, store, lease, chain.chainId, { mayOpen, onRefused })",
     );
+    expect(code).toContain("new PublicationGate(lease, source.publication(), {");
+    expect(code).toMatch(/broadcaster\.subscribe\(gate\.witness\);.*broadcaster\.start\(\);/);
+    expect(code.match(/broadcaster\.subscribe\((?!gate\.(wrap|witness)\b)/)).toBeNull();
     expect(code).not.toMatch(/reconcile["'\s:]|args\.reconcile/);
   });
 });
@@ -1286,7 +1430,7 @@ describePg("openings through the store and the source on PostgreSQL", () => {
     await Promise.all(dbs.map((d) => d.drop()));
   });
 
-  async function setup(singleTrip: boolean) {
+  async function setup(singleTrip: boolean, gated = false) {
     const db = await freshDatabase();
     dbs.push(db);
     const admin = db.pool({ max: 2 });
@@ -1312,11 +1456,19 @@ describePg("openings through the store and the source on PostgreSQL", () => {
       ...{ intervalMs: 100_000, onFailure: (why) => void failures.push(why) },
     });
     running.push(broadcaster);
-    broadcaster.subscribe((f) => void shown.push(...(JSON.parse(f) as { events: Ev[] }).events));
+    const confirm = heldConfirm(lease);
+    const spectator = (f: string) => void shown.push(...(JSON.parse(f) as { events: Ev[] }).events);
+    let gate: PublicationGate | null = null;
+    if (gated) {
+      gate = new PublicationGate(confirm.held, source.publication());
+      broadcaster.subscribe(gate.witness);
+    }
+    broadcaster.subscribe(gate === null ? spectator : gate.wrap(spectator));
     broadcaster.start();
     const poll = async () => {
       await broadcaster.poll();
       await broadcaster.poll();
+      if (confirm.gate.hold === null) await gate?.idle();
     };
     const states = async () =>
       (
@@ -1338,7 +1490,18 @@ describePg("openings through the store and the source on PostgreSQL", () => {
       failures,
       poll,
       states,
+      gate: gate!,
+      confirm,
     };
+  }
+  /** Round 1 is shown; the frame with its end and the opening of round 2 waits in the gate. */
+  async function queued(t: Awaited<ReturnType<typeof setup>>) {
+    const release = t.confirm.block();
+    t.relay.upTo("round.betting", 2);
+    await t.poll();
+    expect(t.confirm.gate.waiting).toBe(true);
+    expect(await t.states()).toMatchObject([ROUND_1, { r: 2, state: "betting", opened: true }]);
+    return release;
   }
   const ROUND_1 = { r: 1, state: "ended", why: null, opened: true };
 
@@ -1427,6 +1590,125 @@ describePg("openings through the store and the source on PostgreSQL", () => {
       monitor.stop();
     }
     await t.lease.release();
+  }, 60_000);
+
+  // Stage B saw the opening 7 ms and 39 ms after the evidence had gone (README §43.10).
+  it.each([
+    [7, "is still pending", false],
+    [39, "is still pending", false],
+    [7, "has passed", true],
+    [39, "has passed", true],
+  ])(
+    "A10 while the opening waits in the gate, confirmed %i ms later, the repeat %s: never shown",
+    async (ms, _name, passed) => {
+      const t = await setup(true, true);
+      const { held, pool } = heldRepeat(t.db.rolePool("app", { max: 1 }), async () => {
+        await until(() => t.confirm.gate.waiting); // the opening was stored, asked for and queued
+        await t.admin.query(
+          "GRANT DELETE ON rounds TO aquadive_app; REVOKE DELETE ON rounds FROM aquadive_app",
+        );
+      });
+      const monitor = new PrivilegeMonitor(pool, {
+        ...{ role: "app", migrations: readMigrations(MIGRATIONS) },
+      });
+      try {
+        expect(await monitor.start()).toEqual({ status: "pass" });
+        t.evidence.answer = () => (monitor.fresh() ? null : "privilege-evidence");
+        t.relay.upTo("round.crashed", 1);
+        await t.poll();
+        expect(opensOf(t.shown)).toEqual([1]);
+        held.armed = true;
+        const asked = monitor.verifyNow();
+        const release = await queued(t);
+        await until(() => held.waiting); // the evidence has gone
+        expect(monitor.fresh()).toBe(false);
+        const gone = performance.now();
+        if (passed) {
+          held.release();
+          expect(await asked).toEqual({ status: "pass" });
+          expect(monitor.fresh()).toBe(true);
+        }
+        while (performance.now() - gone < ms) await sleep(1);
+        expect(t.confirm.gate.waiting).toBe(true);
+        release();
+        await t.gate.idle();
+        held.release();
+        expect(await asked).toEqual({ status: "pass" });
+        t.relay.revealed.add(1);
+        t.relay.upTo("round.betting", 3);
+        await t.poll();
+        await t.poll();
+        expect(t.refusals).toEqual([{ chainRound: 2, reason: "privilege-evidence", stored: true }]);
+        expect(t.gate.stats()).toMatchObject({ state: "open", published: 1, withheld: 2 });
+        expect(opensOf(t.shown)).toEqual([1]);
+        expect(t.shown.at(-1)).toMatchObject({ type: "round.ended", round: 1 });
+        expect(await t.states()).toEqual([
+          ROUND_1,
+          { r: 2, state: "interrupted", why: "opening-withdrawn", opened: true },
+        ]);
+        const { rows } = await t.admin.query(
+          `SELECT action FROM audit_log WHERE action IN
+             ('round.opening-refused', 'round.revealed', 'scheduler.halted') ORDER BY id`,
+        );
+        expect(rows.map((r) => r.action)).toEqual([
+          ...["round.opening-refused", "round.revealed", "scheduler.halted"],
+        ]);
+        expect([t.relay.log, t.failures]).toEqual([["stop"], []]);
+      } finally {
+        monitor.stop();
+      }
+      await t.lease.release();
+    },
+    60_000,
+  );
+
+  it("a valid opening passes the gate, and the rounds go on in order", async () => {
+    const t = await setup(true, true);
+    for (const [type, round] of [
+      ["round.crashed", 1],
+      ["round.betting", 2],
+      ["round.crashed", 2],
+      ["round.betting", 3],
+    ] as const) {
+      t.relay.upTo(type, round);
+      t.relay.revealed.add(round - 1);
+      await t.poll();
+    }
+    expect(opensOf(t.shown)).toEqual([1, 2, 3]);
+    expect(t.shown.map((ev) => ev.seq)).toEqual(t.shown.map((_, i) => i + 1));
+    expect(await t.states()).toMatchObject([
+      ROUND_1,
+      { r: 2, state: "ended" },
+      { r: 3, state: "betting" },
+    ]);
+    expect([t.refusals, t.failures]).toEqual([[], []]);
+    await t.lease.release();
+  }, 60_000);
+
+  it("the lease goes to another process while the opening waits: never shown; recovery interrupts the round", async () => {
+    const t = await setup(true, true);
+    t.relay.upTo("round.crashed", 1);
+    await t.poll();
+    const release = await queued(t);
+    await releaseLease(t.admin);
+    const next = new LeaseKeeper(
+      t.db.rolePool("appB", { max: 1 }),
+      t.db.rolePool("appB", { max: 1 }),
+      { holder: "admission-b", ...FAST },
+    );
+    keepers.push(next);
+    expect(await next.tryAcquire()).toBe(true);
+    release();
+    await t.gate.idle();
+    expect(t.gate.state).toBe("revoked");
+    expect((await new RoundStore(next).recover()).interrupted).toHaveLength(1);
+    expect(opensOf(t.shown)).toEqual([1]);
+    expect(t.refusals).toEqual([]);
+    expect(await t.states()).toMatchObject([
+      ROUND_1,
+      { r: 2, state: "interrupted", why: "authority-failover" },
+    ]);
+    await next.release();
   }, 60_000);
 
   it.each([

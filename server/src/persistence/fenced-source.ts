@@ -24,6 +24,12 @@
 // scheduler knows nothing of it and would play on, so it is stopped (`stop()`), but only once the
 // reveals of the rounds that did end are stored: a stop cancels a pending one. Its remaining events
 // are read and only move the chain's cursor, its halt is stored as usual.
+// Handed to the broadcaster is not yet sent: the frame waits in the publication gate for the lease's
+// confirmation. With a gate (`publication()`) the opening is therefore checked there a last time, in the
+// turn that sends it (publication-gate.ts). Until the gate has decided, this source reads nothing more:
+// it repeats the last snapshot, so nothing further of that round is stored or shown. If the gate
+// withdraws the opening, the same follows as above: `onRefused`, `interrupted`, reveals, stop.
+//
 // An opening whose COMMIT got no answer is not a refusal: it throws, nothing is shown, and the next
 // Authority's recovery interrupts the round if it was stored.
 //
@@ -36,6 +42,7 @@
 import type { SpectateSource } from "../gateway/spectate/broadcaster";
 import { PersistenceError } from "./db";
 import type { LeaseKeeper } from "./lease";
+import type { GateOpenings } from "./publication-gate";
 import type { EndedRound, RefusedOpening, RoundStore } from "./round-store";
 
 /** The Authority relay's reads this source needs (AuthorityRelay has exactly these). */
@@ -57,7 +64,7 @@ export interface FencedSourceStats {
   readonly pendingReveals: number;
 }
 
-/** Why, and which, round was not opened. `stored`: its opening was committed, but never shown. */
+/** Why, and which, round was not opened. `stored`: its opening was committed, but never sent. */
 export interface OpeningRefusal {
   readonly chainRound: number;
   readonly reason: string;
@@ -95,6 +102,12 @@ export class FencedRoundSource implements SpectateSource {
   /** After a refusal: the last state that may be shown. */
   #between: Snapshot | null = null;
   #stopSent = false;
+  #gated = false;
+  /** With a gate: the opening handed over, not decided there yet, and the snapshot to repeat. */
+  #undecided: { readonly chainRound: number; readonly held: Snapshot } | null = null;
+  #lastSnapshot: Snapshot | null = null;
+  /** The withdrawal the gate decided, being stored. */
+  #withdrawing: Promise<void> | null = null;
   #batches = 0;
   #events = 0;
   #revealed = 0;
@@ -130,8 +143,34 @@ export class FencedRoundSource implements SpectateSource {
     return this.#refusal;
   }
 
+  /** For the PublicationGate: from now on each opening waits for its decision. */
+  publication(): GateOpenings {
+    this.#gated = true;
+    return {
+      mayPublish: () => this.#mayNotOpen(),
+      published: (chainRound) => {
+        if (this.#undecided?.chainRound === chainRound) this.#undecided = null;
+      },
+      withheld: ({ chainRound, seq, tick }, reason) => {
+        this.#undecided = null;
+        const behind = this.#unshown.some((ev) => ev.type === "round.betting");
+        const done = this.#refuse({ chainRound, seq, reason }, true, tick).then(() => {
+          if (behind) throw new PersistenceError("openings-behind");
+        });
+        done.catch(() => undefined); // the next poll fails with it
+        this.#withdrawing = done;
+      },
+    };
+  }
+
   async snapshot(): Promise<Snapshot> {
     this.#lease.assertPublish();
+    if (this.#undecided !== null) {
+      const { held } = this.#undecided;
+      await this.#pumpReveal();
+      this.#lease.assertPublish();
+      if (this.#between === null) return held;
+    }
     if (this.#between !== null) await this.#windDown();
     else {
       const s = await this.#source.snapshot();
@@ -146,7 +185,8 @@ export class FencedRoundSource implements SpectateSource {
       if (withdrawal === null) {
         // From the check in there to the frame nothing waits for I/O, so no answer comes in between.
         this.#lease.assertPublish();
-        this.#shownSeq = Math.max(this.#shownSeq, Math.min(lastSeq, this.#readSeq));
+        this.#lastSnapshot = s;
+        this.#show(Math.min(lastSeq, this.#readSeq));
         return s;
       }
       await withdrawal;
@@ -163,11 +203,11 @@ export class FencedRoundSource implements SpectateSource {
   }> {
     this.#lease.assertPublish();
     const shown = () => this.#unshown.filter((ev) => (ev.seq as number) <= this.#shownSeq).length;
-    if (shown() === 0 && this.#between === null) {
+    if (shown() === 0 && this.#between === null && this.#undecided === null) {
       await this.#read(limit);
       await this.#pumpReveal();
       const withdrawal = this.#withdrawal();
-      if (withdrawal === null) this.#shownSeq = Math.max(this.#shownSeq, this.#readSeq);
+      if (withdrawal === null) this.#show(this.#readSeq);
       else {
         await withdrawal;
         this.#shownSeq = this.#between!.snapshot.lastSeq as number;
@@ -176,6 +216,16 @@ export class FencedRoundSource implements SpectateSource {
     }
     const events = this.#unshown.splice(0, Math.min(limit, shown()));
     return { events, more: shown() > 0 };
+  }
+
+  /** The stored events up to `seq` may be shown; an opening among them now awaits the gate. */
+  #show(seq: number): void {
+    this.#shownSeq = Math.max(this.#shownSeq, seq);
+    if (!this.#gated || this.#lastSnapshot === null) return;
+    for (const ev of this.#unshown) {
+      if (ev.type !== "round.betting" || (ev.seq as number) > this.#shownSeq) continue;
+      this.#undecided = { chainRound: ev.round as number, held: this.#lastSnapshot };
+    }
   }
 
   /** Reads one batch and stores it. False: there was nothing to read. */
@@ -189,7 +239,10 @@ export class FencedRoundSource implements SpectateSource {
     this.#pending.push(...result.ended);
     this.#readSeq = events[events.length - 1]!.seq as number;
     this.#unshown.push(...events);
-    if (result.refused !== null) await this.#refuse(result.refused, false);
+    if (result.refused !== null) {
+      const opening = events.find((ev) => ev.seq === result.refused!.seq)!;
+      await this.#refuse(result.refused, false, opening.tick as number);
+    }
     return true;
   }
 
@@ -204,8 +257,8 @@ export class FencedRoundSource implements SpectateSource {
     if (reason === null) return null;
     // Two unshown openings: a poll that took longer than a round. Nothing is shown any more.
     if (openings.length > 1) throw new PersistenceError("openings-behind");
-    const { round, seq } = openings[0] as { round: number; seq: number };
-    return this.#refuse({ chainRound: round, seq, reason }, true);
+    const { round, seq, tick } = openings[0] as { round: number; seq: number; tick: number };
+    return this.#refuse({ chainRound: round, seq, reason }, true, tick);
   }
 
   #mayNotOpen(): string | null {
@@ -216,8 +269,11 @@ export class FencedRoundSource implements SpectateSource {
     }
   }
 
-  async #refuse({ chainRound, seq, reason }: RefusedOpening, stored: boolean): Promise<void> {
-    const opening = this.#unshown.find((ev) => ev.seq === seq)!;
+  async #refuse(
+    { chainRound, seq, reason }: RefusedOpening,
+    stored: boolean,
+    tick: number,
+  ): Promise<void> {
     const rest = this.#unshown.filter((ev) => (ev.seq as number) >= seq);
     this.#unshown = this.#unshown.filter((ev) => (ev.seq as number) < seq);
     this.#refusal = Object.freeze({ chainRound, reason, stored });
@@ -226,8 +282,9 @@ export class FencedRoundSource implements SpectateSource {
         schema: "aquadive.scheduler.snapshot",
         version: 1,
         state: "running",
-        tick: opening.tick,
-        lastSeq: seq - 1,
+        tick,
+        // The broadcaster may be past the opening already: the gate cuts what it sends.
+        lastSeq: Math.max(seq - 1, this.#shownSeq),
         lastRound: chainRound - 1,
         round: null,
         halting: null,
@@ -252,6 +309,7 @@ export class FencedRoundSource implements SpectateSource {
 
   /** One step after a refusal: the reveals still due, then the scheduler's stop and its halt. */
   async #windDown(): Promise<void> {
+    if (this.#withdrawing !== null) await this.#withdrawing;
     await this.#pumpReveal();
     if (this.#pending.length === 0 && !this.#stopSent) {
       this.#stopSent = true;

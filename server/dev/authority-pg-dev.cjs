@@ -410,7 +410,7 @@ async function main() {
     void planned();
     out({ openingRefused: refusal, holder });
   };
-  // An opening that was stored but never shown was withdrawn on purpose: the drain counts it as an
+  // An opening that was stored but never sent was withdrawn on purpose: the drain counts it as an
   // interrupted round, but nothing else may have gone wrong.
   const onlyWithdrawn = (report) =>
     source?.refusal?.stored === true &&
@@ -632,10 +632,11 @@ async function main() {
 
   // 5. Fenced publishing.
   source = new FencedRoundSource(relay, store, lease, chain.chainId, { mayOpen, onRefused });
-  gate = new PublicationGate(lease, { onRevoked: () => terminateSockets() });
+  gate = new PublicationGate(lease, source.publication(), { onRevoked: () => terminateSockets() });
   broadcaster = new SpectateBroadcaster(source, {
     onFailure: (why) => void end(lease.state === "held" ? 3 : 5, `broadcast stopped: ${why}`),
   });
+  broadcaster.subscribe(gate.witness); // every opening is decided, also while nobody watches
   if (!lease.canPublish()) return end(5, `self-fenced: ${lease.lostReason}`);
   broadcaster.start();
   if (!admission.mayOpenRound()) {
