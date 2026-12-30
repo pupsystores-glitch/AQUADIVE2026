@@ -6,11 +6,11 @@
 // the exact expected result of three questions:
 //   probe      raw SQL that breaks the invariant. `baseline`: its SQLSTATE while the protection is
 //              there; `mutant`: without it: "ok", or the code of the next layer that refuses it;
-//   policy     what the privilege check (O-6) finds in the changed schema; null: it cannot see it;
+//   policy     what the privilege check (O-6) finds in the changed schema: every reason, exactly;
 //   reconcile  what the pure reconciliation finds in the ledger the probe left behind.
 // A mutant that no layer notices is a survivor; so is any difference from the expectation. Both fail
-// and are printed. Three sweeps then change every trigger, function and constraint in turn and
-// compare what O-6 sees with what its policy claims to see; what it cannot see is listed.
+// and are printed. Sweeps then change every trigger, function, constraint, index, column, table and
+// sequence in turn: O-6 must see each one. What it cannot see is listed, and fails.
 //
 // Isolation: one disposable database; every change is made by the superuser in a transaction that is
 // ALWAYS rolled back; the schema and the rows are compared before and after, and the database is
@@ -211,28 +211,27 @@ interface Mutant {
   readonly probe: (f: Fixture) => readonly string[];
   readonly baseline: string;
   readonly mutant: string;
-  readonly policy: PrivilegeReason | null;
+  readonly policy: readonly PrivilegeReason[];
   /** Codes that must be among the findings; "unreadable": the snapshot is refused. */
   readonly reconcile?: readonly FindingCode[] | "unreadable";
 }
 
 const body = (fn: string, find: string, replace: string) => ({
-  ...{ change: { fn, find, replace }, policy: "function-integrity" as const },
+  ...{ change: { fn, find, replace }, policy: ["function-integrity"] as const },
 });
 const without = (trigger: string, on: string) => ({
-  ...{ change: { trigger, on }, policy: "trigger-integrity" as const },
+  ...{ change: { trigger, on }, policy: ["trigger-integrity"] as const },
 });
-/** A constraint O-6 does not know. */
-const unseen = (
+const unconstrained = (
   constraint: "c" | "f" | "u",
   on: string,
   columns: string,
   contains?: string,
 ): Pick<Mutant, "change" | "policy"> => ({
   change: { constraint, on, columns, ...(contains === undefined ? {} : { contains }) },
-  policy: null,
+  policy: ["constraint-integrity"],
 });
-const sql = (text: string, policy: PrivilegeReason | null) => ({ change: { sql: text }, policy });
+const sql = (text: string, ...policy: PrivilegeReason[]) => ({ change: { sql: text }, policy });
 
 const MUTANTS: readonly Mutant[] = [
   // Append-only history.
@@ -355,7 +354,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "balance-range",
     fi: "FI-5",
-    ...unseen("c", "ledger_accounts", "balance_minor"),
+    ...unconstrained("c", "ledger_accounts", "balance_minor"),
     as: "app",
     probe: (f) => post(stake(f, { amount: 5_000n })),
     ...{ baseline: "23514", mutant: "ok", reconcile: ["player-balance-out-of-range"] },
@@ -363,7 +362,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "one-account-per-player",
     fi: "FI-5",
-    ...sql("DROP INDEX ledger_accounts_player_uq", null),
+    ...sql("DROP INDEX ledger_accounts_player_uq", "constraint-integrity"),
     as: "app",
     probe: (f) => [open(f.rich)],
     ...{ baseline: "23505", mutant: "AQ031" },
@@ -386,7 +385,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "one-settlement-per-bet",
     fi: "FI-8",
-    ...sql("DROP INDEX ledger_transactions_terminal_uq", null),
+    ...sql("DROP INDEX ledger_transactions_terminal_uq", "constraint-integrity"),
     as: "app",
     probe: (f) => post(stake(f, { kind: "void", bet: f.lostBet, amount: 50n })),
     ...{ baseline: "23505", mutant: "ok", reconcile: ["terminal-duplicate"] },
@@ -394,7 +393,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "win-not-below-its-stake",
     fi: "FI-7",
-    ...unseen("c", "ledger_transactions", "amount_minor kind stake_minor", ">= stake_minor"),
+    ...unconstrained("c", "ledger_transactions", "amount_minor kind stake_minor", ">= stake_minor"),
     as: "app",
     probe: (f) => {
       const t = stake(f, { kind: "cashout", bet: f.openBet, amount: 60n, stake: 100n, count: 3 });
@@ -495,7 +494,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "leg-of-a-known-transaction",
     fi: "FI-4",
-    ...unseen("f", "ledger_entries", "currency tx_seq"),
+    ...unconstrained("f", "ledger_entries", "currency tx_seq"),
     probe: () => [
       `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
        VALUES (999999999, 1, ${account("house", TEST_CURRENCY)}, '${TEST_CURRENCY}', 5)`,
@@ -505,7 +504,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "leg-of-a-known-account",
     fi: "FI-4",
-    ...unseen("f", "ledger_entries", "account_id currency"),
+    ...unconstrained("f", "ledger_entries", "account_id currency"),
     as: "app",
     probe: (f) => {
       const list: Leg[] = [
@@ -517,10 +516,14 @@ const MUTANTS: readonly Mutant[] = [
     ...{ baseline: "23503", mutant: "ok", reconcile: ["posting-invalid"] },
   },
   {
-    // A bigint column rounds the half away; a numeric one stores it.
+    // A bigint column rounds the half away; a numeric one stores it. Its CHECK is printed anew too.
     id: "amounts-are-integers",
     fi: "FI-6",
-    ...sql("ALTER TABLE ledger_entries ALTER COLUMN amount_minor TYPE numeric", null),
+    ...sql(
+      "ALTER TABLE ledger_entries ALTER COLUMN amount_minor TYPE numeric",
+      "column-integrity",
+      "constraint-integrity",
+    ),
     as: "app",
     probe: (f) => {
       const t = stake(f, { kind: "loss", bet: f.openBet, amount: 100n });
@@ -536,7 +539,7 @@ const MUTANTS: readonly Mutant[] = [
   {
     id: "key-used-once",
     fi: "FI-8",
-    ...unseen("u", "ledger_transactions", "idempotency_key"),
+    ...unconstrained("u", "ledger_transactions", "idempotency_key"),
     as: "app",
     probe: (f) => post({ kind: "grant", player: f.full, amount: 100_000n, currency: AQC }),
     ...{ baseline: "23505", mutant: "ok", reconcile: ["duplicate-key"] },
@@ -903,8 +906,16 @@ function noticedBy(m: Pick<Mutant, "baseline">, code: string, policy: string[], 
     ...(code !== "ok" && m.baseline !== "ok" ? ["next-layer"] : []),
   ];
 }
-const policed = (kind: "constraints") =>
-  POLICY[kind].map((e) => /^constraint (\w+)\.(\w+) /.exec(e)!).map((m) => `${m[1]}.${m[2]}`);
+/** "<table>.<name>" of every constraint, index or column the policy pins, or of those that match. */
+const policed = (kind: "constraints" | "indexes" | "columns", which = /^/) =>
+  POLICY[kind].filter((e) => which.test(e)).map((e) => /^\w+ (\w+\.\w+) /.exec(e)![1]!);
+/** The columns of the primary keys. */
+const KEY_COLUMNS = new Set(
+  POLICY.constraints.flatMap((e) => {
+    const m = /^constraint (\w+)\.\w+ .* PRIMARY KEY \((.+)\)$/.exec(e);
+    return m === null ? [] : m[2]!.split(", ").map((c) => `${m[1]}.${c}`);
+  }),
+);
 
 // ── Without a database ──────────────────────────────────────────────────────────────────────────
 
@@ -948,8 +959,9 @@ describe("the mutation inventory without a database", () => {
     expect(new Set(MUTANTS.map((m) => m.id)).size).toBe(MUTANTS.length);
     for (const m of MUTANTS) {
       const codes = m.reconcile === "unreadable" ? ["unreadable"] : [...(m.reconcile ?? [])];
-      const by = noticedBy(m, m.mutant, m.policy === null ? [] : [m.policy], codes);
+      const by = noticedBy(m, m.mutant, [...m.policy], codes);
       expect(by, m.id).not.toEqual([]);
+      expect(m.policy, m.id).not.toEqual([]); // since its extension O-6 sees every one of them
     }
   });
 
@@ -1121,8 +1133,8 @@ describeMutation("database mutations on PostgreSQL", () => {
               ${digest("pg_get_triggerdef(t.oid) || t.tgenabled::text", `pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND c.${ours}`)} AS triggers,
               ${digest("c.conrelid::regclass::text || c.conname || pg_get_constraintdef(c.oid)", "pg_constraint c WHERE c.connamespace = 'public'::regnamespace")} AS constraints,
               ${digest("pg_get_indexdef(i.indexrelid)", `pg_index i JOIN pg_class c ON c.oid = i.indrelid WHERE c.${ours}`)} AS indexes,
-              ${digest("c.relname::text || coalesce(c.relacl::text, '') || c.relrowsecurity::text", `pg_class c WHERE c.${ours}`)} AS relations,
-              ${digest("a.attrelid::regclass::text || a.attname || a.atttypid::text || a.attnotnull::text || coalesce(a.attacl::text, '')", `pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE a.attnum > 0 AND c.${ours}`)} AS columns,
+              ${digest("c.relname::text || coalesce(c.relacl::text, '') || c.relrowsecurity::text || c.relpersistence::text", `pg_class c WHERE c.${ours}`)} AS relations,
+              ${digest("a.attrelid::regclass::text || a.attname || a.atttypid::text || a.attnotnull::text || a.attidentity::text || a.atthasdef::text || coalesce(a.attacl::text, '')", `pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE a.attnum > 0 AND c.${ours}`)} AS columns,
               ${tables.map((t) => `${digest("t::text", `public.${t} t`)} AS rows_${t}`).join(", ")}`,
     );
     return r.rows[0];
@@ -1262,7 +1274,7 @@ describeMutation("database mutations on PostgreSQL", () => {
       const matches =
         seen.baseline === m.baseline &&
         seen.mutant === m.mutant &&
-        JSON.stringify(seen.policy) === JSON.stringify(m.policy === null ? [] : [m.policy]) &&
+        JSON.stringify(seen.policy) === JSON.stringify([...m.policy].sort()) &&
         wanted.every((code) => seen.reconcile.includes(code));
       const by = noticedBy(m, seen.mutant, seen.policy, seen.reconcile);
       if (!matches) unexpected.push(m.id);
@@ -1311,7 +1323,23 @@ describeMutation("database mutations on PostgreSQL", () => {
     for (const [name, found] of changed) expect(found, name).toEqual(["function-integrity"]);
   }, 300_000);
 
-  it("sweep: O-6 sees exactly the constraints its policy names; the others are listed", async () => {
+  /** Every change alone must be found, for `reason` and nothing else. What is not seen is printed. */
+  async function expectSeen(
+    what: string,
+    seen: ReadonlyMap<string, readonly string[]>,
+    names: readonly string[],
+    reason: PrivilegeReason,
+  ) {
+    const blind = [...seen].filter(([, found]) => found.length === 0).map(([name]) => name);
+    console.log(
+      `MUTANT-OBS ${JSON.stringify({ sweep: what, changes: seen.size, blind: blind.sort() })}`,
+    );
+    expect([...seen.keys()].sort()).toEqual([...names].sort());
+    expect(blind).toEqual([]);
+    for (const [name, found] of seen) expect(found, name).toEqual([reason]);
+  }
+
+  it("sweep: O-6 sees the loss of every constraint and of every index", async () => {
     const constraints = await sweep(
       await list(
         `SELECT t.relname || '.' || c.conname AS name,
@@ -1321,17 +1349,124 @@ describeMutation("database mutations on PostgreSQL", () => {
           UNION ALL
          SELECT t.relname || '.' || x.relname, format('DROP INDEX %s', i.indexrelid::regclass)
            FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class x ON x.oid = i.indexrelid
+          WHERE t.relnamespace = 'public'::regnamespace
+            AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)`,
+      ),
+    );
+    const names = new Set([...policed("constraints"), ...policed("indexes")]);
+    expect(names.size).toBe(120 + 14); // 14 indexes belong to no constraint
+    await expectSeen("constraints and indexes", constraints, [...names], "constraint-integrity");
+  }, 300_000);
+
+  it("sweep: O-6 sees a constraint that is weaker under its own name, and one not validated", async () => {
+    const again = async (weaker: (definition: string) => string) =>
+      sweep(
+        (
+          await list(
+            `SELECT t.relname || '.' || c.conname AS name,
+                    format('ALTER TABLE %s DROP CONSTRAINT %I; ALTER TABLE %s ADD CONSTRAINT %I ',
+                      c.conrelid::regclass, c.conname, c.conrelid::regclass, c.conname)
+                      || '|' || pg_get_constraintdef(c.oid) AS sql
+               FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+              WHERE c.connamespace = 'public'::regnamespace AND c.contype = 'c'`,
+          )
+        ).map(({ name, sql: text }) => {
+          const [change, definition] = [
+            text.slice(0, text.indexOf("|")),
+            text.slice(text.indexOf("|") + 1),
+          ];
+          return { name, sql: change + weaker(definition) };
+        }),
+      );
+    const checks = policed("constraints", / index=none CHECK /);
+    const always = await again((d) => d.replace(/^CHECK \(([\s\S]*)\)$/, "CHECK (($1) OR true)"));
+    await expectSeen("weaker CHECK, same name", always, checks, "constraint-integrity");
+    const unproved = await again((d) => `${d} NOT VALID`);
+    await expectSeen("CHECK not validated", unproved, checks, "constraint-integrity");
+  }, 300_000);
+
+  it("sweep: O-6 sees every unique index that is replaced by a plain one of the same name", async () => {
+    const plain = await sweep(
+      await list(
+        `SELECT t.relname || '.' || x.relname AS name,
+                format('DROP INDEX %s; ', i.indexrelid::regclass)
+                  || replace(pg_get_indexdef(i.indexrelid), 'CREATE UNIQUE INDEX', 'CREATE INDEX') AS sql
+           FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class x ON x.oid = i.indexrelid
           WHERE t.relnamespace = 'public'::regnamespace AND i.indisunique
             AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)`,
       ),
     );
-    const visible = [...constraints].filter(([, found]) => found.length > 0);
-    const blind = [...constraints].filter(([, found]) => found.length === 0).map(([name]) => name);
-    console.log(
-      `MUTANT-OBS ${JSON.stringify({ constraints: constraints.size, blind: blind.sort() })}`,
+    const keys = new Set(policed("constraints"));
+    const unique = policed("indexes", / unique=true /).filter((n) => !keys.has(n));
+    await expectSeen("unique index made plain", plain, unique, "constraint-integrity");
+  }, 300_000);
+
+  it("sweep: O-6 sees every column's NOT NULL, default, identity and name", async () => {
+    const columns = (change: string, where: string) =>
+      list(
+        `SELECT c.relname || '.' || a.attname AS name,
+                format('ALTER TABLE %s ${change}', a.attrelid::regclass, a.attname) AS sql
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+          WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+            AND a.attnum > 0 AND NOT a.attisdropped AND ${where}`,
+      );
+    const nullable = await sweep(
+      (
+        await columns("ALTER COLUMN %I DROP NOT NULL", "a.attnotnull AND a.attidentity = ''")
+      ).filter(
+        ({ name }) => !KEY_COLUMNS.has(name), // PostgreSQL refuses it
+      ),
     );
-    for (const [name, found] of visible) expect(found, name).toEqual(["constraint-integrity"]);
-    expect(visible.map(([name]) => name).sort()).toEqual(policed("constraints").sort());
+    const required = policed("columns", / notnull=true identity=- /);
+    await expectSeen(
+      ...(["NOT NULL dropped", nullable, required.filter((n) => !KEY_COLUMNS.has(n))] as const),
+      "column-integrity",
+    );
+    const bare = await sweep(await columns("ALTER COLUMN %I DROP DEFAULT", "a.atthasdef"));
+    await expectSeen(
+      ...(["default dropped", bare, policed("columns", / default=(?!-$)/)] as const),
+      "column-integrity",
+    );
+    const chosen = await sweep(
+      await columns("ALTER COLUMN %I SET GENERATED BY DEFAULT", "a.attidentity <> ''"),
+    );
+    await expectSeen(
+      ...(["identity may be chosen", chosen, policed("columns", / identity=a /)] as const),
+      "column-integrity",
+    );
+    // A new name also changes the constraints, indexes and triggers that print it. Not
+    // schema_migrations, whose columns the check itself reads by name.
+    const renamed = await sweep(
+      await columns("RENAME COLUMN %I TO mutant_column", "c.relname <> 'schema_migrations'"),
+    );
+    expect(renamed.size).toBe(130 - 3);
+    for (const [name, found] of renamed) expect(found, name).toContain("column-integrity");
+  }, 300_000);
+
+  it("sweep: O-6 sees every UNLOGGED table, every changed sequence", async () => {
+    // PostgreSQL refuses it for a table that a logged one references: those keys go first.
+    const unlogged = await sweep(
+      await list(
+        `SELECT t.relname AS name,
+                coalesce((SELECT string_agg(format('ALTER TABLE %s DROP CONSTRAINT %I; ',
+                                    k.conrelid::regclass, k.conname), '')
+                            FROM pg_constraint k WHERE k.confrelid = t.oid), '')
+                  || format('ALTER TABLE %s SET UNLOGGED', t.oid::regclass) AS sql
+           FROM pg_class t WHERE t.relnamespace = 'public'::regnamespace AND t.relkind = 'r'`,
+      ),
+    );
+    expect(unlogged.size).toBe(16);
+    for (const [name, found] of unlogged) expect(found, name).toContain("storage-integrity");
+    for (const change of ["CYCLE", "INCREMENT BY 2", "SET UNLOGGED"]) {
+      const sequences = await sweep(
+        await list(
+          `SELECT s.relname AS name, format('ALTER SEQUENCE %s ${change}', s.oid::regclass) AS sql
+             FROM pg_class s WHERE s.relnamespace = 'public'::regnamespace AND s.relkind = 'S'`,
+        ),
+      );
+      expect(sequences.size).toBe(7);
+      for (const [name, found] of sequences) expect(found, name).toEqual(["storage-integrity"]);
+    }
   }, 300_000);
 
   it("nothing is left: every definition, privilege and row is as before", async () => {

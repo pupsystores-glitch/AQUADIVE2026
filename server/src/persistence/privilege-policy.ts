@@ -18,8 +18,12 @@
 //                functions, for every grantee; in the system schemas, the grants made to the eight roles
 //   triggers     definition, function, arguments and enabled state of every application trigger
 //   functions    body (SHA-256), language, result, security mode and settings of every function
-//   constraints  the three constraints the fence relies on, the ledger's key CHECK (0012) and the
-//                writers of the verification records (0013); no row security, no rewrite rule
+//   constraints  every primary key, UNIQUE, foreign key and CHECK: definition, validation, state of
+//                its index; no row security, no rewrite rule
+//   indexes      every index: uniqueness, state, columns and order, condition
+//   columns      every column: type, NOT NULL, identity, generation, default, collation
+//   storage      every table and sequence: logged or not, access method, tablespace; how the
+//                sequences count
 //   settings     settings stored for the eight roles or this database; parameter grants to them
 //   isolation    `verifyDatabaseIsolation`, for each of the eight roles
 //   advisory     `verifyAdvisoryPrivileges`, for the connected role
@@ -31,8 +35,21 @@
 // NOT visible to a runtime login, or not compared: passwords, pg_hba.conf, connection limits and
 // password expiry; the server configuration, except the effective session_replication_role; grants
 // to PUBLIC on system objects other than the advisory-lock functions; objects of other databases;
-// default privileges, types, languages, foreign data and large objects; other columns, indexes and
-// constraints. Catalog formats are PostgreSQL 16 behaviour, qualified only by the PostgreSQL tests.
+// default privileges, types, languages, foreign data and large objects; the current value of a sequence,
+// the order of columns, statistics targets and storage parameters (fillfactor, autovacuum).
+//
+// One snapshot, but not one state for everything (A10, server/README.md §40.2, §41.3). All queries run in
+// one REPEATABLE READ transaction, but some catalog FUNCTIONS look at the current catalog instead. The
+// constraints, indexes, columns and storage are read from the catalog ROWS of the snapshot:
+// pg_get_constraintdef reads its row there, pg_get_indexdef does not and is not used. Still current are
+// pg_get_triggerdef, the names of columns inside a printed expression, and has_function_privilege in
+// `verifyAdvisoryPrivileges`. Through each of the three, two wrong states can combine into a pass if a
+// change is committed during the check (reproduced on PostgreSQL 16). The next check finds it.
+//
+// PostgreSQL 16. The printed definitions and catalog columns are those of version 16, proved only by the
+// PostgreSQL tests. Another major version may print them differently or add rows (18 lists every NOT NULL
+// in pg_constraint; before 15 there is no indnullsnotdistinct). It is then refused, never accepted:
+// review this file before an upgrade. A new migration needs its change here too.
 
 import type { MigrationFile } from "./migrate";
 import {
@@ -67,6 +84,8 @@ export const PRIVILEGE_REASONS = Object.freeze({
   "trigger-integrity": "stop",
   "function-integrity": "stop",
   "constraint-integrity": "stop",
+  "column-integrity": "stop",
+  "storage-integrity": "stop",
   "replication-role": "stop",
   "parameter-grant": "stop",
   "unsafe-setting": "stop",
@@ -516,29 +535,375 @@ const TRIGGERS: readonly string[] = [
   ...RECORDS.flatMap(appendOnly),
 ];
 
-const CONSTRAINTS: readonly string[] = [
-  // 0007: makes the epoch a key column, so a takeover waits for every open fenced transaction.
-  "constraint authority_lease.authority_lease_epoch_key validated=true index=true UNIQUE (game, epoch)",
-  "constraint authority_lease.authority_lease_holder_login_slot validated=true index=none " +
-    `CHECK (((holder_login IS NULL) OR (holder_login = ANY (ARRAY['${ROLES.app}'::text, '${ROLES.appB}'::text]))))`,
-  "constraint ledger_transactions.ledger_transactions_epoch_by_kind validated=true index=none " +
-    "CHECK (((kind = 'grant'::text) OR (authority_epoch IS NOT NULL)))",
-  // 0012: with the UNIQUE key, what makes a grant and a request credit once.
-  "constraint ledger_transactions.ledger_transactions_key_by_kind validated=true index=none " +
-    "CHECK ((((kind <> 'grant'::text) AND (idempotency_key = ((kind || ':'::text) || (bet_id)::text))) " +
-    "OR ((kind = 'grant'::text) AND " +
-    "((idempotency_key = (('grant:'::text || (player_id)::text) || ':initial'::text)) OR " +
-    "(idempotency_key ~ (('^grant:'::text || (player_id)::text) || " +
-    "':replenish:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))))))",
-  // 0013: who wrote a record, as stamped by its guard.
-  "constraint verification_runs.verification_runs_writer validated=true index=none " +
-    `CHECK ((db_login = '${ROLES.verifier}'::text))`,
-  "constraint verification_results.verification_results_writer validated=true index=none " +
-    `CHECK (((legacy_record IS NOT NULL) OR (db_login = '${ROLES.verifier}'::text)))`,
-  "constraint verification_clearances.verification_clearances_writer validated=true index=none " +
-    `CHECK ((db_login = '${ROLES.recovery}'::text))`,
+/** One item per line. */
+const lines = (text: string) =>
+  text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "");
+const perTable = <T>(
+  map: Readonly<Record<string, string>>,
+  each: (table: string, line: string) => T,
+) => Object.entries(map).flatMap(([table, text]) => lines(text).map((line) => each(table, line)));
+
+/** Every column: `<name> <type>[ null][ identity][ default <expression>]`. NOT NULL unless it says null. */
+const COLUMNS: Readonly<Record<string, string>> = {
+  authority_lease: `
+    game text
+    holder text null
+    epoch bigint
+    expires_at timestamptz
+    acquired_at timestamptz null
+    renewals bigint default 0
+    holder_login text null`,
+  seed_chains: `
+    chain_id text
+    fv smallint
+    length bigint
+    authority_epoch bigint
+    last_seq bigint default 0
+    committed_at timestamptz default now()
+    retired_at timestamptz null
+    retired_reason text null
+    write_epoch bigint`,
+  rounds: `
+    round_number bigint identity
+    round_id text
+    chain_id text
+    chain_round integer
+    chain_index bigint
+    authority_epoch bigint
+    write_epoch bigint
+    state text
+    admitted_tick bigint
+    opened_tick bigint null
+    betting_closes_tick bigint null
+    crash_at text null
+    jackpot text null
+    chests text[] null
+    outcome text null
+    reveal_status text null
+    ended_tick bigint null
+    interrupted_reason text null
+    created_at timestamptz default now()
+    updated_at timestamptz default now()`,
+  round_reveals: `
+    round_number bigint
+    chain_id text
+    chain_index bigint
+    seed text
+    previous_link text
+    salt text
+    record jsonb
+    write_epoch bigint
+    revealed_at timestamptz default now()`,
+  audit_log: `
+    id bigint identity
+    at timestamptz default now()
+    actor text
+    write_epoch bigint
+    action text
+    subject text null
+    detail jsonb default '{}'::jsonb
+    db_login text null`,
+  schema_migrations: `
+    version text
+    sha256 text
+    applied_at timestamptz default now()`,
+  players: `
+    id uuid
+    tenant_id text default 'default'::text
+    kind text
+    external_ref text null
+    alias text null
+    status text default 'active'::text
+    created_at timestamptz default now()`,
+  sessions: `
+    id uuid
+    player_id uuid
+    token_hash bytea
+    created_at timestamptz default now()
+    last_seen_at timestamptz default now()
+    expires_at timestamptz
+    revoked_at timestamptz null
+    revoked_reason text null`,
+  ws_tickets: `
+    ticket_hash bytea
+    session_id uuid
+    created_at timestamptz default now()
+    expires_at timestamptz
+    used_at timestamptz null`,
+  ledger_currencies: `
+    code text
+    minor_exponent smallint
+    is_play_money boolean
+    created_at timestamptz default now()`,
+  ledger_accounts: `
+    id bigint identity
+    owner_kind text default 'player'::text
+    player_id uuid null
+    currency text
+    balance_minor bigint null default 0
+    ledger_seq bigint null default 0
+    created_at timestamptz default now()`,
+  ledger_transactions: `
+    seq bigint identity
+    idempotency_key text
+    digest text
+    kind text
+    player_id uuid
+    currency text
+    bet_id uuid null
+    round_number bigint null
+    authority_epoch bigint null
+    amount_minor bigint
+    stake_minor bigint null
+    entry_count smallint
+    created_at timestamptz default now()`,
+  ledger_entries: `
+    tx_seq bigint
+    leg smallint
+    account_id bigint
+    currency text
+    amount_minor bigint`,
+  verification_runs: `
+    id bigint identity
+    instance uuid
+    kind text
+    authority_epoch bigint
+    began_at timestamptz
+    db_login text`,
+  verification_results: `
+    id bigint identity
+    run_id bigint null
+    legacy_record bigint null
+    outcome text
+    ledger_position bigint null
+    transactions bigint null
+    chain text null
+    fingerprint text null
+    findings jsonb null
+    reason text null
+    recorded_at timestamptz
+    db_login text`,
+  verification_clearances: `
+    id bigint identity
+    result_id bigint
+    fingerprint text
+    clean_run_id bigint
+    approval text
+    cleared_at timestamptz
+    db_login text`,
+};
+const COLUMN_ENTRIES = perTable(COLUMNS, (table, line) => {
+  const [, name, type, nullable, identity, value] =
+    /^(\w+) (.+?)( null)?( identity)?(?: default (.+))?$/.exec(line)!;
+  return (
+    `column ${table}.${name} ${type === "timestamptz" ? "timestamp with time zone" : type} ` +
+    `notnull=${nullable === undefined} identity=${identity === undefined ? "-" : "a"} ` +
+    `generated=- default=${value ?? "-"}`
+  );
+});
+
+/**
+ * Every constraint, in pg_get_constraintdef's form. Generated names (`…_check4`) follow the order of
+ * the migrations. The epoch key makes a takeover wait for every open fenced transaction (0007); the
+ * key CHECK (0012) with the UNIQUE key makes a grant and a request credit once; the `…_writer`
+ * CHECKs (0013) name who wrote a verification record, as stamped by its guard.
+ */
+const CONSTRAINTS: Readonly<Record<string, string>> = {
+  authority_lease: `
+    authority_lease_pkey PRIMARY KEY (game)
+    authority_lease_epoch_key UNIQUE (game, epoch)
+    authority_lease_epoch_check CHECK ((epoch >= 0))
+    authority_lease_game_check CHECK ((game ~ '^[a-z][a-z0-9-]{0,31}$'::text))
+    authority_lease_holder_check CHECK (((holder IS NULL) OR (holder ~ '^[A-Za-z0-9._:-]{1,128}$'::text)))
+    authority_lease_holder_login_slot CHECK (((holder_login IS NULL) OR (holder_login = ANY (ARRAY['${ROLES.app}'::text, '${ROLES.appB}'::text]))))
+    authority_lease_renewals_check CHECK ((renewals >= 0))`,
+  seed_chains: `
+    seed_chains_pkey PRIMARY KEY (chain_id)
+    seed_chains_authority_epoch_check CHECK ((authority_epoch > 0))
+    seed_chains_chain_id_check CHECK ((chain_id ~ '^[0-9a-f]{64}$'::text))
+    seed_chains_fv_check CHECK ((fv > 0))
+    seed_chains_last_seq_check CHECK ((last_seq >= 0))
+    seed_chains_length_check CHECK ((length > 0))
+    seed_chains_retired_reason_check CHECK (((retired_reason IS NULL) OR (retired_reason ~ '^[a-z][a-z0-9-]{0,63}$'::text)))
+    seed_chains_write_epoch_check CHECK ((write_epoch > 0))`,
+  rounds: `
+    rounds_pkey PRIMARY KEY (round_number)
+    rounds_chain_id_chain_index_key UNIQUE (chain_id, chain_index)
+    rounds_chain_id_chain_round_key UNIQUE (chain_id, chain_round)
+    rounds_round_id_key UNIQUE (round_id)
+    rounds_chain_id_fkey FOREIGN KEY (chain_id) REFERENCES public.seed_chains(chain_id)
+    rounds_admitted_tick_check CHECK ((admitted_tick >= 0))
+    rounds_authority_epoch_check CHECK ((authority_epoch > 0))
+    rounds_chain_index_check CHECK ((chain_index > 0))
+    rounds_chain_round_check CHECK ((chain_round > 0))
+    rounds_check CHECK (((state <> 'ended'::text) OR ((outcome IS NOT NULL) AND (ended_tick IS NOT NULL) AND (reveal_status IS NOT NULL))))
+    rounds_check1 CHECK (((state <> 'interrupted'::text) OR (interrupted_reason IS NOT NULL)))
+    rounds_check2 CHECK (((state = ANY (ARRAY['ended'::text, 'interrupted'::text])) OR ((outcome IS NULL) AND (reveal_status IS NULL))))
+    rounds_interrupted_reason_check CHECK (((interrupted_reason IS NULL) OR (interrupted_reason ~ '^[a-z][a-z0-9-]{0,63}$'::text)))
+    rounds_outcome_check CHECK (((outcome IS NULL) OR (outcome = ANY (ARRAY['crash'::text, 'floor'::text]))))
+    rounds_reveal_status_check CHECK (((reveal_status IS NULL) OR (reveal_status = ANY (ARRAY['deferred'::text, 'unavailable'::text, 'revealed'::text, 'lost'::text]))))
+    rounds_round_id_check CHECK ((round_id ~ '^[0-9a-f]{64}$'::text))
+    rounds_state_check CHECK ((state = ANY (ARRAY['admitted'::text, 'betting'::text, 'diving'::text, 'crashed'::text, 'impact'::text, 'bonus'::text, 'chests'::text, 'ended'::text, 'interrupted'::text])))
+    rounds_write_epoch_check CHECK ((write_epoch > 0))`,
+  round_reveals: `
+    round_reveals_pkey PRIMARY KEY (round_number)
+    round_reveals_round_number_fkey FOREIGN KEY (round_number) REFERENCES public.rounds(round_number)
+    round_reveals_chain_id_check CHECK ((chain_id ~ '^[0-9a-f]{64}$'::text))
+    round_reveals_chain_index_check CHECK ((chain_index > 0))
+    round_reveals_previous_link_check CHECK ((previous_link ~ '^[0-9a-f]{64}$'::text))
+    round_reveals_salt_check CHECK ((salt ~ '^[0-9a-f]{64}$'::text))
+    round_reveals_seed_check CHECK ((seed ~ '^[0-9a-f]{64}$'::text))
+    round_reveals_write_epoch_check CHECK ((write_epoch > 0))`,
+  audit_log: `
+    audit_log_pkey PRIMARY KEY (id)
+    audit_log_action_check CHECK ((action ~ '^[a-z][a-z0-9.-]{0,63}$'::text))
+    audit_log_actor_check CHECK ((actor ~ '^[A-Za-z0-9._:-]{1,128}$'::text))
+    audit_log_write_epoch_check CHECK ((write_epoch > 0))`,
+  schema_migrations: `
+    schema_migrations_pkey PRIMARY KEY (version)
+    schema_migrations_sha256_check CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text))`,
+  players: `
+    players_pkey PRIMARY KEY (id)
+    players_alias_check CHECK (((alias IS NULL) OR ((length(alias) >= 1) AND (length(alias) <= 24))))
+    players_check CHECK (((kind = 'guest'::text) = (external_ref IS NULL)))
+    players_external_ref_check CHECK (((external_ref IS NULL) OR ((length(external_ref) >= 1) AND (length(external_ref) <= 256))))
+    players_kind_check CHECK ((kind = ANY (ARRAY['guest'::text, 'oauth'::text, 'password'::text, 'operator'::text])))
+    players_status_check CHECK ((status = ANY (ARRAY['active'::text, 'disabled'::text])))
+    players_tenant_id_check CHECK ((tenant_id ~ '^[a-z][a-z0-9_-]{0,31}$'::text))`,
+  sessions: `
+    sessions_pkey PRIMARY KEY (id)
+    sessions_token_hash_key UNIQUE (token_hash)
+    sessions_player_id_fkey FOREIGN KEY (player_id) REFERENCES public.players(id)
+    sessions_check CHECK (((expires_at > created_at) AND (expires_at <= (created_at + '168:00:00'::interval))))
+    sessions_check1 CHECK (((revoked_at IS NULL) = (revoked_reason IS NULL)))
+    sessions_revoked_reason_check CHECK ((revoked_reason = ANY (ARRAY['logout'::text, 'admin'::text, 'security'::text])))
+    sessions_token_hash_check CHECK ((octet_length(token_hash) = 32))`,
+  ws_tickets: `
+    ws_tickets_pkey PRIMARY KEY (ticket_hash)
+    ws_tickets_session_id_fkey FOREIGN KEY (session_id) REFERENCES public.sessions(id)
+    ws_tickets_check CHECK (((expires_at > created_at) AND (expires_at <= (created_at + '00:00:30'::interval))))
+    ws_tickets_ticket_hash_check CHECK ((octet_length(ticket_hash) = 32))`,
+  ledger_currencies: `
+    ledger_currencies_pkey PRIMARY KEY (code)
+    ledger_currencies_code_check CHECK ((code ~ '^[A-Z][A-Z0-9]{2,7}$'::text))
+    ledger_currencies_is_play_money_check CHECK (is_play_money)
+    ledger_currencies_minor_exponent_check CHECK (((minor_exponent >= 0) AND (minor_exponent <= 18)))`,
+  ledger_accounts: `
+    ledger_accounts_pkey PRIMARY KEY (id)
+    ledger_accounts_id_currency_key UNIQUE (id, currency)
+    ledger_accounts_currency_fkey FOREIGN KEY (currency) REFERENCES public.ledger_currencies(code)
+    ledger_accounts_player_id_fkey FOREIGN KEY (player_id) REFERENCES public.players(id)
+    ledger_accounts_balance_minor_check CHECK (((balance_minor >= 0) AND (balance_minor <= '999999999999999999'::bigint)))
+    ledger_accounts_check CHECK (((owner_kind = 'player'::text) = (player_id IS NOT NULL)))
+    ledger_accounts_check1 CHECK (((owner_kind = 'player'::text) = ((balance_minor IS NOT NULL) AND (ledger_seq IS NOT NULL))))
+    ledger_accounts_ledger_seq_check CHECK ((ledger_seq >= 0))
+    ledger_accounts_owner_kind_check CHECK ((owner_kind = ANY (ARRAY['player'::text, 'house'::text, 'escrow'::text, 'issuance'::text])))`,
+  ledger_transactions: `
+    ledger_transactions_pkey PRIMARY KEY (seq)
+    ledger_transactions_idempotency_key_key UNIQUE (idempotency_key)
+    ledger_transactions_seq_currency_key UNIQUE (seq, currency)
+    ledger_transactions_currency_fkey FOREIGN KEY (currency) REFERENCES public.ledger_currencies(code)
+    ledger_transactions_player_id_fkey FOREIGN KEY (player_id) REFERENCES public.players(id)
+    ledger_transactions_round_number_fkey FOREIGN KEY (round_number) REFERENCES public.rounds(round_number)
+    ledger_transactions_amount_minor_check CHECK (((amount_minor >= 1) AND (amount_minor <= '999999999999999999'::bigint)))
+    ledger_transactions_authority_epoch_check CHECK ((authority_epoch > 0))
+    ledger_transactions_check CHECK (((kind = 'grant'::text) = (bet_id IS NULL)))
+    ledger_transactions_check1 CHECK (((kind = 'grant'::text) = (round_number IS NULL)))
+    ledger_transactions_check3 CHECK (((kind = 'grant'::text) = (stake_minor IS NULL)))
+    ledger_transactions_check4 CHECK (((kind <> ALL (ARRAY['stake'::text, 'loss'::text, 'void'::text])) OR (amount_minor = stake_minor)))
+    ledger_transactions_check5 CHECK (((kind <> ALL (ARRAY['cashout'::text, 'jackpot'::text])) OR (amount_minor >= stake_minor)))
+    ledger_transactions_digest_check CHECK ((digest ~ '^[0-9a-f]{64}$'::text))
+    ledger_transactions_entry_count_check CHECK ((entry_count >= 2))
+    ledger_transactions_epoch_by_kind CHECK (((kind = 'grant'::text) OR (authority_epoch IS NOT NULL)))
+    ledger_transactions_key_by_kind CHECK ((((kind <> 'grant'::text) AND (idempotency_key = ((kind || ':'::text) || (bet_id)::text))) OR ((kind = 'grant'::text) AND ((idempotency_key = (('grant:'::text || (player_id)::text) || ':initial'::text)) OR (idempotency_key ~ (('^grant:'::text || (player_id)::text) || ':replenish:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))))))
+    ledger_transactions_kind_check CHECK ((kind = ANY (ARRAY['grant'::text, 'stake'::text, 'cashout'::text, 'loss'::text, 'jackpot'::text, 'void'::text])))
+    ledger_transactions_stake_minor_check CHECK (((stake_minor >= 1) AND (stake_minor <= '999999999999999999'::bigint)))`,
+  ledger_entries: `
+    ledger_entries_pkey PRIMARY KEY (tx_seq, account_id)
+    ledger_entries_tx_seq_leg_key UNIQUE (tx_seq, leg)
+    ledger_entries_account_id_currency_fkey FOREIGN KEY (account_id, currency) REFERENCES public.ledger_accounts(id, currency)
+    ledger_entries_tx_seq_currency_fkey FOREIGN KEY (tx_seq, currency) REFERENCES public.ledger_transactions(seq, currency)
+    ledger_entries_amount_minor_check CHECK (((amount_minor <> 0) AND ((amount_minor >= '-999999999999999999'::bigint) AND (amount_minor <= '999999999999999999'::bigint))))
+    ledger_entries_leg_check CHECK ((leg >= 1))`,
+  verification_runs: `
+    verification_runs_pkey PRIMARY KEY (id)
+    verification_runs_authority_epoch_check CHECK ((authority_epoch > 0))
+    verification_runs_kind_check CHECK ((kind = ANY (ARRAY['full'::text, 'incremental'::text])))
+    verification_runs_writer CHECK ((db_login = '${ROLES.verifier}'::text))`,
+  verification_results: `
+    verification_results_pkey PRIMARY KEY (id)
+    verification_results_legacy_record_key UNIQUE (legacy_record)
+    verification_results_run_id_key UNIQUE (run_id)
+    verification_results_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.verification_runs(id)
+    verification_results_origin CHECK (((run_id IS NULL) <> (legacy_record IS NULL)))
+    verification_results_shape CHECK (((((outcome = 'consistent'::text) AND (run_id IS NOT NULL) AND (ledger_position >= 0) AND (transactions >= 0) AND (chain ~ '^[0-9a-f]{64}$'::text) AND (fingerprint IS NULL) AND (findings IS NULL) AND (reason IS NULL)) OR ((outcome = 'discrepancy'::text) AND (fingerprint ~ '^[0-9a-f]{64}$'::text) AND (findings IS NOT NULL) AND (ledger_position IS NULL) AND (transactions IS NULL) AND (chain IS NULL) AND (reason IS NULL)) OR ((outcome = 'incomplete'::text) AND (run_id IS NOT NULL) AND (reason ~ '^[A-Za-z0-9][A-Za-z0-9-]{0,63}$'::text) AND (ledger_position IS NULL) AND (transactions IS NULL) AND (chain IS NULL) AND (fingerprint IS NULL) AND (findings IS NULL))) IS TRUE))
+    verification_results_writer CHECK (((legacy_record IS NOT NULL) OR (db_login = '${ROLES.verifier}'::text)))`,
+  verification_clearances: `
+    verification_clearances_pkey PRIMARY KEY (id)
+    verification_clearances_result_id_key UNIQUE (result_id)
+    verification_clearances_clean_run_id_fkey FOREIGN KEY (clean_run_id) REFERENCES public.verification_runs(id)
+    verification_clearances_result_id_fkey FOREIGN KEY (result_id) REFERENCES public.verification_results(id)
+    verification_clearances_approval_check CHECK ((approval ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$'::text))
+    verification_clearances_writer CHECK ((db_login = '${ROLES.recovery}'::text))`,
+};
+const CONSTRAINT_ENTRIES = perTable(CONSTRAINTS, (table, line) => {
+  const [, name, definition] = /^(\w+) (.+)$/.exec(line)!;
+  const index = definition!.startsWith("CHECK ") ? "none" : "true";
+  return `constraint ${table}.${name} validated=true index=${index} ${definition}`;
+});
+
+/** The indexes that belong to no constraint: `<name> [unique ](<columns>)[ WHERE <condition>]`. */
+const INDEXES: Readonly<Record<string, string>> = {
+  ledger_accounts: `
+    ledger_accounts_player_uq unique (player_id, currency) WHERE (owner_kind = 'player'::text)
+    ledger_accounts_system_uq unique (owner_kind, currency) WHERE (owner_kind <> 'player'::text)`,
+  ledger_transactions: `
+    ledger_transactions_terminal_uq unique (bet_id) WHERE (kind = ANY (ARRAY['cashout'::text, 'loss'::text, 'jackpot'::text, 'void'::text]))
+    ledger_transactions_account_idx (player_id, currency, seq)
+    ledger_transactions_grant_idx (player_id, created_at) WHERE (kind = 'grant'::text)`,
+  ledger_entries: `
+    ledger_entries_account_idx (account_id, tx_seq)`,
+  rounds: `
+    rounds_open_idx (state) WHERE (state <> ALL (ARRAY['ended'::text, 'interrupted'::text]))`,
+  audit_log: `
+    audit_log_acquired_epoch_idx (write_epoch) WHERE (action = 'authority.acquired'::text)
+    audit_log_action_idx (action, id)`,
+  sessions: `
+    sessions_player_idx (player_id)`,
+  ws_tickets: `
+    ws_tickets_session_idx (session_id)`,
+  verification_runs: `
+    verification_runs_epoch_idx (authority_epoch, kind, id)`,
+  verification_results: `
+    verification_results_trusted_idx (ledger_position, id) WHERE (outcome = 'consistent'::text)
+    verification_results_discrepancy_idx (id) WHERE (outcome = 'discrepancy'::text)`,
+};
+const index = (table: string, name: string, unique: boolean, rest: string) =>
+  `index ${table}.${name} unique=${unique} usable=true plain=true ${rest}`;
+const INDEX_ENTRIES: readonly string[] = [
+  ...perTable(INDEXES, (table, line) => {
+    const [, name, unique, rest] = /^(\w+) (unique )?(\(.+)$/.exec(line)!;
+    return index(table, name!, unique !== undefined, rest!);
+  }),
+  // Each primary key and UNIQUE constraint has the index of its name.
+  ...perTable(CONSTRAINTS, (table, line) => {
+    const key = /^(\w+) (?:PRIMARY KEY|UNIQUE) (\(.+\))$/.exec(line);
+    return key === null ? [] : [index(table, key[1]!, true, key[2]!)];
+  }).flat(),
 ];
-const CONSTRAINT_NAMES = CONSTRAINTS.map((c) => `'${/^constraint \w+\.(\w+) /.exec(c)![1]}'`);
+
+/** Written to the WAL (`p`), so kept after a crash; the numbering of the identity columns. */
+const STORAGE_ENTRIES: readonly string[] = [
+  ...TABLES.map((t) => `table ${t} persistence=p access=heap tablespace=default`),
+  ...SEQUENCES.map(
+    (s) =>
+      `sequence ${s} persistence=p bigint start=1 increment=1 min=1 max=9223372036854775807 ` +
+      "cache=1 cycle=false",
+  ),
+];
 
 /** `statement_timeout = '5s'` as pg_db_role_setting stores it: `statement_timeout=5s`. */
 const stored = (setting: string) => setting.replace(" = ", "=").replaceAll("'", "");
@@ -557,7 +922,16 @@ const OURS = `r.rolname IN (${ROLE_LIST})`;
 const SIGNATURE = "n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')'";
 
 export type PolicyQuery =
-  "session" | "roles" | "access" | "triggers" | "functions" | "constraints" | "settings";
+  | "session"
+  | "roles"
+  | "access"
+  | "triggers"
+  | "functions"
+  | "constraints"
+  | "indexes"
+  | "columns"
+  | "storage"
+  | "settings";
 
 /**
  * Fixed, read-only catalog queries without parameters. Run them with `search_path = pg_catalog,
@@ -647,12 +1021,56 @@ SELECT 'grant ' || CASE WHEN g.grantee = 0::oid THEN 'PUBLIC' ELSE coalesce(r.ro
        || ' ' || pg_get_constraintdef(k.oid) AS entry
   FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
- WHERE ${APPLICATION} AND k.conname IN (${CONSTRAINT_NAMES.join(", ")})
+ WHERE ${APPLICATION} AND k.contype <> 't'
 UNION ALL SELECT 'row-security ' || c.relname
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE ${APPLICATION} AND (c.relrowsecurity OR c.relforcerowsecurity)
 UNION ALL SELECT 'rewrite-rule ' || c.relname
   FROM pg_rewrite w JOIN pg_class c ON c.oid = w.ev_class
+  JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${APPLICATION}`,
+
+  // usable: valid, ready and live. plain: a btree, checked at once, NULLs distinct, no exclusion, no
+  // included column; every key a column in its own collation, ascending, with its default operators.
+  indexes: `SELECT 'index ' || c.relname || '.' || x.relname || ' unique=' || i.indisunique::text
+       || ' usable=' || (i.indisvalid AND i.indisready AND i.indislive)::text
+       || ' plain=' || (m.amname = 'btree' AND i.indimmediate AND NOT i.indnullsnotdistinct
+            AND NOT i.indisexclusion AND i.indnatts = i.indnkeyatts AND k.plain)::text
+       || ' (' || k.names || ')'
+       || CASE WHEN i.indpred IS NULL THEN ''
+               ELSE ' WHERE ' || pg_get_expr(i.indpred, i.indrelid) END AS entry
+  FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am m ON m.oid = x.relam
+  JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+  CROSS JOIN LATERAL (
+    SELECT string_agg(coalesce(a.attname::text, '?'), ', ' ORDER BY s.k) AS names,
+           bool_and(coalesce(o.opcdefault AND o.opcintype = a.atttypid AND i.indoption[s.k] = 0
+             AND i.indcollation[s.k] = a.attcollation, false)) AS plain
+      FROM generate_series(0, i.indnatts - 1) AS s(k)
+      LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[s.k]
+      LEFT JOIN pg_opclass o ON o.oid = i.indclass[s.k]) k
+ WHERE ${APPLICATION}`,
+
+  columns: `SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+       || ' notnull=' || a.attnotnull::text
+       || ' identity=' || coalesce(nullif(a.attidentity::text, ''), '-')
+       || ' generated=' || coalesce(nullif(a.attgenerated::text, ''), '-')
+       || CASE WHEN a.attcollation = y.typcollation THEN '' ELSE ' collation=other' END
+       || ' default=' || CASE WHEN d.oid IS NULL THEN '-'
+                              ELSE pg_get_expr(d.adbin, d.adrelid) END AS entry
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_type y ON y.oid = a.atttypid
+  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+ WHERE ${APPLICATION} AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped`,
+
+  storage: `SELECT 'table ' || c.relname || ' persistence=' || c.relpersistence::text
+       || ' access=' || coalesce(m.amname::text, '-')
+       || ' tablespace=' || CASE WHEN c.reltablespace = 0::oid THEN 'default' ELSE 'other' END AS entry
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_am m ON m.oid = c.relam
+ WHERE ${APPLICATION} AND c.relkind IN ('r', 'p')
+UNION ALL SELECT 'sequence ' || c.relname || ' persistence=' || c.relpersistence::text || ' '
+       || format_type(q.seqtypid, NULL) || ' start=' || q.seqstart::text
+       || ' increment=' || q.seqincrement::text || ' min=' || q.seqmin::text
+       || ' max=' || q.seqmax::text || ' cache=' || q.seqcache::text || ' cycle=' || q.seqcycle::text
+  FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace WHERE ${APPLICATION}`,
 
   settings: `SELECT 'setting ' || CASE WHEN s.setrole = 0::oid THEN 'ALL' ELSE r.rolname::text END || ' '
@@ -680,10 +1098,14 @@ export const POLICY_ISOLATION_SQL = `SELECT r.rolname::text AS role, d.oid::text
 export const POLICY_MIGRATIONS_SQL =
   "SELECT 'migration ' || version || ' ' || sha256 AS entry FROM public.schema_migrations";
 
-/** Opens the transaction of one run (one round trip). It is always rolled back. */
+/**
+ * Opens the transaction of one run (one round trip). It is always rolled back. The last two settings
+ * change how definitions are printed: they are fixed, so that a server's own choice is not drift.
+ */
 export const POLICY_BEGIN = (statementTimeoutMs: number) =>
   `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; ` +
-  `SET LOCAL statement_timeout = ${statementTimeoutMs}; SET LOCAL search_path = pg_catalog, pg_temp`;
+  `SET LOCAL statement_timeout = ${statementTimeoutMs}; SET LOCAL search_path = pg_catalog, pg_temp; ` +
+  `SET LOCAL IntervalStyle = postgres; SET LOCAL quote_all_identifiers = off`;
 
 /** The entries each query must return, in any order. */
 export function expectedEntries(runtime: PolicyRuntime): Readonly<Record<PolicyQuery, string[]>> {
@@ -706,7 +1128,10 @@ export function expectedEntries(runtime: PolicyRuntime): Readonly<Record<PolicyQ
         `function public.${signature} plpgsql ${result} definer=false strict=false volatile=v ` +
         `config=${path === null ? "-" : `search_path=${path}`} ${sha}`,
     ),
-    constraints: [...CONSTRAINTS],
+    constraints: [...CONSTRAINT_ENTRIES],
+    indexes: [...INDEX_ENTRIES],
+    columns: [...COLUMN_ENTRIES],
+    storage: [...STORAGE_ENTRIES],
     settings: KEYS.flatMap((k) =>
       ROLE_SETTINGS[k].map((s) => `setting ${ROLES[k]} cluster ${stored(s)}`),
     ),
@@ -759,7 +1184,13 @@ function classify(entry: string, change: "missing" | "additional"): PrivilegeFin
     case "constraint":
     case "row-security":
     case "rewrite-rule":
+    case "index":
       return { reason: "constraint-integrity", role: null };
+    case "column":
+      return { reason: "column-integrity", role: null };
+    case "table":
+    case "sequence":
+      return { reason: "storage-integrity", role: null };
     case "migration":
       return { reason: "migrations", role: null };
     default:

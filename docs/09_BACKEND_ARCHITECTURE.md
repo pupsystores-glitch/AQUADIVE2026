@@ -3303,11 +3303,22 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 ### 63.3 Open obligations
 
 - **Missing mandatory coverage:** the property test with 100,000 independent sequences (approved 2026-12-28; today 1,000, without replenishments); dump and restore, with privileges and O-6 on the restored database; an older build against a newer database, and the rollback. None of these has an implementation.
-- **Coverage gaps of O-6:** it names 7 constraints. The loss of any other one, such as the unique idempotency key, one settlement for each bet or the balance range, is not reported as drift; nor is a changed column type, NOT NULL, default or identity, nor an UNLOGGED table. Reconciliation finds only damage that has already happened. The extension of the policy is approved as a separate stage.
+- **Coverage gaps of O-6:** it names 7 constraints. The loss of any other one, such as the unique idempotency key, one settlement for each bet or the balance range, is not reported as drift; nor is a changed column type, NOT NULL, default or identity, nor an UNLOGGED table. Reconciliation finds only damage that has already happened. The extension of the policy closes these gaps (§64).
 - **FI-4 to FI-9:** FI-7 is covered only as "a win is not below its stake", because the payout calculation belongs to P8-10. FI-9 rests on static tests.
-- **A10:** a design that reduces the risk of cases 2 and 3.
+- **A10:** the decision on the proposal that reduces the risk of cases 2 and 3 (`server/README.md` §41.5); nothing is implemented.
 - **Not run:** the performance target at 500 per second, the full regression, Linux.
 - **D-6:** design proposed (`server/README.md` §40.7), not decided, nothing implemented. To be decided and implemented **before** the consolidated Windows and Linux qualification; a mandatory blocker before any P8-10 integration. Migration 0014 is reserved for it.
 - **Deferred:** B-2, provisionally migration 0015 (before any deployment beyond isolated local development). Earlier sections still name 0014 for B-2.
+
+## 64. P8-9 O-6 extension: the whole schema (2026-12-30)
+
+**Status: IMPLEMENTED; the focused PostgreSQL qualification PASSED on Windows** (122 tests; all 69 mutants and all 630 single schema changes found). Not run: Linux, the full regression. No migration, privilege, setting or dependency changed. Content, limits, results and the A10 proposal: `server/README.md` §41. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+- **Coverage:** all 120 constraints (before: 7), 42 indexes and 130 columns, and the persistence of all 16 tables and 7 identity sequences. The checks of triggers, functions, privileges and roles are unchanged.
+- **Response:** every difference is critical: STOP on the first finding, refused startup, exit 8, lease not released.
+- **Source of truth:** written in the policy, derived a second time from the migration files by a test, and compared once with the catalog recorded in Checkpoint 3 Stage B. Never read from a live database.
+- **Consistency (corrected by the qualification):** the new queries read catalog rows of one snapshot, but the column names inside a printed expression are the current ones, as are printed trigger definitions and the advisory-lock check. Through each of these, two wrong states were combined into one pass (case 3 of A10); the next check refused. Case 3 stays open and is **not accepted**.
+- **PostgreSQL 16 only.** Another major version is refused until the policy is reviewed.
+- **Open:** Linux; O-6 on a restored database; each later migration (0014, 0015) needs its change in the policy.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

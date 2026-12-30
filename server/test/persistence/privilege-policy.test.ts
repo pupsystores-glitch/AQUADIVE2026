@@ -4,6 +4,7 @@
 // The policy is written by hand in privilege-policy.ts. Here it is derived AGAIN, from the migration
 // files alone, and both must agree.
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
 import {
@@ -45,6 +46,331 @@ const items = (list: string) =>
     .split(/,(?![^(]*\))/)
     .map((s) => s.replace(/\s+/g, " ").trim())
     .filter((s) => s !== "");
+
+// ── Tables, constraints and indexes, derived from the DDL ────────────────────────────────────────
+//
+// Reads the subset of SQL that the migrations use and prints each expression as PostgreSQL 16 does.
+// Anything it does not know throws: a new form in a migration cannot pass unread.
+
+/** AND and OR keep their parts: PostgreSQL merges a chain that continues on the left. */
+interface Expression {
+  readonly text: string;
+  readonly chain?: { readonly word: "AND" | "OR"; readonly parts: readonly string[] };
+}
+const TOKEN =
+  /'(?:[^']|'')*'|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|::|<>|<=|>=|\|\||[-+=<>~(),[\]]|(\s+)|([\s\S])/g;
+
+class Ddl {
+  readonly #tokens: string[];
+  #at = 0;
+  /** The columns the expression read since the last reset. */
+  columns = new Set<string>();
+  constructor(text: string) {
+    this.#tokens = [...text.matchAll(TOKEN)].flatMap((m) => {
+      if (m[2] !== undefined) throw new Error("unknown character " + m[2]);
+      return m[1] === undefined ? [m[0]] : [];
+    });
+  }
+  get done() {
+    return this.#at === this.#tokens.length;
+  }
+  is(...words: string[]) {
+    return words.every((w, i) => this.#tokens[this.#at + i] === w);
+  }
+  take(...words: string[]) {
+    if (!this.is(...words)) return false;
+    this.#at += words.length;
+    return true;
+  }
+  need(...words: string[]) {
+    if (!this.take(...words)) {
+      throw new Error("expected " + words.join(" ") + " at " + this.#tokens[this.#at]);
+    }
+  }
+  next() {
+    const token = this.#tokens[this.#at++];
+    if (token === undefined) throw new Error("unexpected end");
+    return token;
+  }
+  /** "(a, b)" → ["a", "b"] */
+  names() {
+    this.need("(");
+    const list = [this.next()];
+    while (this.take(",")) list.push(this.next());
+    this.need(")");
+    return list;
+  }
+
+  or(): Expression {
+    return this.#chain("OR", () => this.#chain("AND", () => this.#test()));
+  }
+  #chain(word: "AND" | "OR", operand: () => Expression): Expression {
+    let left = operand();
+    while (this.take(word)) left = this.#joined(word, left, operand());
+    return left;
+  }
+  #joined(word: "AND" | "OR", left: Expression, right: Expression): Expression {
+    const parts = [...(left.chain?.word === word ? left.chain.parts : [left.text]), right.text];
+    return { text: "(" + parts.join(" " + word + " ") + ")", chain: { word, parts } };
+  }
+  #test(): Expression {
+    let left = this.#comparison();
+    while (this.take("IS")) {
+      const not = this.take("NOT") ? "NOT " : "";
+      const what = this.next();
+      if (!["NULL", "TRUE"].includes(what)) throw new Error("IS " + what);
+      left = { text: "(" + left.text + " IS " + not + what + ")" };
+    }
+    return left;
+  }
+  #comparison(): Expression {
+    const left = this.#range();
+    for (const op of ["=", "<>", "<=", ">=", "<", ">"]) {
+      if (this.take(op))
+        return { text: "(" + left.text + " " + op + " " + this.#range().text + ")" };
+    }
+    return left;
+  }
+  #range(): Expression {
+    const left = this.#binary();
+    if (this.take("BETWEEN")) {
+      const low = this.#binary().text;
+      this.need("AND");
+      const high = this.#binary().text;
+      return {
+        text: "((" + left.text + " >= " + low + ") AND (" + left.text + " <= " + high + "))",
+      };
+    }
+    const not = this.take("NOT");
+    if (!this.take("IN")) {
+      if (not) throw new Error("NOT");
+      return left;
+    }
+    this.need("(");
+    const list = [this.#operand().text];
+    while (this.take(",")) list.push(this.#operand().text);
+    this.need(")");
+    const any = not ? " <> ALL (ARRAY[" : " = ANY (ARRAY[";
+    return { text: "(" + left.text + any + list.join(", ") + "]))" };
+  }
+  #binary(): Expression {
+    let left = this.#operand();
+    for (;;) {
+      const op = ["~", "||", "+"].find((o) => this.take(o));
+      if (op === undefined) return left;
+      left = { text: "(" + left.text + " " + op + " " + this.#operand().text + ")" };
+    }
+  }
+  /** One value with its casts. Every string without a cast is a text here. */
+  #operand(): Expression {
+    const token = this.next();
+    if (token === "(") {
+      const inner = this.or();
+      this.need(")");
+      return inner;
+    }
+    if (token === "CASE") {
+      let text = "CASE";
+      while (!this.take("END")) text += " " + this.next();
+      return { text: text + " END" }; // 0006's key CHECK, which 0012 replaced
+    }
+    if (token === "interval") {
+      const [, n, unit] = /^'(\d+) (hours|seconds)'$/.exec(this.next())!;
+      const two = (x: string) => x.padStart(2, "0");
+      return {
+        text: "'" + (unit === "hours" ? two(n!) + ":00:00" : "00:00:" + two(n!)) + "'::interval",
+      };
+    }
+    if (token === "-" || /^\d/.test(token)) {
+      const digits = token === "-" ? "-" + this.next() : token;
+      const small = Math.abs(Number(digits)) < 2 ** 31;
+      return {
+        text:
+          small && token !== "-" ? digits : "'" + digits + "'::" + (small ? "integer" : "bigint"),
+      };
+    }
+    if (token.startsWith("'")) {
+      return { text: token + "::" + (this.take("::") ? this.next() : "text") };
+    }
+    if (!/^[a-z_]/.test(token)) throw new Error("value " + token);
+    if (this.is("(")) {
+      this.need("(");
+      const argument = this.is(")") ? "" : this.or().text;
+      this.need(")");
+      return { text: token + "(" + argument + ")" };
+    }
+    this.columns.add(token);
+    return { text: this.take("::") ? "(" + token + ")::" + this.next() : token };
+  }
+}
+
+interface Derived {
+  columns: string[];
+  constraints: { table: string; name: string; definition: string; columns: string }[];
+  indexes: string[];
+  identities: string[];
+}
+const TYPES = ["text", "bigint", "integer", "smallint", "boolean", "uuid", "bytea", "jsonb"];
+
+function deriveTables(): Derived {
+  const out: Derived = { columns: [], constraints: [], indexes: [], identities: [] };
+  const index = (table: string, name: string, unique: boolean, on: string[], where = "") =>
+    out.indexes.push(
+      "index " +
+        table +
+        "." +
+        name +
+        " unique=" +
+        unique +
+        " usable=true plain=true (" +
+        on.join(", ") +
+        ")" +
+        where,
+    );
+  const add = (
+    table: string,
+    given: string | undefined,
+    label: string,
+    definition: string,
+    columns: string[],
+  ) => {
+    const taken = (n: string) => out.constraints.some((c) => c.table === table && c.name === n);
+    let name = given ?? [table, ...columns, label].join("_");
+    for (let i = 1; given === undefined && taken(name); i += 1) {
+      name = [table, ...columns, label].join("_") + i;
+    }
+    if (taken(name)) throw new Error("twice: " + name);
+    out.constraints.push({ table, name, definition, columns: columns.join(" ") });
+    return name;
+  };
+  /** One constraint. "column": the column it is written beside. */
+  const constraint = (d: Ddl, table: string, column?: string) => {
+    const given = d.take("CONSTRAINT") ? d.next() : undefined;
+    if (d.take("CHECK")) {
+      d.need("(");
+      d.columns = new Set();
+      const { text } = d.or();
+      d.need(")");
+      // PostgreSQL names it after its column only if it reads exactly one.
+      const read = [...d.columns].sort();
+      add(table, given, "check", "CHECK (" + text + ")", read.length === 1 ? read : []);
+      out.constraints.at(-1)!.columns = read.join(" ");
+    } else if (d.take("PRIMARY", "KEY")) {
+      const on = column === undefined ? d.names() : [column];
+      const name = add(
+        table,
+        given ?? table + "_pkey",
+        "",
+        "PRIMARY KEY (" + on.join(", ") + ")",
+        on,
+      );
+      index(table, name, true, on);
+    } else if (d.take("UNIQUE")) {
+      const on = column === undefined ? d.names() : [column];
+      const name = add(table, given, "key", "UNIQUE (" + on.join(", ") + ")", on);
+      d.take("NOT", "DEFERRABLE", "INITIALLY", "IMMEDIATE");
+      index(table, name, true, on);
+    } else {
+      let on = column === undefined ? [] : [column];
+      if (column === undefined) {
+        d.need("FOREIGN", "KEY");
+        on = d.names();
+      }
+      d.need("REFERENCES");
+      const target = d.next() + "(" + d.names().join(", ") + ")";
+      add(
+        table,
+        given,
+        "fkey",
+        "FOREIGN KEY (" + on.join(", ") + ") REFERENCES public." + target,
+        on,
+      );
+    }
+  };
+  const column = (d: Ddl, table: string) => {
+    const name = d.next();
+    let type = d.next();
+    if (type === "timestamptz") type = "timestamp with time zone";
+    else if (!TYPES.includes(type)) throw new Error("type " + type);
+    if (d.take("[", "]")) type += "[]";
+    let [required, identity, value] = [false, "-", "-"];
+    while (!d.done && !d.is(",") && !d.is(")")) {
+      if (d.take("NOT", "NULL")) required = true;
+      else if (d.take("NULL")) required = false;
+      else if (d.take("GENERATED", "ALWAYS", "AS", "IDENTITY")) {
+        [required, identity] = [true, "a"];
+        out.identities.push(table + "_" + name + "_seq");
+      } else if (d.take("DEFAULT")) value = d.or().text;
+      else constraint(d, table, name);
+    }
+    out.columns.push(
+      "column " +
+        table +
+        "." +
+        name +
+        " " +
+        type +
+        " notnull=" +
+        required +
+        " identity=" +
+        identity +
+        " generated=- default=" +
+        value,
+    );
+  };
+
+  const runner = readFileSync(new URL("../../src/persistence/migrate.ts", import.meta.url), "utf8");
+  const own = /CREATE TABLE IF NOT EXISTS (schema_migrations) \(([\s\S]*?)\)`,/.exec(runner)!;
+  const tables = [own, ...CODE.matchAll(/^CREATE TABLE (\w+) \(([\s\S]*?)\n\);/gm)];
+  if (tables.length !== 16) throw new Error("tables");
+  for (const [, table, body] of tables) {
+    const d = new Ddl(body!);
+    do {
+      if (["CONSTRAINT", "CHECK", "PRIMARY", "UNIQUE", "FOREIGN"].some((w) => d.is(w))) {
+        constraint(d, table!);
+      } else column(d, table!);
+    } while (d.take(","));
+    if (!d.done) throw new Error("left over in " + table);
+  }
+  const changes = [...CODE.matchAll(/^ALTER TABLE (\w+)\s+ADD (COLUMN|CONSTRAINT)\s+([^;]*);/gm)];
+  if (changes.length !== CODE.match(/^\s*ALTER TABLE/gm)!.length) throw new Error("ALTER TABLE");
+  for (const [, table, kind, rest] of changes) {
+    const d = new Ddl(kind === "COLUMN" ? rest! : "CONSTRAINT " + rest!);
+    if (kind === "COLUMN") column(d, table!);
+    else constraint(d, table!);
+    if (!d.done) throw new Error("left over in ALTER TABLE " + table);
+  }
+  const created = [
+    ...CODE.matchAll(/^CREATE (UNIQUE )?INDEX (\w+) ON (\w+) \(([^)]*)\)(?:\s+WHERE ([^;]*))?;/gm),
+  ];
+  if (created.length !== CODE.match(/\bCREATE (UNIQUE )?INDEX\b/g)!.length)
+    throw new Error("INDEX");
+  for (const [, unique, name, table, on, where] of created) {
+    const text = where === undefined ? "" : " WHERE " + new Ddl(where).or().text;
+    index(table!, name!, unique !== undefined, items(on!), text);
+  }
+
+  // 0011 and 0012 each drop one CHECK of 0006, which they find by its definition or its columns.
+  if (CODE.match(/DROP CONSTRAINT/g)!.length !== 2) throw new Error("DROP CONSTRAINT");
+  for (const old of [
+    (c: Derived["constraints"][number]) =>
+      c.definition === "CHECK (((kind = 'grant'::text) = (authority_epoch IS NULL)))",
+    (c: Derived["constraints"][number]) =>
+      c.definition.startsWith("CHECK ((idempotency_key = CASE "),
+  ]) {
+    const at = out.constraints.findIndex((c) => c.table === "ledger_transactions" && old(c));
+    if (at < 0) throw new Error("nothing to drop");
+    out.constraints.splice(at, 1);
+  }
+  // A primary key makes its columns NOT NULL.
+  for (const c of out.constraints.filter((x) => x.definition.startsWith("PRIMARY KEY"))) {
+    for (const name of c.columns.split(" ")) {
+      const at = out.columns.findIndex((x) => x.startsWith("column " + c.table + "." + name + " "));
+      out.columns[at] = out.columns[at]!.replace("notnull=false", "notnull=true");
+    }
+  }
+  return out;
+}
 
 describe("the policy agrees with the migrations", () => {
   it("every GRANT and REVOKE, replayed in order, gives exactly the grants of the policy", () => {
@@ -178,10 +504,73 @@ describe("the policy agrees with the migrations", () => {
     expect(sorted(APP.triggers)).toEqual(sorted(triggers));
   });
 
-  it("names the three constraints the fence relies on, the ledger's key CHECK and the writers of the verification records, and only settings of the role bootstrap", () => {
-    const names = APP.constraints.map((c) => /\.(\w+) /.exec(c)![1]!);
-    expect(names).toHaveLength(7);
-    for (const name of names) expect(CODE).toContain(`CONSTRAINT ${name}`);
+  it("pins every column, constraint and index the migrations create, and nothing else", () => {
+    const derived = deriveTables();
+    expect(derived.columns).toHaveLength(130);
+    expect(sorted(APP.columns)).toEqual(sorted(derived.columns));
+    expect(derived.constraints).toHaveLength(120);
+    expect(sorted(APP.constraints)).toEqual(
+      sorted(
+        derived.constraints.map(
+          ({ table, name, definition }) =>
+            `constraint ${table}.${name} validated=true index=${!definition.startsWith("CHECK")} `.replace(
+              "index=false",
+              "index=none",
+            ) + definition,
+        ),
+      ),
+    );
+    expect(derived.indexes).toHaveLength(42);
+    expect(sorted(APP.indexes)).toEqual(sorted(derived.indexes));
+    // Nothing else changes a table, and nothing creates another kind of object.
+    expect(CODE).not.toMatch(
+      /\b(ALTER COLUMN|DROP (COLUMN|INDEX|TABLE|NOT NULL|DEFAULT)|RENAME (TO|COLUMN|CONSTRAINT)|SET (UN)?LOGGED|UNLOGGED|INHERITS?|TABLESPACE|USING (hash|gist|gin|brin)|INCLUDE|COLLATE "(?!C")|CREATE (SEQUENCE|VIEW|MATERIALIZED|TYPE|DOMAIN|TEMP)|NOT VALID|NULLS NOT DISTINCT|(ON (DELETE|UPDATE) (CASCADE|SET|RESTRICT)))\b/,
+    );
+  });
+
+  it("pins the persistence of all 16 tables and the 7 identity sequences", () => {
+    const derived = deriveTables();
+    const tables = [...new Set(derived.columns.map((c) => /^column (\w+)\./.exec(c)![1]!))];
+    expect([tables.length, derived.identities.length]).toEqual([16, 7]);
+    expect(sorted(APP.storage)).toEqual(
+      sorted([
+        ...tables.map((x) => `table ${x} persistence=p access=heap tablespace=default`),
+        ...derived.identities.map(
+          (x) =>
+            `sequence ${x} persistence=p bigint start=1 increment=1 min=1 ` +
+            `max=${2n ** 63n - 1n} cache=1 cycle=false`,
+        ),
+      ]),
+    );
+  });
+
+  it("includes the protections the ledger's rules rest on", () => {
+    const has = (key: PolicyQuery, start: string) =>
+      expect(APP[key].filter((e) => e.startsWith(start))).toHaveLength(1);
+    has(
+      "constraints",
+      "constraint ledger_transactions.ledger_transactions_idempotency_key_key validated=true index=true UNIQUE (idempotency_key)",
+    );
+    has("indexes", "index ledger_transactions.ledger_transactions_terminal_uq unique=true ");
+    has(
+      "constraints",
+      "constraint ledger_accounts.ledger_accounts_balance_minor_check validated=true ",
+    );
+    // The seven O-6 named before its extension.
+    for (const name of [
+      "authority_lease.authority_lease_epoch_key",
+      "authority_lease.authority_lease_holder_login_slot",
+      "ledger_transactions.ledger_transactions_epoch_by_kind",
+      "ledger_transactions.ledger_transactions_key_by_kind",
+      "verification_runs.verification_runs_writer",
+      "verification_results.verification_results_writer",
+      "verification_clearances.verification_clearances_writer",
+    ]) {
+      has("constraints", `constraint ${name} validated=true `);
+    }
+  });
+
+  it("holds only settings of the role bootstrap, for every role", () => {
     for (const role of LOGIN_ROLES) {
       expect(APP.settings.some((s) => s.startsWith(`setting ${role} cluster `))).toBe(true);
     }
@@ -509,6 +898,19 @@ describe("comparison (scripted catalog: NOT database evidence)", () => {
       null,
     ],
     [
+      "an additional index",
+      () => changed("indexes", ["index rounds.x unique=false usable=true plain=true (state)"]),
+      "constraint-integrity",
+      null,
+    ],
+    [
+      "an additional column",
+      () =>
+        changed("columns", ["column rounds.x text notnull=false identity=- generated=- default=-"]),
+      "column-integrity",
+      null,
+    ],
+    [
       "row security",
       () => changed("constraints", ["row-security rounds"]),
       "constraint-integrity",
@@ -590,10 +992,90 @@ describe("comparison (scripted catalog: NOT database evidence)", () => {
       "constraint-integrity",
     ],
     ["an index not valid", "constraints", "index=true", "index=false", "constraint-integrity"],
+    [
+      "a CHECK weakened under its own name",
+      "constraints",
+      "(balance_minor >= 0)",
+      "(balance_minor >= '-1000000'::integer)",
+      "constraint-integrity",
+    ],
+    [
+      "a foreign key that cascades",
+      "constraints",
+      /REFERENCES public\.players\(id\)$/,
+      "REFERENCES public.players(id) ON DELETE CASCADE",
+      "constraint-integrity",
+    ],
+    [
+      "a plain index in the place of a unique one",
+      "indexes",
+      /terminal_uq unique=true/,
+      "terminal_uq unique=false",
+      "constraint-integrity",
+    ],
+    ["a unique index not valid", "indexes", "usable=true", "usable=false", "constraint-integrity"],
+    [
+      "an index with other operators",
+      "indexes",
+      "plain=true",
+      "plain=false",
+      "constraint-integrity",
+    ],
+    [
+      "a partial index that covers less",
+      "indexes",
+      "'loss'::text, 'jackpot'::text",
+      "'loss'::text",
+      "constraint-integrity",
+    ],
+    ["a column that may be NULL", "columns", "notnull=true", "notnull=false", "column-integrity"],
+    [
+      "another column type",
+      "columns",
+      /amount_minor bigint/,
+      "amount_minor numeric",
+      "column-integrity",
+    ],
+    ["an identity that may be chosen", "columns", "identity=a", "identity=d", "column-integrity"],
+    [
+      "another default",
+      "columns",
+      "default=now()",
+      "default=clock_timestamp()",
+      "column-integrity",
+    ],
+    [
+      "another collation",
+      "columns",
+      " default=-",
+      " collation=other default=-",
+      "column-integrity",
+    ],
+    ["an UNLOGGED table", "storage", "persistence=p", "persistence=u", "storage-integrity"],
+    ["another access method", "storage", "access=heap", "access=other", "storage-integrity"],
+    ["a sequence that starts again", "storage", "cycle=false", "cycle=true", "storage-integrity"],
   ] as const)("%s is found (once missing, once additional)", async (_n, key, from, to, reason) => {
-    const old = APP[key].find((e) => e.search(from) >= 0)!;
+    const old = APP[key].find((e) => (typeof from === "string" ? e.includes(from) : from.test(e)))!;
     const found = await findings(changed(key, [old.replace(from, to)], [old]));
     expect(found).toEqual([...only(reason), ...only(reason)]);
+  });
+
+  it("the loss of ANY constraint, index, column, table or sequence stops, whatever its name", async () => {
+    let checked = 0;
+    for (const [key, reason] of [
+      ["constraints", "constraint-integrity"],
+      ["indexes", "constraint-integrity"],
+      ["columns", "column-integrity"],
+      ["storage", "storage-integrity"],
+    ] as const) {
+      expect(PRIVILEGE_REASONS[reason]).toBe("stop");
+      for (const entry of APP[key]) {
+        const rows = APP[key].filter((e) => e !== entry).map((e) => ({ entry: e }));
+        expect(compareEntries({ rows }, APP[key])).toEqual(only(reason));
+        checked += 1;
+      }
+    }
+    expect(checked).toBe(120 + 42 + 130 + 16 + 7);
   });
 
   it("the same unauthorized change to BOTH slots is found for each of them", async () => {
@@ -711,10 +1193,19 @@ describe("the queries", () => {
       );
     }
   });
+  it("read constraints, indexes, columns and storage from the snapshot's rows (A10)", () => {
+    for (const key of ["constraints", "indexes", "columns", "storage"] as const) {
+      const functions = POLICY_SQL[key].match(/\bpg_get_\w+/g) ?? [];
+      // Both are given an expression or a row of the snapshot; the others read the current catalog.
+      expect(functions.filter((f) => !/^pg_get_(expr|constraintdef)$/.test(f))).toEqual([]);
+      expect(POLICY_SQL[key]).not.toMatch(/::reg(class|type|proc|namespace)/);
+    }
+  });
   it("run in one read-only snapshot with a bounded statement time and a pinned search path", () => {
     expect(POLICY_BEGIN(2000)).toBe(
       "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = 2000; " +
-        "SET LOCAL search_path = pg_catalog, pg_temp",
+        "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL IntervalStyle = postgres; " +
+        "SET LOCAL quote_all_identifiers = off",
     );
   });
 });

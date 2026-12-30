@@ -1870,18 +1870,18 @@ Outside the repository. Every entry of both manifests was verified again before 
 
 `src/persistence/privilege-policy.ts` holds the exact expected state of the database for the six roles (§35.2), PUBLIC and every other grantee. It is written down independently, from migrations 0001 to 0011 and the role bootstrap. It is never read from a database, and a test derives it a second time from the migration files. Each Authority slot has its own comparison, so the same change to **both** slots is found too (§35.2 could not see that).
 
-| Compared                 | Content                                                                                                                                  |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Session                  | The runtime's own login; `session_replication_role`                                                                                      |
-| Roles                    | Attributes, membership in either direction and ownership, for all six roles, the reader included                                         |
-| Grants and owners        | Database, schemas, tables, columns, sequences and functions, for every grantee; in system schemas, only the grants made to the six roles |
-| Fence objects            | Every application trigger and function (body hash included), the three constraints the fence relies on, no row security, no rewrite rule |
-| Settings                 | Stored settings of the six roles and the database; parameter grants                                                                      |
-| Isolation, advisory lock | The checks of §34.16 (all six roles) and §34.15 (the connected role)                                                                     |
-| Migrations               | `schema_migrations` equals the server's files                                                                                            |
+| Compared                 | Content                                                                                                                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session                  | The runtime's own login; `session_replication_role`                                                                                                                                   |
+| Roles                    | Attributes, membership in either direction and ownership, for all six roles, the reader included                                                                                      |
+| Grants and owners        | Database, schemas, tables, columns, sequences and functions, for every grantee; in system schemas, only the grants made to the six roles                                              |
+| Fence objects            | Every application trigger and function (body hash included), the three constraints the fence relies on (**since 2026-12-30 the whole schema, §41**), no row security, no rewrite rule |
+| Settings                 | Stored settings of the six roles and the database; parameter grants                                                                                                                   |
+| Isolation, advisory lock | The checks of §34.16 (all six roles) and §34.15 (the connected role)                                                                                                                  |
+| Migrations               | `schema_migrations` equals the server's files                                                                                                                                         |
 
 - A missing, additional or repeated entry is a finding, and so is a malformed or unexpectedly empty answer.
-- **Not compared:** passwords, `pg_hba.conf`, connection limits, password expiry, most of the server configuration, PUBLIC grants on system objects other than the advisory-lock functions, other databases' objects, default privileges, types, languages, foreign data, large objects, and other columns, indexes and constraints.
+- **Not compared:** passwords, `pg_hba.conf`, connection limits, password expiry, most of the server configuration, PUBLIC grants on system objects other than the advisory-lock functions, other databases' objects, default privileges, types, languages, foreign data and large objects. (Until §41 also every other column, index and constraint.)
 - **Correction (2026-12-28, from reading the code; not run).** The line above is too broad about ownership and too short about large objects:
   - **Ownership is covered more widely.** For the five roles other than the migrator, the policy expects that they own nothing in the whole cluster. An object of theirs of any kind, a large object or one in another database included, is therefore a critical `ownership` finding.
   - **Not seen:** large objects owned by the migrator or an administrator, grants on large objects, their content, and PUBLIC's right to execute the large-object functions.
@@ -2889,7 +2889,7 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 
 - **The 8 mutants O-6 missed:** reconciliation found 6, only after the damage was committed; the next layer of the database refused the other 2.
 - **O-6 is the only detector of 28 mutants,** among them the rules of the fence, the lease, reveals and identity.
-- **Coverage gaps of O-6:** it names 7 constraints. If the unique idempotency key, one settlement for each bet, or the balance range is lost, O-6 stays silent and a duplicate credit, a second settlement or an overdraft can be committed. A separate probe showed that it also misses a dropped NOT NULL, a changed column type, default or identity, a CHECK weakened under its own name, a unique index replaced by a plain one, and tables set to UNLOGGED (emptied after a crash). The extension of the policy is approved as a separate stage.
+- **Coverage gaps of O-6:** it names 7 constraints. If the unique idempotency key, one settlement for each bet, or the balance range is lost, O-6 stays silent and a duplicate credit, a second settlement or an overdraft can be committed. A separate probe showed that it also misses a dropped NOT NULL, a changed column type, default or identity, a CHECK weakened under its own name, a unique index replaced by a plain one, and tables set to UNLOGGED (emptied after a crash). The extension of the policy (§41) closes these gaps since then: it finds all 69 mutants.
 - **Limit of the suite:** it uses `reconcile()`, which does not notice a wrong number of legs. The scheduled verifier does (`entry-count-mismatch`).
 - **Found, not changed:** the Authority's login can insert a round directly as `betting`, `chests` or `ended`, because `rounds_transition` guards only updates; and the database does not tie a stake to the state of its round. Both belong to D-6.
 - **Not covered:** changes to NOT NULL, roles or cluster settings (the last two: `privilege-drift.test.ts`); FI-9, which no schema change can show (`boundaries.test.ts`).
@@ -2914,8 +2914,8 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 | **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                                                               |
 | **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                                                               |
 | FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only                                               |
-| A10                                                                           | Run; the residual risk of cases 2 and 3 is **not accepted**; a design to reduce it is open                                                                                                                        |
-| O-6: constraints, indexes, columns, durability                                | Gaps above; the extension is approved as a separate stage                                                                                                                                                         |
+| A10                                                                           | Run; the residual risk of cases 2 and 3 is **not accepted**; a design to reduce it is proposed (§41.5)                                                                                                            |
+| O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                                                             |
 | Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                                                              |
 | Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                                                                           |
 | J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                                                                      |
@@ -2935,3 +2935,78 @@ The proposal, kept for its own review:
 - **Open decisions:** the ordering at read time or the shared lock; stakes here or as a P8-10 entry condition; bets in an open round after a stop; no bypass for development runs.
 
 **Deferred, unchanged:** B-2, evidence under another administrator, is required before any deployment beyond isolated local development.
+
+## 41. O-6 extension: the whole schema (2026-12-30)
+
+**Status: IMPLEMENTED; the focused PostgreSQL qualification (Stage B) PASSED on Windows, PostgreSQL 16.16 (§41.6).** Not run: Linux, the full regression. Two wrong states can still combine into one pass (§41.3). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 41.1 What is compared now
+
+The checks of sessions, roles, grants, triggers, functions, settings, isolation, advisory locks and migrations are unchanged.
+
+| Query         | Entries | Content                                                                                                                                                        | Finding                |
+| ------------- | ------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `constraints` |     120 | Every primary key, UNIQUE, foreign key and CHECK: definition, validated, its index valid and checked at once. Before: 7. Also no row security, no rewrite rule | `constraint-integrity` |
+| `indexes`     |      42 | Every index: unique or not, valid and ready, columns and their order, condition of a partial index, default operators                                          | `constraint-integrity` |
+| `columns`     |     130 | Every column of the 16 tables: type, NOT NULL, identity, generated, default, collation                                                                         | `column-integrity`     |
+| `storage`     |  16 + 7 | Every table and identity sequence: logged (kept after a crash); access method and tablespace; how the sequence counts                                          | `storage-integrity`    |
+
+- **Idempotency:** the unique key, and the CHECK that derives it from the fact. **One settlement for each bet:** the partial unique index with its condition. **Balance range:** the CHECK. Losing or weakening any of them, also under its own name, is now a finding.
+- **Response: STOP, for every one of them,** on the first finding and without confirmation, with the same consequences as before: a startup is refused, a running Authority or identity runtime ends with exit 8, the lease is not released (§36.4, §36.5). `column-integrity` and `storage-integrity` are new reasons; a missing or additional object is a finding too.
+- **An index that only serves speed counts as well.** Any difference means that the schema is not the one that was qualified.
+
+### 41.2 Where the expected side comes from
+
+- It is written in `privilege-policy.ts` and never read from a database.
+- A test derives it a second time from migrations 0001 to 0013 and the `schema_migrations` statement of `migrate.ts`: it parses the DDL, applies PostgreSQL's rules for generated names, prints each expression as version 16 does, and demands exactly the same text. A form of SQL it does not know fails the test.
+- A separate comparison with the catalog recorded in Checkpoint 3 Stage B (§40.5) found all 120 constraints, 42 indexes, 130 columns and 23 tables and sequences identical.
+
+### 41.3 One snapshot, but not one consistent observation
+
+- The four queries read catalog **rows** in the check's one snapshot. They do not use `pg_get_indexdef`, which reads the current state. A constraint, index, column or table that is changed or repaired during a check is seen as it was at the snapshot (run on PostgreSQL).
+- **Correction (Stage B): case 3 of §40.2 is not excluded for constraints.** An earlier version of this section said it was. Three parts of the check still read the **current** catalog, and through each of them two wrong states were combined into a pass:
+
+| Read from the current catalog                                 | Combination that passed                                                                                                                                 |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The printed definition of a trigger                           | Case 3 of §40.2                                                                                                                                         |
+| The names of columns inside a printed expression              | A CHECK on `rounds.opened_tick` in the place of the one on `admitted_tick`; during the check the two columns swap their names, so it prints as expected |
+| Whether a role may execute an advisory-lock function (§34.15) | PUBLIC may execute one; during the check that is revoked and DELETE on `rounds` is granted to an Authority login                                        |
+
+- The check before and the check after each of them refused. Each needs a wrong state and a second change, by the owner or a superuser, committed during the check. **Case 3 stays open and is not accepted** (§41.5).
+- Two settings that change how definitions are printed (`IntervalStyle`, `quote_all_identifiers`) are fixed for the check, so a server's own choice is not taken for drift.
+- Printing a CHECK or a default needs a brief ACCESS SHARE lock on its table, now for every table. While another session holds ACCESS EXCLUSIVE, the check is `unavailable`, not drift.
+- `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` create an additional index for a while, which is a STOP. As for every schema change: stop all runtimes first.
+
+### 41.4 Limits
+
+- **PostgreSQL 16 only.** Printed expressions, generated names and catalog columns are those of version 16. Version 18, for example, lists every NOT NULL in `pg_constraint`. Another version is refused, not accepted: review the policy before an upgrade.
+- **A new migration needs its change in the policy** (0014 and 0015 included). The derivation test fails until then.
+- **Not compared:** the current value of a sequence, the order of columns, statistics targets, storage parameters (fillfactor, autovacuum), the tablespace of an index, internal foreign-key triggers that are missing altogether, and the list of §36.1.
+- **Still periodic:** drift is unseen until the next check. Detection undoes nothing.
+- **A restored database** is not qualified (§40.6).
+
+### 41.5 A10: proposal to reduce the remaining risk (nothing implemented)
+
+1. **Case 3, to be closed in the check.** Record the row versions (`oid`, `xmin`) of the application's rows in `pg_trigger`, `pg_proc`, `pg_constraint`, `pg_index`, `pg_attrdef`, `pg_attribute` and `pg_class` at the start, and read them again in a **new snapshot** after the last query. Every change leaves a new row version, also one that is undone. If anything differs, the check does not pass and is repeated. This needs no migration and no privilege.
+2. **Case 2, to be made harder to reach.** The migration tool refuses to start while a lease is live or a runtime is connected. The rule of §40.2 becomes a check; it binds only that tool.
+3. **Case 2, the rest.** No periodic check can remove it. Only the database can, for example a schema generation that DDL raises and the fence compares in each protected transaction. That needs a superuser's event trigger and a migration: to be reviewed with B-2.
+
+Remaining after 1 and 2: a change by the owner or a superuser that bypasses the tool, until the next check (about 10 s; at most 30 s if checks cannot be completed). **It stays unaccepted until the owner decides.**
+
+### 41.6 PostgreSQL qualification (Stage B, 2026-12-30)
+
+Windows, a private PostgreSQL 16.16 cluster on loopback. **122 different tests in 7 files passed, none failed.** The qualified code is that of this section; afterwards only comments, one test title and documentation changed.
+
+| File                         | Passed | What it shows                                                                                                                                                              |
+| ---------------------------- | -----: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `privilege-drift.test.ts`    |     63 | 22 new kinds of schema drift, each found from all five runtime logins; another printing style is not drift; a change and a repair during a check                           |
+| `pg-mutation.test.ts`        |     15 | O-6 finds **69 of 69** mutants, the 8 it had missed included, and **630 of 630** single changes of the sweeps (constraints, indexes, columns, defaults, tables, sequences) |
+| `lease.test.ts`              |     20 | The lease with the extended policy                                                                                                                                         |
+| `concurrent-ddl.test.ts`     |     12 | The seven cases of §40.2, with the same outcomes: **cases 2 and 3 still pass once**                                                                                        |
+| `authority-e2e.test.ts`      |      7 | Selected: competing Authorities, drift under a running Authority, refused startups                                                                                         |
+| `migration-timeouts.test.ts` |      3 | Selected                                                                                                                                                                   |
+| `verifier-e2e.test.ts`       |      2 | Selected                                                                                                                                                                   |
+
+- **Duration of the queries of one check:** median 33 ms on a warm connection, 123 ms on a new one; the slowest of five at once 256 ms. The limit is 5 s.
+- **Probes outside the repository** proved the assumptions of Stage A, and disproved one: §41.3.
+- **Evidence** (outside the repository): `p89-o6x-stage-b`, 73 files, SHA-256 of its `SHA256SUMS` `5a61d2b58428ba0014eeb4bcb5d3c4250d61f296c1acf7198557476b7da30f67`.
