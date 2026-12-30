@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
 import {
+  CATALOG_STAMP_SQL,
+  catalogStamp,
   checkPrivilegePolicy,
   compareEntries,
   expectedEntries,
@@ -1186,7 +1188,12 @@ describe("comparison (scripted catalog: NOT database evidence)", () => {
 
 describe("the queries", () => {
   it("only read: no row lock, no advisory lock call, no parameter, one statement each", () => {
-    for (const sql of [...Object.values(POLICY_SQL), POLICY_ISOLATION_SQL, POLICY_MIGRATIONS_SQL]) {
+    for (const sql of [
+      ...Object.values(POLICY_SQL),
+      POLICY_ISOLATION_SQL,
+      POLICY_MIGRATIONS_SQL,
+      CATALOG_STAMP_SQL,
+    ]) {
       expect(sql).toMatch(/^(SELECT|WITH) /);
       expect(sql).not.toMatch(
         /;(?!')|\$\d|FOR (UPDATE|SHARE|KEY|NO KEY)|pg_(try_)?advisory|\b(INSERT|UPDATE|DELETE) /,
@@ -1200,6 +1207,54 @@ describe("the queries", () => {
       expect(functions.filter((f) => !/^pg_get_(expr|constraintdef)$/.test(f))).toEqual([]);
       expect(POLICY_SQL[key]).not.toMatch(/::reg(class|type|proc|namespace)/);
     }
+  });
+  it("the catalog stamp covers every catalog the policy reads, by row versions and plain scans (A10)", () => {
+    const parts = CATALOG_STAMP_SQL.split("\nUNION ALL ");
+    const stamped = parts.map((p) => /^SELECT '(\w+) '/.exec(p)![1]!);
+    expect(new Set(stamped).size).toBe(stamped.length);
+    const read = [...Object.values(POLICY_SQL), POLICY_ISOLATION_SQL, ADVISORY_CHECK_SQL]
+      .join("\n")
+      .matchAll(/\b(?:FROM|JOIN) (?:pg_catalog\.)?(pg_(?!catalog\b)\w+)/g);
+    const unstamped = new Set([...read].map((m) => m[1]!).filter((c) => !stamped.includes(c)));
+    // The documented exceptions (README §42.4): fixed system rows, and ownership in the whole cluster.
+    expect([...unstamped].sort()).toEqual([
+      "pg_am",
+      "pg_language",
+      "pg_opclass",
+      "pg_shdepend",
+      "pg_type",
+    ]);
+    for (const [i, part] of parts.entries()) {
+      expect(part).toMatch(new RegExp(`FROM ${stamped[i]}\\b`));
+      if (stamped[i] !== "pg_roles") expect(part).toContain("xmin::text");
+      expect(part).not.toMatch(/pg_get_|has_\w+_privilege|pg_has_role|::reg/); // the current catalog
+      expect(part).not.toMatch(/reltuples|relpages|last_value|schema_migrations/);
+    }
+  });
+  it("a stamp is compared whole, in any order; anything else is no stamp", () => {
+    const names = [...CATALOG_STAMP_SQL.matchAll(/SELECT '(\w+) '/g)].map((m) => m[1]!);
+    const rows = names.map((n) => ({ entry: `${n} 3 ${"a".repeat(64)}` }));
+    const stamp = catalogStamp({ rows });
+    expect(stamp).not.toBeNull();
+    expect(catalogStamp({ rows: [...rows].reverse() })).toBe(stamp);
+    for (const entry of [`${names[0]} 4 ${"a".repeat(64)}`, `${names[0]} 3 ${"a".repeat(63)}b`]) {
+      const other = catalogStamp({ rows: [{ entry }, ...rows.slice(1)] });
+      expect(other).not.toBeNull();
+      expect(other).not.toBe(stamp);
+    }
+    const bad: unknown[] = [
+      undefined,
+      null,
+      {},
+      { rows: "x" },
+      { rows: [] },
+      { rows: [null, ...rows.slice(1)] },
+      { rows: rows.slice(1) },
+      { rows: [...rows, rows[0]] },
+      { rows: [{ entry: names[0] }, ...rows.slice(1)] },
+      { rows: [{ entry: null }, ...rows.slice(1)] },
+    ];
+    for (const result of bad) expect(catalogStamp(result)).toBeNull();
   });
   it("run in one read-only snapshot with a bounded statement time and a pinned search path", () => {
     expect(POLICY_BEGIN(2000)).toBe(

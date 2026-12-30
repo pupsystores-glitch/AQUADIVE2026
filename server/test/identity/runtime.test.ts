@@ -36,6 +36,7 @@ import type { IdentityStore } from "../../src/identity/store";
 import { readMigrations } from "../../src/persistence/migrate";
 import type { PrivilegeEvent, PrivilegeMonitor } from "../../src/persistence/privilege-monitor";
 import {
+  CATALOG_STAMP_SQL,
   expectedEntries,
   POLICY_ISOLATION_SQL,
   POLICY_MIGRATIONS_SQL,
@@ -221,7 +222,13 @@ const OPEN_ROW = { ...FOREIGN_ROW, public_connect: true, reachable: true };
 /** P8-9 O-6: what a database that matches the policy answers to each of its queries. */
 const POLICY_ENTRIES = expectedEntries({ role: "identity", migrations: EXPECTED });
 const entryRows = (entries: readonly string[]) => entries.map((entry) => ({ entry }));
+/** A10: one valid answer to the catalog stamp; another `digit` stands for a changed catalog. */
+const stampRows = (digit = "0") =>
+  [...CATALOG_STAMP_SQL.matchAll(/SELECT '(\w+) '/g)].map(([, catalog]) => ({
+    entry: `${catalog} 1 ${digit.repeat(64)}`,
+  }));
 const POLICY_ANSWERS: Record<string, readonly object[]> = {
+  [CATALOG_STAMP_SQL]: stampRows(),
   ...Object.fromEntries(
     (Object.keys(POLICY_SQL) as PolicyQuery[]).map((k) => [
       POLICY_SQL[k],
@@ -264,8 +271,9 @@ function fakePool(answers: Partial<Record<Query, Answer>> = {}) {
       off: () => undefined,
       release: (destroy: boolean) => void policy.released.push(destroy),
       query: async (sql: string) => {
-        if (sql.startsWith("BEGIN")) policy.runs += 1;
-        const answer = policy.patch[sql] ?? POLICY_ANSWERS[sql] ?? [];
+        if (sql === POLICY_SQL.session) policy.runs += 1; // complete checks, repeats included
+        const given = policy.patch[sql];
+        const answer = (typeof given === "function" ? given() : given) ?? POLICY_ANSWERS[sql] ?? [];
         if (answer instanceof Error) throw answer;
         return { rows: answer };
       },
@@ -906,6 +914,37 @@ describe("startIdentityRuntime on a FAKE pool (decision logic and pool ownership
       expect(pool.policy.runs).toBe(runs); // a stop finding is not read again
       expect(pool.end).toHaveBeenCalledTimes(1);
     }
+  });
+
+  describe("a changing catalog (A10)", () => {
+    /** The catalog changes with every observation up to the `changes`-th. */
+    const changing = (changes: number) => {
+      let n = 0;
+      return { [CATALOG_STAMP_SQL]: () => stampRows(String(Math.min((n += 1), changes))) };
+    };
+    it("refuses to start if it changes during the check and during its one repeat", async () => {
+      const pool = fakePool();
+      pool.policy.patch = changing(9);
+      nextPool.fake = pool;
+      await expect(startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS)).rejects.toMatchObject(
+        {
+          name: "IdentityStartupError",
+          stage: "database",
+          detail: "inconsistent",
+        },
+      );
+      expect(pool.policy).toMatchObject({ runs: 2, released: [true] });
+      expect(pool.end).toHaveBeenCalledTimes(1);
+    });
+    it("starts if the repeat sees one consistent, correct state", async () => {
+      const pool = fakePool();
+      pool.policy.patch = changing(2);
+      nextPool.fake = pool;
+      const runtime = await startIdentityRuntime({ databaseUrl: URL_OK }, MIGRATIONS);
+      expect(pool.policy).toMatchObject({ runs: 2, released: [false] });
+      expect(runtime.privileges!.fresh()).toBe(true);
+      await runtime.close();
+    });
   });
 });
 

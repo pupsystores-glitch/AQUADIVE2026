@@ -13,6 +13,7 @@ import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
 import {
+  CATALOG_STAMP_SQL,
   expectedEntries,
   POLICY_ISOLATION_SQL,
   POLICY_MIGRATIONS_SQL,
@@ -121,7 +122,11 @@ class Pool {
   on() {}
   async query(text) {
     const t = typeof text === "string" ? text : text.text;
-    const policy = plan.policy[this.app]?.[t];
+    let policy = plan.policy[this.app]?.[t];
+    if (policy && policy.changing) {
+      const digit = String((this.changes = (this.changes ?? 0) + 1) % 10);
+      policy = policy.changing.map((r) => ({ entry: r.entry.replace(/0{64}$/, digit.repeat(64)) }));
+    }
     if (policy) return { rows: policy, rowCount: policy.length };
     const name = plan.names[t] ?? t.split(/\\s+/).slice(0, 3).join(" ");
     log(this.app + " " + name);
@@ -180,6 +185,11 @@ describe("verifier and recovery tool (FAKE pg driver: NOT database evidence)", (
     migrator_owned: false,
     reachable: false,
   };
+  /** A10: one valid answer to the catalog stamp. */
+  const stampRows = () =>
+    [...CATALOG_STAMP_SQL.matchAll(/SELECT '(\w+) '/g)].map(([, catalog]) => ({
+      entry: `${catalog} 1 ${"0".repeat(64)}`,
+    }));
   const policyOf = (key: "verifier" | "recovery") => {
     const entries = expectedEntries({ role: key, migrations: files });
     const rows = (list: readonly string[]) => list.map((entry) => ({ entry }));
@@ -187,6 +197,7 @@ describe("verifier and recovery tool (FAKE pg driver: NOT database evidence)", (
       ...Object.fromEntries(
         (Object.keys(POLICY_SQL) as PolicyQuery[]).map((k) => [POLICY_SQL[k], rows(entries[k])]),
       ),
+      [CATALOG_STAMP_SQL]: stampRows(),
       [POLICY_ISOLATION_SQL]: Object.values(ROLES).flatMap((name) =>
         [HOME, CLOSED].map((d) => ({ ...d, role: name })),
       ),
@@ -365,6 +376,18 @@ describe("verifier and recovery tool (FAKE pg driver: NOT database evidence)", (
       "privileges that are not the policy's",
       { policy: privilegeExcess("verifier") },
       { stage: "privileges", detail: "privilege-excess" },
+    ],
+    [
+      "verifier",
+      "a catalog that keeps changing during the check (A10)",
+      { policy: { [CATALOG_STAMP_SQL]: { changing: stampRows() } } },
+      { stage: "database", detail: "inconsistent" },
+    ],
+    [
+      "recovery",
+      "a catalog that keeps changing during the check (A10)",
+      { policy: { [CATALOG_STAMP_SQL]: { changing: stampRows() } } },
+      { stage: "database", detail: "inconsistent" },
     ],
     [
       "recovery",

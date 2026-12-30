@@ -43,8 +43,11 @@
 // constraints, indexes, columns and storage are read from the catalog ROWS of the snapshot:
 // pg_get_constraintdef reads its row there, pg_get_indexdef does not and is not used. Still current are
 // pg_get_triggerdef, the names of columns inside a printed expression, and has_function_privilege in
-// `verifyAdvisoryPrivileges`. Through each of the three, two wrong states can combine into a pass if a
-// change is committed during the check (reproduced on PostgreSQL 16). The next check finds it.
+// `verifyAdvisoryPrivileges` (pg_has_role in the isolation query too). Two wrong states could therefore
+// combine into a pass if a change is committed during the check (reproduced on PostgreSQL 16).
+// `checkPrivilegePolicy` alone does not notice that. Its caller must: CATALOG_STAMP_SQL is the first query
+// of the snapshot and is read again, in a new transaction, after the last one; only equal stamps make the
+// answers those of one state (privilege-monitor.ts).
 //
 // PostgreSQL 16. The printed definitions and catalog columns are those of version 16, proved only by the
 // PostgreSQL tests. Another major version may print them differently or add rows (18 lists every NOT NULL
@@ -1107,6 +1110,60 @@ export const POLICY_BEGIN = (statementTimeoutMs: number) =>
   `SET LOCAL statement_timeout = ${statementTimeoutMs}; SET LOCAL search_path = pg_catalog, pg_temp; ` +
   `SET LOCAL IntervalStyle = postgres; SET LOCAL quote_all_identifiers = off`;
 
+const APPLICATION_SCHEMAS = `(SELECT n.oid FROM pg_namespace n WHERE ${APPLICATION})`;
+const APPLICATION_RELATIONS = `(SELECT c.oid FROM pg_class c WHERE c.relnamespace IN ${APPLICATION_SCHEMAS})`;
+/**
+ * The rows of each catalog as (key, version). `xmin` is the transaction that wrote the row: every
+ * committed change leaves a new one, also a change that was undone. Rows are read by plain scans, so
+ * from the snapshot. Not touched by ledger work, nextval, ANALYZE, VACUUM or temporary tables.
+ */
+const STAMPED: Readonly<Record<string, string>> = {
+  pg_namespace:
+    "SELECT oid::text, xmin::text FROM pg_namespace WHERE nspname !~ '^pg_(toast_)?temp_'",
+  pg_class: `SELECT oid::text, xmin::text FROM pg_class WHERE relnamespace IN ${APPLICATION_SCHEMAS}`,
+  pg_attribute: `SELECT attrelid::text || '.' || attnum::text, xmin::text FROM pg_attribute WHERE attrelid IN ${APPLICATION_RELATIONS}`,
+  pg_attrdef: `SELECT oid::text, xmin::text FROM pg_attrdef WHERE adrelid IN ${APPLICATION_RELATIONS}`,
+  pg_constraint: `SELECT oid::text, xmin::text FROM pg_constraint WHERE connamespace IN ${APPLICATION_SCHEMAS}`,
+  pg_index: `SELECT indexrelid::text, xmin::text FROM pg_index WHERE indrelid IN ${APPLICATION_RELATIONS}`,
+  pg_trigger: `SELECT oid::text, xmin::text FROM pg_trigger WHERE tgrelid IN ${APPLICATION_RELATIONS}`,
+  pg_rewrite: `SELECT oid::text, xmin::text FROM pg_rewrite WHERE ev_class IN ${APPLICATION_RELATIONS}`,
+  pg_sequence: `SELECT seqrelid::text, xmin::text FROM pg_sequence WHERE seqrelid IN ${APPLICATION_RELATIONS}`,
+  // All functions: the privileges on the system's advisory-lock functions are compared too.
+  pg_proc: "SELECT oid::text, xmin::text FROM pg_proc",
+  pg_database: "SELECT oid::text, xmin::text FROM pg_database",
+  pg_auth_members: "SELECT oid::text, xmin::text FROM pg_auth_members",
+  pg_db_role_setting:
+    "SELECT setdatabase::text || '.' || setrole::text, xmin::text FROM pg_db_role_setting",
+  pg_parameter_acl: "SELECT oid::text, xmin::text FROM pg_parameter_acl",
+  // pg_authid is not readable for a runtime: the visible content, without row versions.
+  pg_roles: "SELECT r.oid::text, r::text FROM pg_roles r",
+};
+
+/**
+ * One line for each catalog: `<catalog> <rows> <SHA-256 of all keys and versions>`. It says WHETHER
+ * something changed between two observations, not whether it is right: that is the policy's part. No
+ * migration needs a change here.
+ */
+export const CATALOG_STAMP_SQL = Object.entries(STAMPED)
+  .map(
+    ([catalog, rows]) =>
+      `SELECT '${catalog} ' || count(*)::text || ' ' || encode(sha256(convert_to(` +
+      `coalesce(string_agg(s.k || ':' || s.v, ',' ORDER BY s.k COLLATE "C"), ''), 'UTF8')), 'hex') ` +
+      `AS entry FROM (${rows}) AS s(k, v)`,
+  )
+  .join("\nUNION ALL ");
+
+/** The stamp as one comparable text; null if the answer is not exactly one line for each catalog. */
+export function catalogStamp(result: unknown): string | null {
+  const rows = (result as { rows?: unknown } | null | undefined)?.rows;
+  if (!Array.isArray(rows)) return null;
+  const lines = rows.map((r) => (r as { entry?: unknown } | null | undefined)?.entry);
+  const of = (line: unknown) =>
+    typeof line === "string" ? /^(\w+) \d+ [0-9a-f]{64}$/.exec(line)?.[1] : undefined;
+  const catalogs = lines.map(of).sort().join();
+  return catalogs === Object.keys(STAMPED).sort().join() ? lines.sort().join("\n") : null;
+}
+
 /** The entries each query must return, in any order. */
 export function expectedEntries(runtime: PolicyRuntime): Readonly<Record<PolicyQuery, string[]>> {
   const login = ROLES[runtime.role];
@@ -1198,7 +1255,8 @@ function classify(entry: string, change: "missing" | "additional"): PrivilegeFin
   }
 }
 
-const CATALOG: PrivilegeFinding = Object.freeze({ reason: "catalog", role: null });
+/** The finding for an answer that is malformed, incomplete or ambiguous. */
+export const CATALOG: PrivilegeFinding = Object.freeze({ reason: "catalog", role: null });
 
 /** Exact comparison of one query's result with the expected entries (see the file comment). */
 export function compareEntries(result: unknown, expected: readonly string[]): PrivilegeFinding[] {
@@ -1247,7 +1305,8 @@ async function refusal(check: Promise<void>, role: RoleKey, found: PrivilegeFind
 /**
  * Compares the database with the policy and appends every deviation to `found`, query by query: if a
  * later query fails, this rejects and what was found before it is kept. Passed only if it resolves
- * and `found` is empty. Sends only the fixed queries above; the caller owns the transaction.
+ * and `found` is empty. Sends only the fixed queries above; the caller owns the transaction, and the
+ * comparison of the catalog stamps around it (see the file comment).
  */
 export async function checkPrivilegePolicy(
   db: CatalogQueryable,

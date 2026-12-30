@@ -40,6 +40,7 @@ import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readMigrations } from "../../src/persistence/migrate";
 import {
+  CATALOG_STAMP_SQL,
   expectedEntries,
   POLICY_ISOLATION_SQL,
   POLICY_MIGRATIONS_SQL,
@@ -793,7 +794,8 @@ async function refusalOf(h: Harness): Promise<Line> {
 /**
  * Stands in for `pg`: scripted answers; records every query, listen() and pool end, in order. A
  * privilege check (O-6) is recorded as one "policy" line; `plan.runs` scripts them in order (the last
- * entry repeats): "ok", an entry of `plan.drifts`, "error", or "hang" (its queries never answer).
+ * entry repeats): "ok", an entry of `plan.drifts`, "error", "hang" (its queries never answer), or
+ * "changing" (A10: another catalog at each observation; the repeat takes the next entry).
  */
 const FAKE_PG = `"use strict";
 const { appendFileSync } = require("node:fs");
@@ -820,12 +822,17 @@ const nameOf = (text) =>
   : text.includes("FOR KEY SHARE") ? "fenced"
   : "other";
 let policyRuns = 0;
+let observations = 0;
 const policy = (mode, text) => {
   if (mode === "error" && text.startsWith("SELECT")) {
     throw Object.assign(new Error("driver text"), { code: "57014" });
   }
   if (mode === "hang") return new Promise(() => {});
-  const rows = plan.drifts[mode]?.[text] ?? plan.policy[text] ?? [];
+  let rows = plan.drifts[mode]?.[text] ?? plan.policy[text] ?? [];
+  if (mode === "changing" && text === plan.stampSql) {
+    const digit = String((observations += 1) % 10);
+    rows = rows.map((r) => ({ entry: r.entry.replace(/0{64}$/, digit.repeat(64)) }));
+  }
   return { rows, rowCount: rows.length };
 };
 class Pool {
@@ -847,14 +854,21 @@ class Pool {
   async connect() {
     log(this.app + " connect");
     let mode = null; // the privilege check in progress on this connection
+    let closing = null; // its mode, while only its second observation is missing
     const query = async (text) => {
       if (text.startsWith("BEGIN ISOLATION")) {
-        mode = plan.runs[Math.min(policyRuns++, plan.runs.length - 1)];
-        log(this.app + " policy");
+        mode = closing;
+        if (mode === null) {
+          mode = plan.runs[Math.min(policyRuns++, plan.runs.length - 1)];
+          log(this.app + " policy");
+        }
       }
       if (mode === null) return this.query(text);
       const answer = policy(mode, text);
-      if (text === "ROLLBACK") mode = null;
+      if (text === "ROLLBACK") {
+        closing = closing === null ? mode : null;
+        mode = null;
+      }
       return answer;
     };
     return { query, release() {}, on() {}, off() {}, removeListener() {} };
@@ -926,7 +940,11 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
   // O-6: the answers of a database that matches the policy, and of two that do not.
   const entries = expectedEntries({ role: "app", migrations: files });
   const entryRows = (list: readonly string[]) => list.map((entry) => ({ entry }));
+  const stampRows = [...CATALOG_STAMP_SQL.matchAll(/SELECT '(\w+) '/g)].map(([, catalog]) => ({
+    entry: `${catalog} 1 ${"0".repeat(64)}`,
+  }));
   const policyOf = (role: string) => ({
+    [CATALOG_STAMP_SQL]: stampRows,
     ...Object.fromEntries(
       (Object.keys(POLICY_SQL) as PolicyQuery[]).map((k) => [POLICY_SQL[k], entryRows(entries[k])]),
     ),
@@ -981,6 +999,7 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
           isolationSql: ISOLATION_CHECK_SQL,
           slotsSql: AUTHORITY_SLOTS_SQL,
           admissionSql: RECORDS_STATEMENTS.admission,
+          stampSql: CATALOG_STAMP_SQL,
           policy: policyOf(login),
           drifts,
           runs: policyRuns,
@@ -1324,16 +1343,17 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
   const privileges = (h: Harness) => h.lines.filter((l) => l.privileges).map((l) => l.privileges);
 
   it("O-6: drift or a failing check at startup refuses the start: no listen, no lease query", async () => {
-    const cases: [string, Line, number][] = [
-      ["stop", { stage: "privileges", detail: "privilege-excess" }, 1], // final at once
-      ["drain", { stage: "privileges", detail: "read-excess" }, 2], // read once more
-      ["error", { stage: "database", detail: "57014" }, 1],
+    const cases: [string, Line, string[]][] = [
+      ["stop", { stage: "privileges", detail: "privilege-excess" }, POLICY], // final at once
+      ["drain", { stage: "privileges", detail: "read-excess" }, [...POLICY, ...POLICY]], // read once more
+      ["error", { stage: "database", detail: "57014" }, POLICY],
+      // A10: one repeat on the same connection, no more.
+      ["changing", { stage: "database", detail: "inconsistent" }, [...POLICY, POLICY[1]!]],
     ];
     await Promise.all(
-      cases.map(async ([mode, want, checks]) => {
+      cases.map(async ([mode, want, reads]) => {
         const { harness, events } = run(RELEASED, [], ROLES.app, [mode]);
         expect(await refusalOf(harness)).toEqual(want);
-        const reads = Array.from({ length: checks }, () => POLICY).flat();
         expect(events()).toEqual([...CHECKS, ...reads, ...ENDED]);
         expect(harness.stderr()).not.toContain(SECRET);
       }),
@@ -1346,6 +1366,9 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       [["ok", "drain"], 8], // nothing is published yet: there is nothing to drain
       [["ok", "drain", "error"], 8], // the confirmation fails: the finding stands
       [["ok", "error"], 3],
+      [["ok", "changing"], 3], // A10: also changed during the repeat
+      [["ok", "changing", "stop"], 8], // the repeat finds the change
+      [["ok", "changing", "ok"], 1], // established by the repeat
       [["ok", "stop", "ok"], 8], // never read again: a later pass cannot clear it
       [["ok", "drain", "ok"], 1], // cleared: recovery starts (and fails on this fake database)
       [["ok"], 1],
@@ -1376,6 +1399,8 @@ describe("authority harness startup order (FAKE pg driver: NOT database evidence
       [["ok", "hang", "ok"], 0, 1],
       [["ok", "hang", "stop"], 8, 0],
       [["ok", "hang", "error"], 3, 0],
+      [["ok", "hang", "changing"], 3, 0], // A10
+      [["ok", "hang", "changing", "ok"], 0, 1],
       [["ok", "hang", "drain"], 8, 1], // confirmed, but the hand-over stays safe
     ];
     await Promise.all(

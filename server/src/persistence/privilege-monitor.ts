@@ -2,9 +2,18 @@
 // DEVELOPMENT ONLY.
 //
 // Compares the database with the exact policy (privilege-policy.ts) at startup and then every
-// `intervalMs` (start to start), on one connection of an existing pool. One run is one REPEATABLE
-// READ, READ ONLY transaction that is always rolled back: it takes no row lock and no advisory lock,
+// `intervalMs` (start to start), on one connection of an existing pool. A run uses only REPEATABLE
+// READ, READ ONLY transactions that are always rolled back: it takes no row lock and no advisory lock,
 // and nothing depends on game ticks or on the state of a round. It never changes the database.
+//
+// Consistency (A10). Some answers describe the current catalog, not the run's snapshot. A run therefore
+// passes only between two equal observations of the catalog (CATALOG_STAMP_SQL): the first query of the
+// snapshot, and the only query of a new transaction after the last answer. If they differ, a change was
+// committed meanwhile: whatever was answered is no evidence, and the earlier evidence, which describes
+// an older catalog, is withdrawn too. The whole check is then repeated once, at once, within the same
+// `deadlineMs`; once for a run and its confirmation together. If the catalog changes again, the run is
+// `unavailable` (`inconsistent`). A deviation found on the way counts in any case. A change committed
+// after the second observation is seen by the next run only (README §42.4).
 //
 // Evidence. A run that passes is evidence FROM ITS START, for `maxAgeMs`, on the monotonic AND the
 // wall clock (whichever says more). `fresh()` reads it synchronously, without a query. Nothing else
@@ -45,6 +54,9 @@
 import type { Pool, PoolClient } from "pg";
 import { sqlState } from "./db";
 import {
+  CATALOG,
+  CATALOG_STAMP_SQL,
+  catalogStamp,
   checkPrivilegePolicy,
   POLICY_BEGIN,
   PRIVILEGE_REASONS,
@@ -92,7 +104,7 @@ export type PrivilegeOutcome =
   | { readonly status: "drift"; readonly drift: PrivilegeDrift };
 
 export type PrivilegeEvent =
-  /** A run could not be completed: a SQLSTATE, `query-failed`, `deadline` or `clock`. */
+  /** A run could not be completed: a SQLSTATE, `query-failed`, `deadline`, `clock` or `inconsistent`. */
   | { readonly type: "unavailable"; readonly detail: string }
   /** A deviation that only means `drain` was found; the confirmation run follows. */
   | { readonly type: "suspect"; readonly findings: readonly PrivilegeFinding[] }
@@ -183,6 +195,8 @@ export class PrivilegeMonitor {
   /** Counts clock discontinuities: a run that saw one cannot pass. */
   #discontinuities = 0;
   #rerun = false;
+  /** The cycle's one repeat after an inconsistent observation is still unused. */
+  #mayRepeat = false;
   /** The last run was completed in time and showed no `stop` finding. */
   #trusted = false;
   #passes = 0;
@@ -332,6 +346,7 @@ export class PrivilegeMonitor {
   }
 
   async #cycle(): Promise<PrivilegeOutcome> {
+    this.#mayRepeat = true;
     const first = await this.#run();
     if (this.#stopped) return { status: "unavailable", detail: "stopped" };
     if (first.status !== "drift") return this.#settle(first);
@@ -381,7 +396,7 @@ export class PrivilegeMonitor {
     if (result.status === "unavailable") {
       this.#unavailable += 1;
       this.#emit({ type: "unavailable", detail: result.detail });
-      // The evidence was discarded (discontinuity) and could not be renewed.
+      // The evidence was discarded (discontinuity, changed catalog) and could not be renewed.
       if (this.#evidence === null) this.#reportStale();
       return result;
     }
@@ -395,7 +410,7 @@ export class PrivilegeMonitor {
     return { status: "pass" };
   }
 
-  /** One run. Never rejects, and settles within `deadlineMs` whatever the database does. */
+  /** One run, its repeat included. Never rejects, and settles within `deadlineMs` whatever happens. */
   async #run(): Promise<RunResult> {
     this.#observeClocks();
     this.#rerun = false;
@@ -427,15 +442,29 @@ export class PrivilegeMonitor {
           release(true); // connected too late: nobody waits for this run any more
           return null;
         }
-        await c.query(POLICY_BEGIN(this.#o.statementTimeoutMs));
         const query = (text: string) => {
           endIfCritical();
+          if (over) throw new Error("run is over"); // nobody waits for it: no repeat either
           return c.query(text);
         };
-        await checkPrivilegePolicy({ query }, this.#runtime, found);
-        endIfCritical();
-        await c.query("ROLLBACK");
-        return null;
+        /** Opens a transaction; its snapshot is taken by the stamp. */
+        const observe = async () => {
+          await query(POLICY_BEGIN(this.#o.statementTimeoutMs));
+          const stamp = catalogStamp(await query(CATALOG_STAMP_SQL));
+          if (stamp === null) found.push(CATALOG);
+          return stamp;
+        };
+        for (;;) {
+          const before = await observe();
+          await checkPrivilegePolicy({ query }, this.#runtime, found);
+          await query("ROLLBACK");
+          const after = await observe();
+          await query("ROLLBACK");
+          if (before === after || over) return null;
+          this.#evidence = null;
+          if (!this.#mayRepeat) return "inconsistent";
+          this.#mayRepeat = false;
+        }
       } catch (error) {
         return sqlState(error) ?? "query-failed";
       }

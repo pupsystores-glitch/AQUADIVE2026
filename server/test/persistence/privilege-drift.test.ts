@@ -16,6 +16,8 @@ import { SESSION_COOKIE } from "../../src/identity/cookie";
 import { migrate, readMigrations } from "../../src/persistence/migrate";
 import { PrivilegeMonitor } from "../../src/persistence/privilege-monitor";
 import {
+  CATALOG_STAMP_SQL,
+  catalogStamp,
   checkPrivilegePolicy,
   compareEntries,
   expectedEntries,
@@ -424,6 +426,91 @@ describePg("the exact policy on PostgreSQL", () => {
     );
     expect(open.rows[0].n).toBe(0);
   });
+
+  it("A10: the catalog stamp is the same for every runtime login, and shows every change, also an undone one", async () => {
+    const own = await freshDatabase();
+    try {
+      const owner = own.pool({ max: 1 });
+      // One connection for each login: the roles have connection limits.
+      const pools = new Map(RUNTIMES.map((role) => [role, own.rolePool(role, { max: 1 })]));
+      const stampAs = async (role: Runtime) => {
+        const c = await pools.get(role)!.connect();
+        try {
+          await c.query(POLICY_BEGIN(5_000));
+          const stamp = catalogStamp(await c.query(CATALOG_STAMP_SQL));
+          await c.query("ROLLBACK");
+          return stamp;
+        } finally {
+          c.release();
+        }
+      };
+      const changed = (a: string, b: string) => {
+        const after = new Set(b.split("\n"));
+        return a.split("\n").flatMap((l) => (after.has(l) ? [] : [l.split(" ")[0]!]));
+      };
+      let last = (await stampAs("app"))!;
+      expect(last).not.toBeNull();
+      for (const role of RUNTIMES) expect([role, await stampAs(role)]).toEqual([role, last]);
+      const table = "ALTER TABLE ledger_transactions";
+      for (const [catalog, make, undo] of [
+        ["pg_trigger", `${table} DISABLE TRIGGER ALL`, `${table} ENABLE TRIGGER ALL`],
+        [
+          "pg_attribute",
+          `${table} ALTER digest DROP NOT NULL`,
+          `${table} ALTER digest SET NOT NULL`,
+        ],
+        [
+          "pg_attrdef",
+          `${table} ALTER created_at DROP DEFAULT`,
+          `${table} ALTER created_at SET DEFAULT now()`,
+        ],
+        [
+          "pg_constraint",
+          "ALTER TABLE ledger_entries RENAME CONSTRAINT ledger_entries_leg_check TO x",
+          "ALTER TABLE ledger_entries RENAME CONSTRAINT x TO ledger_entries_leg_check",
+        ],
+        [
+          "pg_index",
+          "DROP INDEX sessions_player_idx",
+          "CREATE INDEX sessions_player_idx ON sessions (player_id)",
+        ],
+        [
+          "pg_class",
+          "GRANT DELETE ON rounds TO aquadive_app",
+          "REVOKE DELETE ON rounds FROM aquadive_app",
+        ],
+        [
+          "pg_proc",
+          "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO PUBLIC",
+          "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) FROM PUBLIC",
+        ],
+        [
+          "pg_namespace",
+          "GRANT CREATE ON SCHEMA public TO PUBLIC",
+          "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        ],
+        [
+          "pg_sequence",
+          "ALTER SEQUENCE audit_log_id_seq CACHE 5",
+          "ALTER SEQUENCE audit_log_id_seq CACHE 1",
+        ],
+        [
+          "pg_database",
+          `GRANT TEMPORARY ON DATABASE ${own.name} TO PUBLIC`,
+          `REVOKE TEMPORARY ON DATABASE ${own.name} FROM PUBLIC`,
+        ],
+      ] as const) {
+        await owner.query(make);
+        await owner.query(undo);
+        const now = (await stampAs("app"))!;
+        expect([catalog, changed(last, now)]).toEqual([catalog, expect.arrayContaining([catalog])]);
+        last = now;
+      }
+      expect(await monitorOf(own).verifyNow()).toEqual({ status: "pass" }); // every change undone
+    } finally {
+      await own.drop();
+    }
+  }, 60_000);
 
   it("records how long one check takes (O6-4 is provisional)", async () => {
     const m = monitorOf(db);

@@ -2985,7 +2985,9 @@ The checks of sessions, roles, grants, triggers, functions, settings, isolation,
 - **Still periodic:** drift is unseen until the next check. Detection undoes nothing.
 - **A restored database** is not qualified (§40.6).
 
-### 41.5 A10: proposal to reduce the remaining risk (nothing implemented)
+### 41.5 A10: proposal to reduce the remaining risk
+
+**Point 1 is written since then, not run on PostgreSQL (§42).** Points 2 and 3 are not implemented.
 
 1. **Case 3, to be closed in the check.** Record the row versions (`oid`, `xmin`) of the application's rows in `pg_trigger`, `pg_proc`, `pg_constraint`, `pg_index`, `pg_attrdef`, `pg_attribute` and `pg_class` at the start, and read them again in a **new snapshot** after the last query. Every change leaves a new row version, also one that is undone. If anything differs, the check does not pass and is repeated. This needs no migration and no privilege.
 2. **Case 2, to be made harder to reach.** The migration tool refuses to start while a lease is live or a runtime is connected. The rule of §40.2 becomes a check; it binds only that tool.
@@ -3010,3 +3012,95 @@ Windows, a private PostgreSQL 16.16 cluster on loopback. **122 different tests i
 - **Duration of the queries of one check:** median 33 ms on a warm connection, 123 ms on a new one; the slowest of five at once 256 ms. The limit is 5 s.
 - **Probes outside the repository** proved the assumptions of Stage A, and disproved one: §41.3.
 - **Evidence** (outside the repository): `p89-o6x-stage-b`, 73 files, SHA-256 of its `SHA256SUMS` `5a61d2b58428ba0014eeb4bcb5d3c4250d61f296c1acf7198557476b7da30f67`.
+
+## 42. A10: one consistent observation of the catalog (Stages A and B, 2026-12-30)
+
+**Status: IMPLEMENTED; focused Stage B run on Windows PostgreSQL 16.16 passed (§42.6). A10 is NOT fully resolved:** a publishing Authority can still open a round while a repeat is pending (§42.7, a confirmed production defect, OPEN, to be corrected with D-6), and the rest of case 2 is accepted only for isolated local development (§42.4). No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 42.1 The rule
+
+A check passes only between two equal observations of the catalog.
+
+1. **First observation:** the first query of the check's transaction. It takes the snapshot that all later queries share.
+2. The whole policy, unchanged (§36.1, §41.1), then the end of that transaction.
+3. **Second observation:** the only query of a new transaction, so with a new snapshot.
+
+An observation (`CATALOG_STAMP_SQL`) is one line for each of 15 catalogs: the number of rows and a SHA-256 over the key and `xmin` of each row. `xmin` is the transaction that wrote the row. A committed change leaves another value, **also a change that was undone**. The observation says whether something changed, never whether it is right.
+
+### 42.2 If the observations differ
+
+| Situation                                      | Result                                                                                                                     |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| First difference                               | No pass. **Earlier evidence is withdrawn at once.** The whole check is repeated once, on the same connection               |
+| The repeat is consistent and correct           | Pass. The evidence counts from the start of the **first** check                                                            |
+| The repeat finds drift                         | As always (§36.2): a STOP finding is final at once                                                                         |
+| The repeat differs too, fails or is late       | `unavailable` (`inconsistent`, an SQLSTATE or `deadline`), and the evidence stays withdrawn                                |
+| A deviation was found in an inconsistent check | It counts. A DRAIN finding goes to its confirmation, which gets a repeat of its own only if the first check did not use it |
+| An observation is malformed or incomplete      | STOP finding (`catalog`)                                                                                                   |
+
+- **Time:** both observations, the check and the repeat share the one deadline of 5 s. Each query keeps its 2 s. (A DRAIN finding is confirmed by a second run with a deadline of its own, as before.)
+- **At startup:** refused, stage `database`, detail `inconsistent`. This holds for the Authority, the identity runtime, the verifier and the recovery tool.
+- **Without evidence while running,** the existing rules for expired evidence apply **at once instead of after up to 30 s** (§36.4, §36.5): a publishing Authority drains and ends with exit 3, **but only once the repeat has ended without a pass (§42.7)**; a holder that does not publish yet ends; a standby cannot acquire; the identity runtime refuses until a check passes; the verifier ends with exit 3.
+- **Before a planned release:** an inconsistent check does not release the lease; it expires.
+
+### 42.3 What it covers
+
+- **Rows of the application's schemas:** `pg_class`, `pg_attribute`, `pg_attrdef`, `pg_constraint`, `pg_index`, `pg_trigger`, `pg_rewrite`, `pg_sequence`. So tables, columns, defaults, constraints, indexes, triggers, rules, sequences, their owners and privileges.
+- **All rows:** `pg_namespace` (without temporary schemas), `pg_proc` (the advisory-lock functions included), `pg_database`, `pg_auth_members`, `pg_db_role_setting`, `pg_parameter_acl`, and the visible content of `pg_roles`.
+- **The three known mixtures (§41.3)** each change at least one of these rows, so the check that passed before must now be repeated, and the repeat sees the second wrong state.
+- **Case 2 becomes narrower:** a change committed between the snapshot and the second observation no longer passes.
+- **Not a change:** ledger work, `nextval`, `ANALYZE`, `VACUUM`, temporary tables, DDL that is rolled back. Confirmed in Stage B: 563 checks by the five runtime logins during 1,060 ledger units and 21 maintenance rounds caused no repeat.
+- **Any other DDL in the application's schemas causes a repeat,** harmless DDL too; so does creating or dropping any database of the cluster.
+- **Later migrations need no change here.** The observation names no object, so the triggers and functions of 0014 (D-6) are covered as soon as they exist. The policy itself still needs its change (§41.4).
+
+### 42.4 What stays outside
+
+- **Case 2, the rest:** a change committed after the second observation. The check passes; the next one finds it, after about 10 s. The evidence counts for at most 30 s. No periodic check can remove this. Reproduced in Stage B (case 11).
+  **Owner decision, 2026-12-30: accepted only for isolated local play-money development,** and only if every runtime is stopped before schema maintenance or administrative changes. It is not accepted for any network or public deployment.
+- **Role attributes** (`pg_roles`) are compared by content, because runtimes cannot read `pg_authid`. A change that is made and undone between the two observations is not seen.
+- **An object that is created and dropped again between the two observations** leaves no row and is not seen.
+- **Not observed, but read by the policy in its snapshot:** the content of `schema_migrations`; grants on system tables, views and columns; what a role owns in other databases; built-in types, languages, access methods and operator classes. A change to one of them during a check is found by the next check.
+- **The administrator:** the owner or a superuser can change the schema, or the catalog directly, at any time. Detection undoes nothing. This risk is not accepted; it stays open and belongs to B-2.
+- **The list of §36.1** (passwords, `pg_hba.conf`, server configuration …) is unchanged.
+- **Assumption about PostgreSQL:** a session learns of another session's committed change before it answers later queries of the check. The two are not one atomic step in the server.
+
+**Rule, unchanged: change the schema only while every runtime is stopped.** A change under a running Authority can now end it.
+
+### 42.5 Tests without a database
+
+- `privilege-monitor.test.ts`: the order of the queries, one repeat and no third check, the shared deadline, no renewal by a failed or incomplete check, malformed observations, drift found by the repeat, no release.
+- `privilege-policy.test.ts`: the observation covers every catalog that the policy reads, except those named in §42.4; it uses row versions and no function that reads the current catalog.
+- **Startup, against a scripted driver:** identity runtime (`runtime.test.ts`), Authority (`authority-e2e.test.ts`), verifier and recovery tool (`verifier-e2e.test.ts`).
+
+### 42.6 Stage B on PostgreSQL (2026-12-30, Windows, PostgreSQL 16.16)
+
+**139 distinct cases passed, 0 failed: 41 on PostgreSQL and 98 without a database.** This was a focused run, not a full regression. In `privilege-drift.test.ts`, 49 cases were not selected, because repeated sweeps were excluded: 44 single-drift cases and 5 cluster-role cases. In the Authority, verifier and identity files only the cases that concern A10 were run.
+
+| File                      | Cases                                                                                                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `concurrent-ddl.test.ts`  | 12 of 12. 1 and 4 to 7: as in §40.2. **2 and 3: the check during the change now refuses**                                                             |
+|                           | 8, 9: the other two mixtures of §41.3 are refused                                                                                                     |
+|                           | 10: a harmless change during the check passes after the repeat; one in each check gives `inconsistent` and no evidence                                |
+|                           | 11: a change after the second observation passes once (the residual risk), and the next check stops                                                   |
+|                           | 12: ledger units, `ANALYZE`, `VACUUM` and a temporary table during a check cause no repeat                                                            |
+| `privilege-drift.test.ts` | The observation is equal for all five runtime logins and shows ten kinds of change, each made and undone. The existing cases; the duration of a check |
+
+- **Withdrawal:** in 275 samples taken while a repeat was pending, the evidence was never fresh and the identity runtime never admitted. A failed, late or abandoned repeat restored nothing.
+- **Without consistency:** three real Authorities completed the open round, opened no later one, ended with exit 3 and did not release the lease.
+- **Time limit:** a check and its repeat stopped together at 5,014 ms.
+- **Duration** (laptop on battery, old and new version measured side by side, not a performance qualification):
+
+| Situation                         | Before       | Now          |
+| --------------------------------- | ------------ | ------------ |
+| Existing connection, median / max | 63 / 83 ms   | 103 / 111 ms |
+| New connection, median / max      | 229 / 245 ms | 261 / 373 ms |
+| Five logins at once, median / max | 73 / 87 ms   | 117 / 133 ms |
+| With one repeat, median / max     | –            | 208 / 260 ms |
+
+### 42.7 Confirmed production defect: a round can open while a repeat is pending (OPEN)
+
+The evidence is withdrawn at the first difference, but nothing asks the monitor when the scheduler of an Authority that **already publishes** opens a round. Lease acquisition, readiness and the identity runtime do ask. Only the drain stops new rounds, and it begins when the repeat has ended without a pass.
+
+- **Reproduced in Stage B:** 2 openings in 17 pending windows, on two real Authorities.
+- **Exposure:** as long as the repeat, at most the rest of the 5 s.
+- **Not accepted.** Owner decision, 2026-12-30: it must be corrected together with D-6. If a round is due while a repeat is pending, the round is not opened and the Authority drains; an active round is completed.

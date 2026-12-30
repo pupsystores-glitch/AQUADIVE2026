@@ -10,6 +10,7 @@ import {
   type PrivilegeMonitorOptions,
 } from "../../src/persistence/privilege-monitor";
 import {
+  CATALOG_STAMP_SQL,
   POLICY_BEGIN,
   PRIVILEGE_REASONS,
   type PrivilegeFinding,
@@ -46,6 +47,19 @@ const driftThen =
     found.push({ reason, role: null });
     return then(found, db);
   };
+/** A10: one valid answer to the catalog stamp; another `digit` stands for a changed catalog. */
+const stampRows = (digit = "0") =>
+  [...CATALOG_STAMP_SQL.matchAll(/SELECT '(\w+) '/g)].map(([, catalog]) => ({
+    entry: `${catalog} 1 ${digit.repeat(64)}`,
+  }));
+const OPEN = [POLICY_BEGIN(2_000), CATALOG_STAMP_SQL];
+/** The statements of one consistent check, without the policy's own (they are scripted). */
+const CHECK = [...OPEN, "ROLLBACK", ...OPEN, "ROLLBACK"];
+/** Answers to the coming stamps, in order (one per digit); then the catalog is `0` again. */
+const observations: unknown[] = [];
+const observe = (digits: string) =>
+  void observations.push(...[...digits].map((d) => ({ rows: stampRows(d) })));
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => (resolve = r));
@@ -57,7 +71,10 @@ class FakeClient extends EventEmitter {
   readonly released: boolean[] = [];
   query = async (text: string) => {
     this.queries.push(text);
-    return { rows: [], rowCount: 0 };
+    if (text !== CATALOG_STAMP_SQL) return { rows: [], rowCount: 0 };
+    const answer = observations.length > 0 ? observations.shift() : { rows: stampRows() };
+    if (answer instanceof Error) throw answer;
+    return answer;
   };
   release = (destroy?: boolean) => {
     if (this.released.length > 0) throw new Error("released twice");
@@ -91,6 +108,7 @@ beforeEach(() => {
   script.next = [];
   script.always = pass;
   script.runs = 0;
+  observations.length = 0;
   pool = new FakePool();
   process.on("unhandledRejection", onUnhandled);
 });
@@ -143,7 +161,7 @@ describe("schedule and evidence", () => {
     expect([m.fresh(), m.stats().state]).toEqual([false, "unverified"]);
     expect(await m.start()).toEqual({ status: "pass" });
     expect([m.fresh(), m.stats().state]).toEqual([true, "verified"]);
-    expect(pool.clients[0]!.queries).toEqual([POLICY_BEGIN(2_000), "ROLLBACK"]);
+    expect(pool.clients[0]!.queries).toEqual(CHECK);
     expect(pool.clients[0]!.released).toEqual([false]); // returned to the pool
     expect(pool.clients[0]!.listenerCount("error")).toBe(0);
     await advance(9_900);
@@ -372,7 +390,7 @@ describe("the first stop finding (O-6 FIX1)", () => {
     await flush(); // no time passes
     expect(await asked).toMatchObject({ status: "drift", drift: { response: "stop" } });
     expect(mono).toBe(before);
-    expect(pool.clients[1]!.queries).toEqual([POLICY_BEGIN(2_000), "first"]);
+    expect(pool.clients[1]!.queries).toEqual([...OPEN, "first"]);
     expect(pool.clients[1]!.released).toEqual([true]);
     expect(types()).toEqual(["drift"]);
   });
@@ -381,7 +399,7 @@ describe("the first stop finding (O-6 FIX1)", () => {
     script.next = [drift("privilege-excess")];
     const { m } = monitor();
     expect(await m.start()).toMatchObject({ status: "drift" });
-    expect(pool.clients[0]!.queries).toEqual([POLICY_BEGIN(2_000)]);
+    expect(pool.clients[0]!.queries).toEqual(OPEN);
     expect(pool.clients[0]!.released).toEqual([true]);
   });
 
@@ -408,7 +426,7 @@ describe("the first stop finding (O-6 FIX1)", () => {
     await advance(10_100);
     expect(types()).toEqual(["suspect", "drift"]);
     expect(m.stats().response).toBe("stop");
-    expect(pool.clients[2]!.queries).toEqual([POLICY_BEGIN(2_000)]);
+    expect(pool.clients[2]!.queries).toEqual(OPEN);
   });
 });
 
@@ -571,6 +589,187 @@ describe("confirmation (findings that only mean drain)", () => {
     expect(await m.start()).toMatchObject({ status: "drift" });
     await advance(20_000);
     expect(script.runs).toBe(2);
+  });
+});
+
+describe("one consistent observation of the catalog (A10)", () => {
+  const inconsistent = { type: "unavailable", detail: "inconsistent" };
+
+  it("a change during the check: never a pass by itself; one complete repeat, on the same connection", async () => {
+    const { m, events } = monitor();
+    observe("0111"); // changed during the first check, stable during the second
+    expect(await m.start()).toEqual({ status: "pass" });
+    expect(script.runs).toBe(2);
+    expect(pool.clients).toHaveLength(1);
+    expect(pool.clients[0]!.queries).toEqual([...CHECK, ...CHECK]);
+    expect(pool.clients[0]!.released).toEqual([false]);
+    expect([m.fresh(), m.stats().passes, events]).toEqual([true, 1, []]);
+  });
+
+  it("changed again during the repeat: refused, no third check, no evidence", async () => {
+    const { m, events } = monitor();
+    observe("0123"); // every later observation would be stable
+    expect(await m.start()).toEqual({ status: "unavailable", detail: "inconsistent" });
+    expect(script.runs).toBe(2);
+    expect(events).toEqual([inconsistent]);
+    expect([m.fresh(), m.stats().state, m.stats().passes]).toEqual([false, "unverified", 0]);
+    expect(pool.clients[0]!.released).toEqual([true]);
+    await advance(20_000);
+    expect(script.runs).toBe(2); // a refused start starts no periodic check
+  });
+
+  it("a change that is undone before the second observation still counts as a change", async () => {
+    const { m } = monitor();
+    // The same answers to every query of the policy, other row versions.
+    observe("0101");
+    expect(await m.start()).toMatchObject({ status: "unavailable" });
+  });
+
+  it("while running: the earlier evidence is withdrawn at once, and only a complete pass renews it", async () => {
+    const { m, events, types } = monitor();
+    await m.start();
+    const second = deferred();
+    observe("0111");
+    script.next = [pass, () => second.promise];
+    await advance(10_050);
+    expect(script.runs).toBe(3);
+    expect(m.fresh()).toBe(false); // the repeat has not answered yet
+    second.resolve();
+    await flush();
+    expect([m.fresh(), m.stats().passes, events]).toEqual([true, 2, []]);
+
+    observe("0123");
+    await advance(10_000);
+    expect(script.runs).toBe(5);
+    expect(types()).toEqual(["unavailable", "stale"]);
+    expect(events[0]).toEqual(inconsistent);
+    expect(m.stats()).toMatchObject({ state: "expired", ageMs: null, passes: 2, response: null });
+    await advance(10_000); // the next interval: a check of its own
+    expect([types().at(-1), m.fresh()]).toEqual(["recovered", true]);
+  });
+
+  it.each([
+    ["fails", fail("57014"), "57014", 0],
+    ["hangs", hang, "deadline", 5_000],
+  ] as [string, Check, string, number][])(
+    "a repeat that %s renews nothing: the withdrawn evidence is reported stale",
+    async (_name, repeat, detail, ms) => {
+      const { m, events } = monitor();
+      await m.start();
+      observe("01");
+      script.next = [pass, repeat];
+      const asked = m.verifyNow();
+      await advance(ms);
+      expect(await asked).toEqual({ status: "unavailable", detail });
+      expect(events).toEqual([{ type: "unavailable", detail }, { type: "stale" }]);
+      expect([m.fresh(), m.stats().ageMs, m.stats().passes]).toEqual([false, null, 1]);
+    },
+  );
+
+  it("the repeat has only what is left of the 5 s, and evidence counts from the first start", async () => {
+    const waits = (ms: number) => () => new Promise<void>((r) => void setTimeout(r, ms));
+    const { m } = monitor();
+    observe("0111");
+    script.next = [waits(3_000), waits(3_000)];
+    const late = m.verifyNow();
+    await advance(4_950);
+    expect(pool.clients[0]!.released).toEqual([]);
+    await advance(50);
+    expect(await late).toEqual({ status: "unavailable", detail: "deadline" });
+    expect(pool.clients[0]!.released).toEqual([true]);
+    await advance(2_000); // the abandoned repeat answers: it sends nothing more and changes nothing
+    expect(pool.clients[0]!.queries).toEqual([...CHECK, ...OPEN]);
+    expect([m.fresh(), m.stats().passes]).toEqual([false, 0]);
+
+    observations.length = 0;
+    observe("0111");
+    script.next = [waits(2_000), waits(2_000)];
+    const inTime = m.verifyNow();
+    await advance(4_000);
+    expect(await inTime).toEqual({ status: "pass" });
+    expect(m.stats().ageMs).toBe(4_000);
+  });
+
+  it("a first check abandoned at its deadline is not repeated", async () => {
+    const { m } = monitor();
+    const late = deferred();
+    observe("01");
+    script.next = [() => late.promise];
+    const asked = m.verifyNow();
+    await advance(5_000);
+    expect(await asked).toEqual({ status: "unavailable", detail: "deadline" });
+    late.resolve();
+    await flush();
+    expect(script.runs).toBe(1);
+    expect(pool.clients[0]!.queries).toEqual(OPEN);
+  });
+
+  it("the repeat finds the change: a stop finding is final at once", async () => {
+    const { m, types } = monitor();
+    await m.start();
+    observe("011");
+    script.next = [pass, drift("trigger-integrity")];
+    expect(await m.verifyNow()).toMatchObject({
+      status: "drift",
+      drift: { response: "stop", confirmation: "immediate" },
+    });
+    expect([types(), m.fresh(), script.runs]).toEqual([["drift"], false, 3]);
+  });
+
+  it("a finding of an inconsistent check counts; the repeat and the confirmation share one repeat", async () => {
+    const { m, types } = monitor();
+    // Check: changed; repeat: stable. Confirmation: changed, and nothing is left to repeat.
+    observe("011123");
+    script.next = [drift("read-excess")];
+    expect(await m.start()).toMatchObject({
+      status: "drift",
+      drift: { response: "drain", confirmation: "unavailable" },
+    });
+    expect(script.runs).toBe(3);
+    expect(types()).toEqual(["suspect", "drift"]);
+  });
+
+  it("no planned release on an inconsistent check, also if it showed only a drain finding", async () => {
+    for (const next of [[], [drift("read-excess"), drift("read-excess"), drift("read-excess")]]) {
+      const { m } = monitor();
+      await m.start();
+      observations.length = 0;
+      observe("012345");
+      script.next = next;
+      expect(await m.verifyHandover()).toBe(false);
+      m.stop();
+    }
+    const { m } = monitor();
+    await m.start();
+    observations.length = 0;
+    observe("0111"); // established by the repeat
+    expect(await m.verifyHandover()).toBe(true);
+  });
+
+  it.each([
+    ["no answer", undefined],
+    ["no lines", { rows: [] }],
+    ["a missing catalog", { rows: stampRows().slice(1) }],
+    ["a repeated catalog", { rows: [...stampRows(), stampRows()[0]] }],
+    ["an unknown catalog", { rows: [...stampRows().slice(1), { entry: `x 1 ${"0".repeat(64)}` }] }],
+    ["a NULL line", { rows: [...stampRows().slice(1), { entry: null }] }],
+  ])("%s to either observation is a stop finding, never a pass", async (_name, bad) => {
+    for (const before of [[], [{ rows: stampRows() }]]) {
+      observations.push(...before, bad);
+      const { m } = monitor();
+      expect(await m.start()).toMatchObject({
+        status: "drift",
+        drift: { response: "stop", findings: [{ reason: "catalog", role: null }] },
+      });
+      expect(m.fresh()).toBe(false);
+    }
+  });
+
+  it("an observation that fails is unavailable, like any other query", async () => {
+    observations.push({ rows: stampRows() }, Object.assign(new Error("driver"), { code: "57014" }));
+    const { m } = monitor();
+    expect(await m.start()).toEqual({ status: "unavailable", detail: "57014" });
+    expect(script.runs).toBe(1); // no repeat: nothing was seen to change
   });
 });
 

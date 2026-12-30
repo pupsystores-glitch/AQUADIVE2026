@@ -2,9 +2,10 @@
 // migration or a ledger unit, on PostgreSQL. PLAY MONEY ONLY. Skipped (not passed) unless
 // AQUADIVE_PG_TEST_URL and AQUADIVE_PG_EXPECT_SYSTEM_ID name one and the same cluster.
 //
-// The seven cases of the agreed strategy (README §40.2). There are no timing loops: a change is
-// committed between two named queries of a check, or while a session is SEEN waiting for a lock. Every
-// case has a disposable database of its own, always dropped, and one expected record, compared
+// Cases 1 to 7 are the agreed strategy (README §40.2), 8 to 12 the consistent observation of the catalog
+// (README §42). There are no timing loops: a change is committed between two named queries of a check, or
+// while a session is SEEN waiting for a lock. Cases 2 and 3 passed once before that observation; now the
+// check must refuse them. Every case has a disposable database of its own, always dropped, and one expected record, compared
 // exactly. The verdict says what a pass means:
 //   safe-refusal    the check, the startup or the change was refused;
 //   correct-pass    it passed, and the state it describes was correct;
@@ -30,6 +31,7 @@ import {
   type PrivilegeOutcome,
 } from "../../src/persistence/privilege-monitor";
 import {
+  CATALOG_STAMP_SQL,
   expectedEntries,
   POLICY_MIGRATIONS_SQL,
   POLICY_SQL,
@@ -77,18 +79,18 @@ const CASES: readonly A10Case[] = [
   {
     id: 2,
     title: "a trigger is disabled after the check's snapshot",
-    expected: { during: "pass", next: "stop:trigger-integrity" },
-    verdicts: { during: "known-residual", next: "safe-refusal" },
+    expected: { during: "stop:trigger-integrity", next: "stop:trigger-integrity" },
+    verdicts: { during: "safe-refusal", next: "safe-refusal" },
   },
   {
     id: 3,
     title: "two wrong trigger definitions combine into a correct one",
     expected: {
       firstState: "stop:trigger-integrity",
-      during: "pass",
+      during: "stop:trigger-integrity",
       next: "stop:trigger-integrity",
     },
-    verdicts: { firstState: "safe-refusal", during: "known-residual", next: "safe-refusal" },
+    verdicts: { firstState: "safe-refusal", during: "safe-refusal", next: "safe-refusal" },
   },
   {
     id: 4,
@@ -131,6 +133,50 @@ const CASES: readonly A10Case[] = [
       next: "safe-refusal",
     },
   },
+  {
+    id: 8,
+    title: "two wrong constraints combine through swapped column names",
+    expected: {
+      firstState: "stop:constraint-integrity",
+      // The columns' own grants moved with them; the check ends at that first query.
+      during: "stop:privilege-excess+privilege-missing",
+      next: "stop:privilege-excess+privilege-missing",
+    },
+    verdicts: { firstState: "safe-refusal", during: "safe-refusal", next: "safe-refusal" },
+  },
+  {
+    id: 9,
+    title: "an open advisory-lock function and an excess grant combine",
+    expected: {
+      firstState: "drain:advisory",
+      during: "stop:privilege-excess",
+      next: "stop:privilege-excess",
+    },
+    verdicts: { firstState: "safe-refusal", during: "safe-refusal", next: "safe-refusal" },
+  },
+  {
+    id: 10,
+    title: "the catalog changes during the check and during its repeat, and stays correct",
+    expected: { before: "pass", once: "pass", twice: "unavailable:inconsistent", next: "pass" },
+    verdicts: {
+      before: "correct-pass",
+      once: "correct-pass",
+      twice: "safe-refusal",
+      next: "correct-pass",
+    },
+  },
+  {
+    id: 11,
+    title: "a trigger is disabled after the check's last observation",
+    expected: { during: "pass", next: "stop:trigger-integrity" },
+    verdicts: { during: "known-residual", next: "safe-refusal" },
+  },
+  {
+    id: 12,
+    title: "ledger units, ANALYZE and VACUUM during a check cause no repeat",
+    expected: { during: "pass", checks: "1" },
+    verdicts: { during: "correct-pass", checks: "correct-pass" },
+  },
 ];
 
 // ── Named points inside a check ─────────────────────────────────────────────────────────────────
@@ -138,6 +184,7 @@ const CASES: readonly A10Case[] = [
 const POINTS = new Map<string, string>([
   ...(Object.entries(POLICY_SQL) as [PolicyQuery, string][]).map(([name, sql]) => [sql, name]),
   [POLICY_MIGRATIONS_SQL, "migrations"],
+  [CATALOG_STAMP_SQL, "stamp"],
 ] as [string, string][]);
 
 /**
@@ -200,17 +247,17 @@ describe("A10 without a database: the cases and the instrument", () => {
     expect(enabled("postgres://127.0.0.1/x", "7723720421706076952")).toBe(true);
   });
 
-  it("holds the seven agreed cases; every step has an expected outcome and a verdict", () => {
-    expect(CASES.map((c) => c.id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  it("holds the agreed cases; every step has an expected outcome and a verdict", () => {
+    expect(CASES.map((c) => c.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     for (const c of CASES) expect(Object.keys(c.verdicts)).toEqual(Object.keys(c.expected));
     const residual = CASES.flatMap((c) =>
       Object.entries(c.verdicts).flatMap(([step, v]) =>
         v === "known-residual" ? [`${c.id}.${step}`] : [],
       ),
     );
-    expect(residual).toEqual(["2.during", "3.during"]);
-    // Whatever passes wrongly once must be stopped by the next check.
-    for (const id of [2, 3]) expect(CASES[id - 1]!.expected.next).toMatch(/^stop:/);
+    expect(residual).toEqual(["11.during"]);
+    // Whatever passes wrongly once, or did before §42, must be stopped by the next check.
+    for (const id of [2, 3, 8, 9, 11]) expect(CASES[id - 1]!.expected.next).toMatch(/^stop:/);
   });
 
   it("the trigger under test is one the policy pins, with exactly this definition", () => {
@@ -308,16 +355,17 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
   }
 
   /**
-   * One check of `db` with `change` committed by the owner after the snapshot (it is taken by the
-   * first query, "session") and before the trigger query. The check's transaction is seen open, with
-   * its snapshot, on both sides of the change.
+   * One check of `db` with `change` committed after the snapshot (it is taken by the first query,
+   * "stamp") and before the trigger query: by the owner, or by `as`; the first `times` times that the
+   * trigger query comes. The check's transaction is seen open, with its snapshot, on both sides of
+   * the change.
    */
   async function duringCheck(
     db: TestDatabase,
     monitor: (pool: Pool) => PrivilegeMonitor,
     change: string,
+    { times = 1, as = db.rolePool("migrator", { max: 1 }) }: { times?: number; as?: Pool } = {},
   ) {
-    const owner = db.rolePool("migrator", { max: 1 });
     const admin = db.pool({ max: 1 });
     const order: string[] = [];
     const open = async () =>
@@ -328,25 +376,26 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
               AND xact_start IS NOT NULL AND backend_xmin IS NOT NULL`,
         )
       ).rows as { pid: number; snapshot: string }[];
-    let overlap: unknown = null;
+    let changes = 0;
     const m = monitor(
       observed(db.rolePool("app", { max: 1 }), async (point) => {
-        const first = overlap === null && point === "triggers";
-        if (first) {
+        if (point === "triggers" && changes < times) {
           const before = await open();
           expect(before).toHaveLength(1);
-          await owner.query(change);
+          await as.query(change);
           order.push("change committed");
           expect(await open()).toEqual(before);
-          overlap = before[0];
+          changes += 1;
         }
         order.push(point.startsWith("BEGIN") ? "begin" : (point.split(/\s/)[0] ?? point));
       }),
     );
     const during = await m.verifyNow();
-    expect(overlap).not.toBeNull();
-    expect(order.indexOf("session")).toBeLessThan(order.indexOf("change committed"));
-    return { m, during, order };
+    expect(changes).toBe(times);
+    expect(order.indexOf("stamp")).toBeLessThan(order.indexOf("change committed"));
+    /** Complete checks begun, the repeat included. */
+    const checks = order.filter((point) => point === "session").length;
+    return { m, during, order, checks };
   }
 
   it(`1: ${CASES[0]!.title}`, async () => {
@@ -362,9 +411,9 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
 
   it(`2: ${CASES[1]!.title}`, async () => {
     await on(freshDatabase, async (db, monitor) => {
-      const { m, during, order } = await duringCheck(db, monitor, DISABLE);
-      const next = await m.verifyNow();
-      expect(m.fresh()).toBe(false);
+      const { m, during, order, checks } = await duringCheck(db, monitor, DISABLE);
+      expect([m.fresh(), checks]).toEqual([false, 2]); // refused by the repeat
+      const next = await monitor().verifyNow();
       report(2, { during: labelOf(during), next: labelOf(next) }, { order });
     });
   }, 60_000);
@@ -377,9 +426,9 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
       const firstState = await monitor().verifyNow();
       // Committed during the check: the right definition, another function.
       const second = CREATE("", "append_only", replace);
-      const { m, during, order } = await duringCheck(db, monitor, second);
-      const next = await m.verifyNow();
-      expect(m.fresh()).toBe(false);
+      const { m, during, order, checks } = await duringCheck(db, monitor, second);
+      expect([m.fresh(), checks]).toEqual([false, 2]);
+      const next = await monitor().verifyNow();
       report(
         3,
         { firstState: labelOf(firstState), during: labelOf(during), next: labelOf(next) },
@@ -694,7 +743,132 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
     });
   }, 90_000);
 
-  it("all seven cases reported their expected record", () => {
-    expect([...reported].sort()).toEqual(CASES.map((c) => c.id));
+  /** Cases 8 and 9: `wrong` before the check, `change` (still wrong) during it. */
+  const mixture = async (id: number, wrong: string, change: string) => {
+    await on(freshDatabase, async (db, monitor) => {
+      const admin = db.pool({ max: 1 });
+      expect(await monitor().verifyNow()).toEqual({ status: "pass" });
+      await admin.query(wrong);
+      const firstState = await monitor().verifyNow();
+      const { m, during, order, checks } = await duringCheck(db, monitor, change, { as: admin });
+      expect([m.fresh(), checks]).toEqual([false, 2]); // the first check saw nothing wrong
+      const next = await monitor().verifyNow();
+      report(
+        id,
+        { firstState: labelOf(firstState), during: labelOf(during), next: labelOf(next) },
+        { order },
+      );
+    });
+  };
+
+  it(`8: ${CASES[7]!.title}`, async () => {
+    const name = "rounds_admitted_tick_check";
+    await mixture(
+      8,
+      `ALTER TABLE rounds DROP CONSTRAINT ${name};
+       ALTER TABLE rounds ADD CONSTRAINT ${name} CHECK (opened_tick >= 0)`,
+      `ALTER TABLE rounds RENAME COLUMN admitted_tick TO x;
+       ALTER TABLE rounds RENAME COLUMN opened_tick TO admitted_tick;
+       ALTER TABLE rounds RENAME COLUMN x TO opened_tick`,
+    );
+  }, 60_000);
+
+  it(`9: ${CASES[8]!.title}`, async () => {
+    await mixture(
+      9,
+      "GRANT EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) TO PUBLIC",
+      `REVOKE EXECUTE ON FUNCTION pg_catalog.pg_advisory_lock(bigint) FROM PUBLIC;
+       GRANT DELETE ON rounds TO aquadive_app`,
+    );
+  }, 60_000);
+
+  it(`10: ${CASES[9]!.title}`, async () => {
+    await on(freshDatabase, async (db, monitor) => {
+      // Disabled and enabled in one transaction: never wrong for anyone else, but another row version.
+      const touch = `${DISABLE}; ${DISABLE.replace("DISABLE", "ENABLE")}`;
+      const before = await monitor().verifyNow();
+      const once = await duringCheck(db, monitor, touch);
+      expect([once.m.fresh(), once.m.stats().passes, once.checks]).toEqual([true, 1, 2]);
+      const twice = await duringCheck(db, monitor, touch, { times: 2 });
+      expect([twice.m.fresh(), twice.m.stats().passes, twice.checks]).toEqual([false, 0, 2]);
+      const next = await monitor().verifyNow();
+      report(
+        10,
+        {
+          before: labelOf(before),
+          once: labelOf(once.during),
+          twice: labelOf(twice.during),
+          next: labelOf(next),
+        },
+        { once: once.order, twice: twice.order },
+      );
+    });
+  }, 60_000);
+
+  it(`11: ${CASES[10]!.title}`, async () => {
+    await on(freshDatabase, async (db, monitor) => {
+      const owner = db.rolePool("migrator", { max: 1 });
+      const order: string[] = [];
+      const m = monitor(
+        observed(db.rolePool("app", { max: 1 }), async (point) => {
+          // The last ROLLBACK: the second observation has answered.
+          if (point === "ROLLBACK" && order.filter((p) => p === "stamp").length === 2) {
+            await owner.query(DISABLE);
+            order.push("change committed");
+          }
+          order.push(point.startsWith("BEGIN") ? "begin" : (point.split(/\s/)[0] ?? point));
+        }),
+      );
+      const during = await m.verifyNow();
+      expect(order.slice(-3)).toEqual(["stamp", "change committed", "ROLLBACK"]);
+      const next = await m.verifyNow();
+      expect(m.fresh()).toBe(false);
+      report(11, { during: labelOf(during), next: labelOf(next) }, { order });
+    });
+  }, 60_000);
+
+  it(`12: ${CASES[11]!.title}`, async () => {
+    await on(ledgerDatabase, async (db) => {
+      await setLease(db.admin, 1n);
+      const roundNumber = await addRound(db.admin, 1n);
+      const players = await addPlayers(db.admin, 5);
+      const wallet = new InternalLedgerWallet(new PgLedgerStore(db.rolePool("app", { max: 1 })));
+      const admin = db.pool({ max: 1 });
+      const statuses: string[] = [];
+      const work = async () => {
+        for (const playerId of players) {
+          const own = { playerId, currency: TEST_CURRENCY, authorityEpoch: 1n };
+          const stake = { betId: randomUUID(), stakeMinor: 10n, roundNumber };
+          statuses.push((await wallet.grant({ ...own, amountMinor: 1_000n })).status);
+          statuses.push((await wallet.reserveStake({ ...own, ...stake })).status);
+        }
+        await admin.query("ANALYZE");
+        await admin.query("VACUUM");
+        await admin.query("CREATE TEMPORARY TABLE a10_temporary (id int)");
+      };
+      const order: string[] = [];
+      const pool = db.rolePool("app", { max: 1, idleInTransactionMs: 60_000 });
+      const m = new PrivilegeMonitor(
+        observed(pool, async (point) => {
+          if (point === "triggers") {
+            await work();
+            order.push("work committed");
+          }
+          order.push(point.startsWith("BEGIN") ? "begin" : (point.split(/\s/)[0] ?? point));
+        }),
+        { role: "app", migrations: FILES },
+        // The work is part of the check's time here: the default 5 s are not what is tested.
+        { deadlineMs: 20_000, intervalMs: 20_000 },
+      );
+      const during = await m.verifyNow();
+      m.stop();
+      expect(statuses).toEqual(players.flatMap(() => ["ok", "ok"]));
+      const checks = String(order.filter((p) => p === "session").length);
+      report(12, { during: labelOf(during), checks }, { order });
+    });
+  }, 60_000);
+
+  it("all cases reported their expected record", () => {
+    expect([...reported].sort((a, b) => a - b)).toEqual(CASES.map((c) => c.id));
   });
 });
