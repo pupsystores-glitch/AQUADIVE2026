@@ -4,17 +4,37 @@
 // disposable. Rows are altered only as in pg-reconciler.test.ts: in a database of the test's own, by
 // the superuser, after the server and the database were identified (AQUADIVE_PG_EXPECT_SYSTEM_ID;
 // without it those cases are skipped). The rules themselves are tested in verification.test.ts.
+// The cases of S-2 (two passes, README §39.11) ran first in its Stage B. The measurement at the end also
+// needs AQUADIVE_MEMORY_PROBE=1.
 import { randomUUID } from "node:crypto";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { AccountPass } from "../../src/ledger/account-verification";
 import { AQC } from "../../src/ledger/economy";
-import { digestOf, grantKey, replenishKey } from "../../src/ledger/keys";
+import {
+  betKey,
+  digestOf,
+  grantKey,
+  replenishKey,
+  type LedgerCommand,
+} from "../../src/ledger/keys";
+import type { DiscrepancyCode } from "../../src/ledger/reconciliation";
 import {
   compareHistory,
   EMPTY_STATE,
+  MAX_OPEN_STAKES,
+  startFullCheck,
   summaryOf,
   type VerificationState,
 } from "../../src/ledger/verification";
-import { LedgerVerifier, type VerifierOptions } from "../../src/persistence/ledger-verifier";
+import { LedgerReconciler } from "../../src/persistence/ledger-reconciler";
+import {
+  LedgerVerifier,
+  VERIFIER_STATEMENTS,
+  type Verifier,
+  type VerifierOptions,
+} from "../../src/persistence/ledger-verifier";
 import { PgLedgerStore, type LedgerPool } from "../../src/persistence/ledger-store";
 import {
   ReconciliationMonitor,
@@ -103,25 +123,59 @@ async function alter(
   }
 }
 
-/** Every part up to the horizon. */
-async function verify(
+interface Outcome {
+  state: VerificationState | null;
+  codes: string[];
+  /** Parts by transaction. */
+  parts: number;
+}
+/** Every part from `from` to `through`: of the transaction pass, or incremental. */
+async function partsOf(
   v: LedgerVerifier,
-  from: VerificationState = EMPTY_STATE,
-  compare: "touched" | "all" = "all",
+  from: VerificationState,
+  through: bigint,
   since = SINCE,
-) {
-  const h = await v.horizon();
-  if (h.status !== "ok") throw new Error(h.reason);
+): Promise<Outcome> {
   let state = from;
   for (let parts = 1; ; parts += 1) {
-    const r = await v.part(state, h.horizon, compare, since);
+    const r = await v.part(state, through, from.pending === null ? "touched" : "totals", since);
     if (r.status === "discrepancies") {
       return { state: null, codes: r.discrepancies.map((d) => d.code), parts };
     }
     if (r.status !== "consistent") throw new Error(`${r.status} ${r.reason} ${r.sqlState}`);
     state = r.state!;
-    if (state.position === h.horizon) return { state, codes: [], parts };
+    if (state.position === through) return { state, codes: [], parts };
   }
+}
+/** The whole account pass. */
+async function accountsOf(v: LedgerVerifier, state: VerificationState) {
+  let pass: AccountPass | null = null;
+  for (let parts = 1; ; parts += 1) {
+    const r = await v.accounts(state, pass);
+    const codes = r.discrepancies.map((d) => d.code);
+    if (r.pass === null) {
+      return { state: r.state, codes, reason: r.reason, evidence: r.evidence, parts };
+    }
+    pass = r.pass;
+  }
+}
+/** Both passes of a full check up to `through`. */
+async function fullTo(v: LedgerVerifier, through: bigint, since = SINCE): Promise<Outcome> {
+  const first = await partsOf(v, startFullCheck(), through, since);
+  if (first.state === null) return first;
+  const { state, codes, reason } = await accountsOf(v, first.state);
+  if (reason !== null) throw new Error(reason);
+  return { state, codes, parts: first.parts };
+}
+/** Up to the horizon: a full check, or an incremental one from `from`. */
+async function verify(
+  v: LedgerVerifier,
+  from: VerificationState | null = null,
+  since = SINCE,
+): Promise<Outcome> {
+  const h = await v.horizon();
+  if (h.status !== "ok") throw new Error(h.reason);
+  return from === null ? fullTo(v, h.horizon, since) : partsOf(v, from, h.horizon, since);
 }
 
 /** Seqs `from` … `from + n - 1`: one XTS grant of 5 each, to a player of its own, as the store writes it. */
@@ -155,6 +209,58 @@ async function bulk(db: LedgerTestDatabase, from: number, n: number): Promise<vo
        CROSS JOIN (SELECT id FROM ledger_accounts
                     WHERE owner_kind = 'issuance' AND currency = 'XTS') AS i
       WHERE a.owner_kind = 'player' AND a.ledger_seq >= ${from}`,
+  ]);
+}
+
+/**
+ * Seqs `from` …: one XTS transaction of 1 for each bet, as the store writes it: its stake, or its loss.
+ * All bets are of one player, who has an account with enough on it.
+ */
+async function bulkBets(
+  db: LedgerTestDatabase,
+  from: number,
+  kind: "stake" | "loss",
+  playerId: string,
+  round: bigint,
+  bets: readonly string[],
+): Promise<void> {
+  const digests = bets.map((betId) => {
+    const command: LedgerCommand =
+      kind === "loss"
+        ? { kind, betId }
+        : { kind, betId, playerId, currency: TEST_CURRENCY, stakeMinor: 1n, roundNumber: round };
+    return digestOf(command);
+  });
+  const seqs = [from, from + bets.length - 1];
+  const system = (owner: string) =>
+    `(SELECT id FROM ledger_accounts WHERE owner_kind = '${owner}' AND currency = 'XTS')`;
+  const own = `(SELECT id FROM ledger_accounts WHERE player_id = '${playerId}')`;
+  const [debit, credit] = kind === "stake" ? [own, "escrow"] : [system("escrow"), "house"];
+  await alter(db, [
+    [
+      `INSERT INTO ledger_transactions (seq, idempotency_key, digest, kind, player_id, currency, bet_id,
+                                        round_number, authority_epoch, amount_minor, stake_minor,
+                                        entry_count)
+       OVERRIDING SYSTEM VALUE
+       SELECT $1::bigint - 1 + n, key, digest, $2, $3, 'XTS', bet, $4, 1, 1, 1, 2
+         FROM unnest($5::uuid[], $6::text[], $7::text[]) WITH ORDINALITY AS t(bet, key, digest, n)`,
+      [from, kind, playerId, `${round}`, bets, bets.map((b) => betKey(kind, b)), digests],
+    ],
+    [
+      `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
+       SELECT s, l.leg, l.account, 'XTS', l.amount FROM generate_series($1::bigint, $2::bigint) AS s
+        CROSS JOIN (VALUES (1, ${debit}, -1), (2, ${system(credit)}, 1)) AS l(leg, account, amount)`,
+      seqs,
+    ],
+    ...(kind === "stake"
+      ? ([
+          [
+            `UPDATE ledger_accounts SET balance_minor = balance_minor - $1::bigint, ledger_seq = $2::bigint
+              WHERE player_id = $3`,
+            [bets.length, seqs[1], playerId],
+          ],
+        ] as [string, unknown[]][])
+      : []),
   ]);
 }
 
@@ -221,30 +327,32 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
       { maxTransactions: 1 },
       { maxTransactions: 3, pageSize: 2 },
       { pageSize: 1 },
+      { maxTransactions: 5, pageSize: 5 },
     ]) {
       const r = await verify(f.verifier({ limits }));
       expect(r.codes).toEqual([]);
       expect(summaryOf(r.state!)).toEqual(summaryOf(whole.state!));
     }
-    const part = await f.verifier().part(EMPTY_STATE, whole.state!.position, "all", SINCE);
-    expect(part.evidence).toMatchObject({
-      isolation: "repeatable read",
-      readOnly: true,
-      roleVerified: true,
-      noTransactionId: true,
-      rolledBack: true,
-    });
+    const first = await f.verifier().part(startFullCheck(), whole.state!.position, "totals", SINCE);
+    for (const { evidence } of [first, await accountsOf(f.verifier(), first.state!)]) {
+      expect(evidence).toMatchObject({
+        isolation: "repeatable read",
+        readOnly: true,
+        roleVerified: true,
+        noTransactionId: true,
+        rolledBack: true,
+      });
+    }
   }, 60_000);
 
   it("the history of every position: a check from the first transaction has the same history there", async () => {
     const end = (await verify(f.verifier())).state!;
     for (let at = 0n; at <= end.position; at += 1n) {
-      const once = await f.verifier().part(EMPTY_STATE, at, "all", SINCE);
-      let state = EMPTY_STATE;
+      const once = await fullTo(f.verifier(), at);
       const single = f.verifier({ limits: { maxTransactions: 1 } });
-      while (state.position < at) state = (await single.part(state, at, "none", SINCE)).state!;
-      expect([at, compareHistory(state, summaryOf(once.state!))]).toEqual([at, []]);
-      const rest = await verify(f.verifier(), state, "touched");
+      const { state } = await fullTo(single, at);
+      expect([at, compareHistory(state!, summaryOf(once.state!))]).toEqual([at, []]);
+      const rest = await verify(f.verifier(), state);
       expect([at, rest.codes]).toEqual([at, []]);
       expect(summaryOf(rest.state!)).toEqual(summaryOf(end));
       const { running, stored } = await totals(f.db, rest.state!);
@@ -254,9 +362,9 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
 
   it("another role than the auditor verifies nothing", async () => {
     const r = await new LedgerVerifier(f.db.rolePool("app", { max: 1 })).part(
-      EMPTY_STATE,
+      startFullCheck(),
       1n,
-      "all",
+      "totals",
       SINCE,
     );
     expect(r).toMatchObject({ status: "incomplete", reason: "role-unverified", state: null });
@@ -268,10 +376,14 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
       let state = (await verify(f.verifier())).state!;
       const { transactions } = state;
       let working = true;
+      let checks = 0;
+      let bets = 0n;
       const work = Promise.all(
         f.players.slice(1, 4).flatMap((p) =>
           [1n, 2n].map(async (stakeMinor) => {
-            for (let i = 0; i < 25; i += 1) {
+            // Until several checks ran beside them, however fast this machine is.
+            for (let i = 0; i < 25 || (checks < 3 && i < 2_000); i += 1) {
+              bets += 1n;
               const betId = await f.stake(p, stakeMinor);
               ok(
                 await f.wallet.settleWin({ ...f.own(p), betId, kind: "cashout", payoutMinor: 3n }),
@@ -280,19 +392,22 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
           }),
         ),
       ).finally(() => (working = false));
-      let checks = 0;
       while (working) {
-        const r = await verify(f.verifier({ limits: { maxTransactions: 7 } }), state, "touched");
+        const r = await verify(f.verifier({ limits: { maxTransactions: 7 } }), state);
         expect(r.codes).toEqual([]);
         state = r.state!; // its running total was compared with PostgreSQL's sum, under writers
         checks += 1;
+        // Both passes in many snapshots, under the same writers: they agree, up to the position.
+        const both = await fullTo(f.verifier({ limits: { maxTransactions: 9 } }), state.position);
+        expect(both.codes).toEqual([]);
+        expect(sameHistory(both.state!, state)).toBe(true);
       }
       await work;
-      const end = await verify(f.verifier(), state, "touched");
+      const end = await verify(f.verifier(), state);
       const full = await verify(f.verifier());
       expect([end.codes, full.codes]).toEqual([[], []]);
       expect(sameHistory(full.state!, end.state!)).toBe(true);
-      expect(full.state!.transactions).toBe(transactions + 300n);
+      expect(full.state!.transactions).toBe(transactions + 2n * bets);
       const { running, stored } = await totals(f.db, end.state!);
       expect(running).toEqual(stored);
       expect((await totals(f.db, full.state!)).running).toEqual(stored);
@@ -336,7 +451,7 @@ describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
       reason: "writers-unsettled",
     });
     // … and a check that is waiting goes on once it ended.
-    const check = verify(f.verifier({ settleTimeoutMs: 5_000 }), before, "touched");
+    const check = verify(f.verifier({ settleTimeoutMs: 5_000 }), before);
     await sleep(200);
     commit();
     ok(await late);
@@ -395,7 +510,7 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
           ],
         ]);
         expect([after, (await verify(f.verifier())).codes]).toEqual([after, codes]);
-        const rest = await verify(f.verifier(), until, "touched");
+        const rest = await verify(f.verifier(), until);
         expect([after, rest.codes]).toEqual([after, codes]);
       }
     } finally {
@@ -448,7 +563,7 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
       await swap(-1);
       // 20,000 more: incremental over exact parts, and two full parts, reach the same history.
       await bulk(db, 20_001, 20_000);
-      const rest = await verify(v(4_000), one.state!, "touched");
+      const rest = await verify(v(4_000), one.state!);
       expect(rest).toMatchObject({ codes: [], parts: 5 });
       const full = await verify(v());
       expect(full).toMatchObject({ codes: [], parts: 2 });
@@ -470,7 +585,7 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
            FROM schema_migrations WHERE version = '0012_p8_9_economy'`,
       );
       expect(`${economySinceUs}`).toBe(applied.rows[0].us);
-      expect((await verify(f.verifier(), EMPTY_STATE, "all", economySinceUs!)).codes).toEqual([]);
+      expect((await verify(f.verifier(), null, economySinceUs!)).codes).toEqual([]);
       // As if the store and 0012's trigger had let 500 through: everything else is right.
       const seq = `(SELECT seq FROM ledger_transactions WHERE idempotency_key = 'grant:${target}:initial')`;
       const digest = digestOf({
@@ -491,8 +606,7 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
         alter(f.db, [`UPDATE ledger_transactions SET created_at = ${offset} WHERE seq = ${seq}`]);
       const applied0012 =
         "(SELECT applied_at FROM schema_migrations WHERE version = '0012_p8_9_economy')";
-      const run = async () =>
-        (await verify(f.verifier(), EMPTY_STATE, "all", economySinceUs!)).codes;
+      const run = async () => (await verify(f.verifier(), null, economySinceUs!)).codes;
       expect(await run()).toEqual(["initial-grant-violation"]);
       await at(applied0012);
       expect(await run()).toEqual(["initial-grant-violation"]);
@@ -509,13 +623,13 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
       const good = (await verify(f.verifier())).state!;
       const tx = (await f.db.admin.query("SELECT max(seq)::text AS s FROM ledger_transactions"))
         .rows[0].s as string;
-      const before = await f.verifier().part(EMPTY_STATE, BigInt(tx) - 1n, "none", SINCE);
+      const before = await fullTo(f.verifier(), BigInt(tx) - 1n);
       const owner = `player_id = '${f.players[2]}'`;
       const cases: [name: string, sql: string, codes: string[]][] = [
         [
           "balance",
           `UPDATE ledger_accounts SET balance_minor = balance_minor + 1 WHERE ${owner}`,
-          ["player-balance-mismatch", "projection-total-mismatch"],
+          ["projection-total-mismatch"], // the sum, before any single account
         ],
         [
           "ledger_seq",
@@ -556,7 +670,7 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
         expect([name, full.state]).toEqual([name, null]);
         for (const c of codes)
           expect([name, full.codes]).toEqual([name, expect.arrayContaining([c])]);
-        const next = await verify(f.verifier(), before.state!, "touched");
+        const next = await verify(f.verifier(), before.state!);
         expect([name, next.state]).toEqual([name, null]);
         await alter(f.db, restore);
       }
@@ -565,6 +679,448 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
       await f.db.drop();
     }
   }, 90_000);
+});
+
+describeAltered("against the existing reconciler, on the same database (S-2; superuser)", () => {
+  it("a valid ledger and every kind of damage: the same findings, counts and samples", async () => {
+    const f = await fixture();
+    try {
+      // Found by the account pass; everything else by the first one.
+      const byAccount: readonly DiscrepancyCode[] = [
+        "player-balance-out-of-range",
+        "replenishment-rule-violation",
+        "player-account-empty",
+        "player-balance-mismatch",
+        "player-ledger-seq-mismatch",
+        "player-account-missing",
+      ];
+      const reconciler = new LedgerReconciler(f.reader);
+      const [a, b] = [f.players[2], f.players[3]];
+      const seqOf = (key: string) =>
+        `(SELECT seq FROM ledger_transactions WHERE idempotency_key = '${key}')`;
+      const loss = "(SELECT seq FROM ledger_transactions WHERE kind = 'loss')";
+      const first = `(SELECT min(tx_seq) FROM ledger_entries e JOIN ledger_accounts x ON x.id = e.account_id
+                       WHERE x.player_id = '${a}')`;
+      const add = (player: string | undefined, by: number) =>
+        `UPDATE ledger_accounts SET balance_minor = balance_minor + ${by} WHERE player_id = '${player}'`;
+      const forget = (seq: string) => [
+        `DELETE FROM ledger_entries WHERE tx_seq = ${seq}`,
+        `DELETE FROM ledger_transactions WHERE seq = ${seq}`,
+      ];
+      const cases: [
+        name: string,
+        by: "nobody" | "transactions" | "totals" | "accounts",
+        string[],
+      ][] = [
+        ["nothing", "nobody", []],
+        ["one balance", "totals", [add(a, 1)]],
+        ["two balances that cancel out", "accounts", [add(a, 1), add(b, -1)]],
+        [
+          "stored seq",
+          "accounts",
+          [`UPDATE ledger_accounts SET ledger_seq = ledger_seq - 1 WHERE player_id = '${a}'`],
+        ],
+        [
+          "digest",
+          "transactions",
+          [`UPDATE ledger_transactions SET digest = repeat('0', 64) WHERE seq = ${first}`],
+        ],
+        [
+          "amount",
+          "transactions",
+          [`UPDATE ledger_transactions SET amount_minor = amount_minor + 1 WHERE seq = ${first}`],
+        ],
+        [
+          "entry",
+          "transactions",
+          [`UPDATE ledger_entries SET amount_minor = amount_minor + 1 WHERE tx_seq = ${first}`],
+        ],
+        [
+          "missing entry",
+          "transactions",
+          [`DELETE FROM ledger_entries WHERE tx_seq = ${first} AND leg = 1`],
+        ],
+        // No other key: the constraint ledger_transactions_key_by_kind (0012) binds it to its row.
+        [
+          "round",
+          "transactions",
+          ["UPDATE ledger_transactions SET round_number = 999 WHERE kind = 'loss'"],
+        ],
+        [
+          "epoch",
+          "transactions",
+          [`UPDATE ledger_transactions SET authority_epoch = 2 WHERE seq = ${first}`],
+        ],
+        // An open one: only the stored balance still shows it.
+        ["a stake is gone", "totals", forget(seqOf(betKey("stake", f.open)))],
+        // Its bet looks open, and a replenishment came after it.
+        ["a loss is gone", "accounts", forget(loss)],
+        [
+          "an account without entries",
+          "accounts",
+          [
+            `INSERT INTO ledger_accounts (player_id, currency, balance_minor, ledger_seq)
+             VALUES ('${f.players[7]}', 'AQC', 0, 0)`,
+          ],
+        ],
+      ];
+      const tables = ["ledger_accounts", "ledger_transactions", "ledger_entries"];
+      await alter(
+        f.db,
+        tables.map((t) => `CREATE TABLE public.keep_${t} AS TABLE public.${t}`),
+      );
+      const restore = [
+        ...tables.map((t) => `DELETE FROM ${t}`),
+        ...tables.map((t) => `INSERT INTO ${t} OVERRIDING SYSTEM VALUE SELECT * FROM keep_${t}`),
+      ];
+      const h = await f.verifier().horizon();
+      if (h.status !== "ok") throw new Error(h.reason);
+      for (const [name, by, damage] of cases) {
+        await alter(f.db, damage);
+        const ref = await reconciler.run();
+        const through = h.horizon + 1_000n;
+        const v = f.verifier();
+        const pass = await v.part(startFullCheck(), through, "totals", SINCE);
+        const second = pass.state === null ? null : await v.accounts(pass.state, null);
+        const kind = (own: boolean) =>
+          ref.discrepancies.filter((d) => byAccount.includes(d.code) === own);
+        expect([name, ref.status]).toEqual([
+          name,
+          by === "nobody" ? "consistent" : "discrepancies",
+        ]);
+        expect([name, pass.status]).toEqual([
+          name,
+          by === "transactions" || by === "totals" ? "discrepancies" : "consistent",
+        ]);
+        if (by === "transactions") {
+          // One rule more than the reconciler has: the amount of an initial AQC grant (0012).
+          const more = pass.discrepancies.filter((d) => d.code === "initial-grant-violation");
+          expect([name, more.length]).toEqual([name, name === "amount" ? 1 : 0]);
+          const same = pass.discrepancies.filter((d) => !more.includes(d));
+          expect([name, same]).toEqual([name, kind(false)]);
+        } else expect([name, kind(false)]).toEqual([name, []]);
+        if (by === "totals") {
+          // Two sums that differ; which account it is, the reference says.
+          expect(pass.discrepancies.map((d) => d.code)).toEqual(["projection-total-mismatch"]);
+          expect(kind(true).map((d) => d.code)).toContain("player-balance-mismatch");
+        }
+        if (by === "accounts") {
+          expect([name, second!.status]).toEqual([name, "discrepancies"]);
+          expect([name, second!.discrepancies]).toEqual([name, kind(true)]);
+        }
+        if (by === "nobody") {
+          expect([second!.status, second!.state!.transactions]).toEqual([
+            "consistent",
+            ref.counted!.transactions,
+          ]);
+        }
+        await alter(f.db, restore);
+      }
+    } finally {
+      await f.db.drop();
+    }
+  }, 90_000);
+});
+
+describeAltered("the limit of open stakes (S-2 D3; superuser, a database of its own)", () => {
+  it("below, at and above 16,384: none is left out; an excess in settled history stops a check only where a part ends in it", async () => {
+    const db = await ledgerDatabase();
+    try {
+      await setLease(db.admin, 1n);
+      const round = await addRound(db.admin, 1n);
+      const reader = db.rolePool("auditor", { max: 1 });
+      const v = new LedgerVerifier(reader);
+      // 3,614 other transactions, so that the excess is at seq 20,000: where a part of 20,000 ends.
+      const before = 20_000 - (MAX_OPEN_STAKES + 1) - 1;
+      await bulk(db, 1, before + 1);
+      const owner = (
+        await db.admin.query(
+          "SELECT player_id::text AS id FROM ledger_accounts WHERE owner_kind = 'player' AND ledger_seq = $1",
+          [before + 1],
+        )
+      ).rows[0].id as string;
+      const rich = 100_000n;
+      const digest = digestOf({
+        ...{ kind: "grant", playerId: owner, currency: TEST_CURRENCY, amountMinor: rich },
+      });
+      await alter(db, [
+        [
+          "UPDATE ledger_transactions SET amount_minor = $1, digest = $2 WHERE seq = $3",
+          [`${rich}`, digest, before + 1],
+        ],
+        [
+          "UPDATE ledger_entries SET amount_minor = sign(amount_minor) * $1::bigint WHERE tx_seq = $2",
+          [`${rich}`, before + 1],
+        ],
+        ["UPDATE ledger_accounts SET balance_minor = $1 WHERE player_id = $2", [`${rich}`, owner]],
+      ]);
+      const bets: string[] = [];
+      let last = before + 1;
+      const stakes = async (n: number) => {
+        const more = Array.from({ length: n }, () => randomUUID());
+        await bulkBets(db, last + 1, "stake", owner, round, more);
+        bets.push(...more);
+        last += n;
+      };
+      const horizon = async () => {
+        const h = await v.horizon();
+        if (h.status !== "ok") throw new Error(h.reason);
+        return h.horizon;
+      };
+      const first = await verify(v);
+      expect(first.codes).toEqual([]);
+      const open = (s: VerificationState) => s.carries.get(TEST_CURRENCY)!.openBets;
+
+      await stakes(MAX_OPEN_STAKES - 1);
+      for (const n of [MAX_OPEN_STAKES - 1, MAX_OPEN_STAKES]) {
+        if (bets.length < n) await stakes(1);
+        for (const from of [null, first.state]) {
+          const r = await verify(v, from);
+          expect([n, r.codes, open(r.state!).size]).toEqual([n, [], n]);
+          expect(bets.every((b) => open(r.state!).has(b))).toBe(true);
+        }
+      }
+      const atLimit = (await verify(v)).state!;
+
+      await stakes(1);
+      expect(last).toBe(20_000);
+      const refused = { status: "incomplete", reason: "open-stake-limit", state: null };
+      const full = await v.part(startFullCheck(), await horizon(), "totals", SINCE);
+      expect(full).toMatchObject({ ...refused, discrepancies: [] });
+      const next = await v.part(first.state!, await horizon(), "touched", SINCE);
+      expect(next).toMatchObject({ ...refused, discrepancies: [] });
+
+      // Everything is settled, and nothing is open any more.
+      await bulkBets(db, last + 1, "loss", owner, round, bets);
+      const end = await horizon();
+      expect(end).toBe(BigInt(last + bets.length));
+      // From before the excess, an incremental part that ends after it is consistent …
+      const rest = await verify(v, atLimit);
+      expect([rest.codes, open(rest.state!).size]).toEqual([[], 0]);
+      // … and so is a full check whose parts end elsewhere …
+      const other = await verify(
+        new LedgerVerifier(reader, { limits: { maxTransactions: 15_000 } }),
+      );
+      expect([other.codes, open(other.state!).size]).toEqual([[], 0]);
+      expect(sameHistory(other.state!, rest.state!)).toBe(true);
+      // … but with the default size every full check stops there, however often it is repeated.
+      for (let i = 0; i < 2; i += 1) {
+        const again = await v.part(startFullCheck(), end, "totals", SINCE);
+        expect(again).toMatchObject({ ...refused, discrepancies: [] });
+      }
+    } finally {
+      await db.drop();
+    }
+  }, 120_000);
+});
+
+describeAltered("the two passes on a larger ledger (S-2; superuser, a database of its own)", () => {
+  let db: LedgerTestDatabase;
+  beforeAll(async () => {
+    db = await ledgerDatabase();
+    await setLease(db.admin, 1n);
+    await bulk(db, 1, 20_000);
+    await db.admin.query("ANALYZE");
+  }, 120_000);
+  afterAll(async () => {
+    await db?.drop();
+  });
+
+  it("every statement that reads by account uses its index, and none scans a whole table", async () => {
+    const reader = db.rolePool("auditor", { max: 1 });
+    const accounts = (
+      await db.admin.query(
+        `SELECT id::text AS id, player_id::text AS player, currency FROM ledger_accounts
+          WHERE owner_kind = 'player' ORDER BY player_id LIMIT 500`,
+      )
+    ).rows as { id: string; player: string; currency: string }[];
+    const ids = accounts.map((a) => a.id);
+    const zeros = ids.map(() => "0");
+    const middle = accounts[250]!;
+    const cases: [keyof typeof VERIFIER_STATEMENTS, unknown[], string][] = [
+      [
+        "accountPage",
+        [middle.player, middle.currency, middle.id, 500],
+        "ledger_accounts_player_uq",
+      ],
+      [
+        "transactionsByAccount",
+        [accounts.map((a) => a.player), accounts.map((a) => a.currency), zeros, "20000", 500],
+        "ledger_transactions_account_idx",
+      ],
+      ["entriesByAccount", [ids, zeros, ids.map(() => "20000"), 500], "ledger_entries_account_idx"],
+      // Of few accounts: for 500 of only 20,000 one scan is cheaper, and PostgreSQL may choose it. (With
+      // 40,000 accounts and 120,000 transactions it chose the index for 500 as well: README §39.11.)
+      ["openings", [ids.slice(0, 25), "19999"], "ledger_entries_account_idx"],
+      // Of the last seq only: by seq is as good as by account.
+      ["tails", [ids.slice(0, 25), "19999"], "ledger_entries_"],
+    ];
+    for (const [name, values, index] of cases) {
+      const sql = `EXPLAIN (FORMAT JSON) ${VERIFIER_STATEMENTS[name]}`;
+      const plan = JSON.stringify((await reader.query(sql, values)).rows);
+      expect(plan, name).toContain(`"Index Name":"${index}`);
+      expect(plan, name).not.toContain('"Seq Scan"');
+    }
+  }, 60_000);
+
+  it("an account whose history is longer than a part, and pages smaller than the part, give the same state", async () => {
+    const reader = db.rolePool("auditor", { max: 1 });
+    const whole = await verify(new LedgerVerifier(reader));
+    const parts = await verify(
+      new LedgerVerifier(reader, { limits: { maxTransactions: 3_000, pageSize: 250 } }),
+    );
+    expect([whole.codes, parts.codes]).toEqual([[], []]);
+    expect(summaryOf(parts.state!)).toEqual(summaryOf(whole.state!));
+  }, 60_000);
+});
+
+describeAltered("the passes disagree (S-2 D2; superuser, a database of their own)", () => {
+  /** `change` runs once, between the two passes of the first full check. */
+  const between = (
+    v: LedgerVerifier,
+    change: () => Promise<void>,
+    history: Verifier["history"],
+  ): Verifier => {
+    let done = false;
+    return {
+      history,
+      horizon: () => v.horizon(),
+      part: (...args) => v.part(...args),
+      accounts: async (...args) => {
+        if (!done) await change();
+        done = true;
+        return v.accounts(...args);
+      },
+    };
+  };
+  const shift = (f: Fixture, by: string) =>
+    alter(f.db, [
+      `UPDATE ledger_transactions SET created_at = created_at ${by} interval '1 second' WHERE seq = 1`,
+    ]);
+  const run = (f: Fixture, change: () => Promise<void>, history?: Verifier["history"]) => {
+    const v = f.verifier();
+    const recorder = new PgVerificationRecorder(f.db.rolePool("verifier", { max: 1 }));
+    const verifier = between(v, change, history ?? ((...args) => v.history(...args)));
+    return new ReconciliationMonitor(verifier, recorder, 1n, { tickMs: 20 });
+  };
+  const results = async (f: Fixture) =>
+    (await onRecord(f.db)).map((r) => [r.kind, r.code ?? r.reason ?? r.outcome]);
+  const admitted = async (f: Fixture) => {
+    const { discrepancyOpen } = await readAdmissionRecords(f.db.rolePool("app", { max: 1 }), 1n);
+    return !discrepancyOpen;
+  };
+  /** The newest consistent full run clears each open discrepancy, if the database lets it. */
+  const clearAll = async (f: Fixture) => {
+    const recovery = f.db.rolePool("recovery", { max: 1 });
+    const { open, newestFull } = await openDiscrepancies(recovery);
+    expect(newestFull!.outcome).toBe("consistent");
+    const out: string[] = [];
+    for (const d of open) {
+      const clearance = { ...d, cleanRun: newestFull!.run, approval: "TEST-APPROVAL-3" };
+      out.push((await clearDiscrepancy(recovery, clearance)).status);
+    }
+    return out;
+  };
+
+  it("history rewritten between them, with nothing on record: a permanent stop, which no restart and no clearance ends", async () => {
+    const f = await fixture();
+    try {
+      const monitor = run(f, () => shift(f, "+"));
+      await monitor.start();
+      expect([monitor.found, await results(f)]).toEqual([
+        true,
+        [
+          ["full", "pass-disagreement"],
+          ["full", "history-chain-mismatch"],
+        ],
+      ]);
+      await monitor.close();
+      await shift(f, "-"); // even the original history does not make it clearable (D-3)
+      await verifierOn(f.db, 1n).monitor.start();
+      expect(await clearAll(f)).toEqual(["cleared", "refused"]);
+      expect(await admitted(f)).toBe(false);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
+  it("a stored balance was changed as well, so the account pass has a finding: the rewritten history is on record too", async () => {
+    const f = await fixture();
+    try {
+      const monitor = run(f, async () => {
+        await shift(f, "+");
+        await alter(f.db, [
+          [
+            `UPDATE ledger_accounts SET balance_minor = balance_minor + CASE player_id WHEN $1 THEN 1 ELSE -1 END
+              WHERE player_id IN ($1, $2)`,
+            [f.players[2], f.players[3]],
+          ],
+        ]);
+      });
+      await monitor.start();
+      expect(await results(f)).toEqual([
+        ["full", "player-balance-mismatch"],
+        ["full", "history-chain-mismatch"],
+      ]);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
+  it("only a passing difference: no permanent record, but no restart opens again before it is cleared", async () => {
+    const f = await fixture();
+    try {
+      const v = f.verifier();
+      let restored = false;
+      const monitor = run(
+        f,
+        () => shift(f, "+"),
+        async (...args) => {
+          if (!restored) await shift(f, "-");
+          restored = true;
+          return v.history(...args);
+        },
+      );
+      await monitor.start();
+      expect(await results(f)).toEqual([
+        ["full", "pass-disagreement"],
+        ["full", "history-unchanged"],
+      ]);
+      await verifierOn(f.db, 1n).monitor.start();
+      expect((await results(f)).slice(2)).toEqual([
+        ["full", "consistent"],
+        ["incremental", "consistent"],
+      ]);
+      expect(await admitted(f)).toBe(false);
+      expect(await clearAll(f)).toEqual(["cleared"]);
+      expect(await admitted(f)).toBe(true);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
+  it("the verifier dies before it could read the history again: the disagreement stays on record", async () => {
+    const f = await fixture();
+    try {
+      const lost = { status: "unavailable", reason: "connection-lost", sqlState: null } as const;
+      const monitor = run(
+        f,
+        () => shift(f, "+"),
+        async () => lost,
+      );
+      await monitor.start();
+      monitor.stop();
+      expect(await results(f)).toEqual([
+        ["full", "pass-disagreement"],
+        ["full", null],
+      ]);
+      await verifierOn(f.db, 1n).monitor.start(); // the changed history, valid in itself
+      expect((await results(f)).at(-1)).toEqual(["incremental", "consistent"]);
+      expect(await admitted(f)).toBe(false);
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
 });
 
 /** One start of the verifier: its own instance, its own two logins. */
@@ -728,9 +1284,53 @@ describePg("the verifier's schedule and the Authority's signal on PostgreSQL (B-
     await until(() => ["check-incomplete", "full-check-incomplete"].includes(reason() ?? ""));
     state.cut = false;
     c.ahead += 60_000;
-    await until(() => admission.mayOpenRound());
-    expect(monitor.stats().fullChecks).toBe(2);
+    // The first one still counts until this one ends, in its own turns.
+    await until(() => monitor.stats().fullChecks === 2 && admission.mayOpenRound());
     expect((await onRecord(f.db)).filter((r) => r.outcome === null)).toEqual([]);
+  }, 60_000);
+
+  it("the connection is lost during the account pass: incomplete, no finding, no round; the next full check opens again (S-2)", async () => {
+    const { c, options } = clock();
+    let cuts = 0;
+    // Only the account pass begins with a page of accounts.
+    const onPage: VerifierOptions["onPage"] = async (e) => {
+      if (cuts > 0 || e.table !== "accounts" || e.page !== 1) return;
+      cuts += 1;
+      await f.db.admin.query("SELECT pg_terminate_backend($1::integer)", [e.backendPid]);
+      await sleep(50);
+    };
+    const { monitor, events } = start(1n, options, { onPage });
+    await monitor.start();
+    expect([cuts, monitor.found, monitor.stats().position]).toEqual([1, false, null]);
+    expect(monitor.unconfirmed).not.toBeNull(); // the next check must find what the first pass read
+    expect(events).toMatchObject([{ type: "unavailable", check: "full" }]);
+    const [lost] = await onRecord(f.db);
+    expect(lost).toMatchObject({ kind: "full", outcome: "incomplete", code: null });
+    expect(["57P01", "connection-lost", "query"]).toContain(lost!.reason);
+    const { admission, reason } = signal(1n);
+    await until(() => reason() === "full-check-incomplete");
+    c.ahead += 60_000;
+    await until(() => admission.mayOpenRound());
+    expect([monitor.unconfirmed, cuts]).toEqual([null, 1]);
+    expect((await onRecord(f.db)).map((r) => r.outcome)).toEqual([
+      "incomplete",
+      "consistent",
+      "consistent",
+    ]);
+  }, 60_000);
+
+  it("more open stakes than the limit: on record as incomplete, no round; below it again: allowed (S-2 D3)", async () => {
+    const { c, options } = clock();
+    const second = await f.stake(f.players[3]!, 5n); // with the fixture's own: two
+    const { monitor } = start(1n, options, { maxOpenStakes: 1 });
+    await monitor.start();
+    const { admission, reason } = signal(1n);
+    await until(() => reason() === "full-check-incomplete");
+    expect((await onRecord(f.db)).at(-1)).toMatchObject({ reason: "open-stake-limit" });
+    ok(await f.wallet.settleLoss({ ...f.own(f.players[3]!), betId: second }));
+    c.ahead += 60_000;
+    await until(() => admission.mayOpenRound());
+    expect(monitor.found).toBe(false);
   }, 60_000);
 
   it("records that cannot be read: no round at once; the verifier goes on; readable again: allowed", async () => {
@@ -897,6 +1497,59 @@ describeAltered("a damaged ledger (superuser, rows altered)", () => {
           approval: "TEST-APPROVAL-2",
         }),
       ).toEqual({ status: "refused", reason: "rule" });
+    } finally {
+      await db.drop();
+    }
+  }, 240_000);
+});
+
+const describeMemory = process.env.AQUADIVE_MEMORY_PROBE === "1" ? describeAltered : describe.skip;
+describeMemory("measurement: the memory of a full check by number of accounts (S-2)", () => {
+  it("what is kept between two parts stays the same from 5,000 to 40,000 accounts", async () => {
+    v8.setFlagsFromString("--expose-gc");
+    const gc = vm.runInNewContext("gc") as () => void;
+    const db = await ledgerDatabase();
+    const measured: Record<string, number>[] = [];
+    try {
+      await setLease(db.admin, 1n);
+      const reader = db.rolePool("auditor", { max: 1 });
+      let accounts = 0;
+      for (const target of [5_000, 10_000, 20_000, 40_000]) {
+        await bulk(db, accounts + 1, target - accounts);
+        accounts = target;
+        await db.admin.query("ANALYZE");
+        let [peak, kept] = [0, 0];
+        const onPage = () => void (peak = Math.max(peak, process.memoryUsage().heapUsed));
+        const v = new LedgerVerifier(reader, { limits: { maxTransactions: 2_000 }, onPage });
+        const held = () => {
+          gc();
+          kept = Math.max(kept, process.memoryUsage().heapUsed - before);
+        };
+        gc();
+        const before = process.memoryUsage().heapUsed;
+        const began = performance.now();
+        let state = startFullCheck();
+        while (state.position < BigInt(target)) {
+          state = (await v.part(state, BigInt(target), "totals", SINCE)).state!;
+          held();
+        }
+        let verified: VerificationState | null = null;
+        for (let pass: AccountPass | null = null; verified === null;) {
+          const r = await v.accounts(state, pass);
+          expect(r.status).toBe("consistent");
+          [pass, verified] = [r.pass, r.state];
+          held();
+        }
+        measured.push({
+          accounts,
+          keptKiB: Math.round(kept / 1_024),
+          peakKiB: Math.round((peak - before) / 1_024),
+          ms: Math.round(performance.now() - began),
+        });
+      }
+      console.log(JSON.stringify(measured));
+      // Every balance in memory would be several MiB more at 40,000 accounts.
+      expect(measured.at(-1)!.keptKiB! - measured[0]!.keptKiB!).toBeLessThan(1_024);
     } finally {
       await db.drop();
     }

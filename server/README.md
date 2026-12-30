@@ -2330,17 +2330,18 @@ The code accepts stricter values for R-1 and R-2, never looser ones.
 
 ### 39.2 Parts
 
-| File                                            | Role                                                                                                                            |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `src/ledger/verification.ts`                    | Pure: the ledger in consecutive parts, the hash chain, the position on record as a condition                                    |
-| `src/persistence/ledger-verifier.ts`            | Reads one part as `aquadive_auditor`, in a verified read-only snapshot                                                          |
-| `src/persistence/reconciliation-monitor.ts`     | The verifier's schedule: one monitor per lease epoch                                                                            |
-| `src/persistence/verification-records.ts`       | Writes the records as `aquadive_verifier`; reads them; the clearance as `aquadive_recovery`                                     |
-| `src/persistence/verification-admission.ts`     | The Authority's signal `mayOpenRound()`, from the records only                                                                  |
-| `migrations/0013_p8_9_verification_records.sql` | The three protected tables, their guards and grants, the import of old discrepancies                                            |
-| `dev/ledger-verifier-dev.cjs`                   | The verifier process                                                                                                            |
-| `dev/ledger-recovery-dev.cjs`                   | The recovery tool, run by hand                                                                                                  |
-| `dev/authority-pg-dev.cjs`                      | `--reconcile 1`: wait until the records allow a round, then play; when the signal goes false, the planned drain and exit code 9 |
+| File                                            | Role                                                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/ledger/verification.ts`                    | Pure: the ledger in consecutive parts by transaction, the hash chain, open stakes, the position on record as a condition, the comparison of both passes |
+| `src/ledger/account-verification.ts`            | Pure: the ledger by account (second pass of a full check), the checksum of the rows read                                                                |
+| `src/persistence/ledger-verifier.ts`            | Reads one part, by transaction or by account, as `aquadive_auditor`, in a verified read-only snapshot                                                   |
+| `src/persistence/reconciliation-monitor.ts`     | The verifier's schedule: one monitor per lease epoch                                                                                                    |
+| `src/persistence/verification-records.ts`       | Writes the records as `aquadive_verifier`; reads them; the clearance as `aquadive_recovery`                                                             |
+| `src/persistence/verification-admission.ts`     | The Authority's signal `mayOpenRound()`, from the records only                                                                                          |
+| `migrations/0013_p8_9_verification_records.sql` | The three protected tables, their guards and grants, the import of old discrepancies                                                                    |
+| `dev/ledger-verifier-dev.cjs`                   | The verifier process                                                                                                                                    |
+| `dev/ledger-recovery-dev.cjs`                   | The recovery tool, run by hand                                                                                                                          |
+| `dev/authority-pg-dev.cjs`                      | `--reconcile 1`: wait until the records allow a round, then play; when the signal goes false, the planned drain and exit code 9                         |
 
 ### 39.3 Checks
 
@@ -2348,8 +2349,8 @@ The verifier process makes all of them; the Authority makes none.
 
 - **Size:** a part holds at most 20,000 transactions; the ledger may hold any number.
 - **At every start, and for every new lease epoch:** read the records, verify the whole ledger from its first transaction and compare its history at the position on record, then verify what came meanwhile. Only then can a round open.
-- **Incremental check:** continues from the last verified position. It compares the stored balance of every account it touched, and the sum of all balances per currency. PostgreSQL computes the stored sum over every account each time; the derived sum is a running total. A full check also adds up the derived balances again and compares them with that total.
-- **Full check:** starts from the first transaction, compares every account, and must have the same history (position, count, hash chain, totals, open stakes) as the incremental check at its position. After the one at the start, another begins every 12 hours, in the background. Its progress is not saved: after a restart **or a failure** it begins again from the first transaction, as a new run.
+- **Incremental check:** continues from the last verified position. It derives the opening balance of every account it touches from that account's own entries, compares the stored balance, and compares the sum of all balances per currency. PostgreSQL computes the stored sum over every account each time; the derived sum is a running total. A full check also adds up the derived balances again and compares them with that total.
+- **Full check:** starts from the first transaction, reads the history twice, by transaction and by account (§39.11), compares every account, and must have the same history (position, count, hash chain, totals, open stakes) as the incremental check at its position. After the one at the start, another begins every 12 hours, in the background. Its progress is not saved: after a restart **or a failure** it begins again from the first transaction, as a new run.
 - **Late commits:** a lower `seq` can commit after a higher one. The reader takes the highest visible `seq`, then waits until every transaction that was writing to the ledger at that moment has ended, at most 5 seconds. Otherwise the check is incomplete.
 - **24 hours:** `reconcile()` checks them to the microsecond, also when the earlier replenishment lies in an earlier part.
 - **Initial AQC grant:** a wrong amount is a discrepancy. A grant from before migration 0012 was applied is historical and keeps its amount.
@@ -2397,7 +2398,7 @@ One command clears one discrepancy; every other open one still stops. Do not res
 - **Without `--reconcile 1`** the harness checks nothing.
 - **Start:** its duration grows with the whole ledger and was not measured. The Authority holds its lease and waits meanwhile.
 - **A transient failure in a full check** keeps new rounds closed until a new one, from the first transaction, is complete, which on a large ledger can take long. A single failed read of the records is enough for a playing harness to drain and exit 9.
-- **Memory** grows with the number of accounts (§39.11, S-2).
+- **Memory** no longer grows with the number of accounts (§39.11, S-2); measured on PostgreSQL up to 40,000 accounts.
 - **The clock** is the database's: a jump forward deceives the store and the check alike.
 - **A second settlement** of a bet that was settled in an earlier part is reported as `stake-missing`.
 
@@ -2664,7 +2665,7 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 
 ### 39.11 Scalability (nothing was measured)
 
-**State after Stage D:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **deferred** to a stage of its own. S-4 is **not approved**. The table keeps the original analysis.
+**State:** S-1 and the in-memory part of S-3 are **implemented**. S-2 is **implemented locally, uncommitted, on top of `d54d697`; focused Windows PostgreSQL 16.16 tests passed** (Stage B, 2026-12-30; see below). The full regression was not run. S-4 is **not approved**. The table keeps the original analysis.
 
 | Problem                                                                                                                                | Proposed correction                                                                                                                                                                                                                                                                                                                                                                                                                                    | Needs                                  |
 | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
@@ -2674,6 +2675,75 @@ Three starts of the verifier on one damaged ledger gave three records with the s
 | **S-4. The start takes as long as a full check** (Correction A)                                                                        | First S-2, whose passes can be divided among connections. Then, only with Correction B: completed segments stored in the verifier's own protected table, so that an interrupted full check continues, and a full check that a standby's verifier makes **before** the takeover, followed by the catch-up in the new epoch                                                                                                                              | Correction B **and** an owner decision |
 
 - **Why S-4 was refused:** both ideas change "a fresh full check after every restart and takeover". A resumed or earlier full check does not see a row that was changed after its segment was verified. Every start verifies everything.
-- **What still grows with the ledger:** the duration of a full check, and so of every start; the SQL sum over all accounts, every 60 seconds; the comparison of every account at the end of a full check, in one snapshot of at most 30 seconds. If that part does not fit, the check is incomplete and no round opens.
-- **What still grows with the number of accounts:** memory, about twice during a full check (S-2).
-- **Order:** S-2 with a differential test against today's rules, then measurement, then the decision whether the SQL sum can be replaced.
+- **What still grows with the ledger:** the duration of a full check, and so of every start; the SQL sum over all accounts, every 60 seconds. Since S-2 no single snapshot has to hold every account any more.
+- **Order:** S-2 is measured (below); next is the decision whether the SQL sum can be replaced.
+
+#### S-2: a full check in two passes
+
+1. **By transaction,** in `seq` order: keys, digests, postings, order, hash chain, open stakes, system balances and the totals per currency. It keeps no player's balance.
+2. **By account,** ordered by player, currency and id: each account's own entries in order, starting from zero. It checks the range of the balance after every entry, every replenishment (initial grant, open bet, balance, 24 hours to the microsecond, amount), and the stored balance and seq. It also reads the player's transactions, because a loss has no player entry but ends a bet. A long history is split across parts.
+3. **Catch-up:** incremental parts up to the position the background incremental checks have reached. Only then is the result recorded, because a recorded position may not go back.
+
+**Why both passes see the same rows.** Every writer below the horizon has ended before the first pass starts, so nothing is added there later. Each pass also adds up a keyed hash (HMAC-SHA256, random key for each run) of every transaction and every player entry, and counts them. The sums, the counts and the totals per currency must be equal. Transactions after the horizon are taken out of a stored balance within the same snapshot.
+
+**Opening balances (S2-D1).** An incremental part sums each concerned account's own entries up to its position. The stored balance is only ever compared.
+
+**What the outcomes mean (S2-D2).**
+
+| Outcome                                                 | On record                                                           | New rounds                                           |
+| ------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------- |
+| A rule is broken, in either pass                        | `discrepancy`                                                       | stopped until cleared (§39.6)                        |
+| The passes read different rows                          | `discrepancy`, `pass-disagreement`                                  | stopped until cleared (§39.6)                        |
+| The history is another one than the first pass had read | `discrepancy`, `history-chain-mismatch` or `cursor-ledger-mismatch` | stopped for good (D-3)                               |
+| Lost connection, timeout, unsettled writer              | `incomplete`                                                        | stopped at once; a complete full check restores them |
+| Too many open stakes                                    | `incomplete`, `open-stake-limit`                                    | stopped at once; a complete full check restores them |
+
+**A disagreement survives a restart (Stage B).** In Stage A it was only `incomplete`. A restarted verifier did not know what the first pass had read, and its first clean check opened admission again. It is now a discrepancy of its own, so only the owner's clearance ends it. This is stricter than S2-D2, which let a new successful check end it. Below the horizon no ordinary event changes a row, so a disagreement is never an operational failure; those stay `incomplete`.
+
+**Rewritten history is not hidden behind its consequence (Stage B).** While the monitor holds a history that a first pass read and no full check has confirmed, every finding that could be cleared is followed by one more reading:
+
+1. A run for it begins; if an interrupted full check has an open one, that is used.
+2. The finding is recorded, which stops new rounds.
+3. The history is read again up to that position, without any rule. If it differs, that run records `history-chain-mismatch`, which can never be cleared. If not, it ends as `incomplete`, `history-unchanged`.
+
+If the process dies before step 3 is done, the finding stays on record, but whether the history was rewritten is then unknown.
+
+**Limits**
+
+| Limit                                                | Value                   |
+| ---------------------------------------------------- | ----------------------- |
+| Transactions, or accounts, in a part                 | 20,000                  |
+| Rows in a page                                       | 500                     |
+| Time for a part                                      | 30 s; 5 s per statement |
+| Open stakes handed from one part to the next (S2-D3) | 16,384, provisional     |
+
+16,384 is four completely full rounds (4 × `MAX_BETS_PER_ROUND`). Only one round is open at a time, so more open stakes mean that settlement has stopped. No stake is dropped or left out. An option can lower the limit, never raise it.
+
+**Memory.** Between two parts a full check keeps the open stakes, one entry per currency, and at most one unfinished account. Within a part it holds that part's rows, and up to 20,000 more open stakes. Neither depends on the number of accounts.
+
+**Limitations**
+
+- Duration still grows with the ledger, and a full check now reads the history twice.
+- An opening sum reads the account's whole earlier history. If that takes longer than 5 seconds, the check is incomplete and new rounds stop.
+- **Open stakes in old history.** The limit applies at the end of every part. If more than 16,384 stakes were open exactly where a part ends (every 20,000 transactions, or at an earlier position on record), every full check stops there, although all of them were settled long ago. Repeating it changes nothing: no round opens until the code is changed. Proposal, not implemented: apply 16,384 only to the stakes still open at the end of the check, and a separate, higher memory limit on the way there.
+- What the first pass read is in the verifier's memory only. After a failure that is not a finding (a lost connection, for example) a restart forgets it, and only the newest consistent position on record remains as a condition.
+- A single wrong stored balance is now usually reported as `projection-total-mismatch` alone, because the first pass ends the check. Two that cancel out are found by the account pass.
+
+**Measured (Stage B, 2026-12-30).** Windows, PostgreSQL 16.16, a new verifier process for each size, default limits. Three transactions for each account, 1,500 stakes open. The fixtures were made by another process. The full check ends 1,500 transactions before the end; the incremental one reads those.
+
+| Accounts                             | Transactions | Peak RSS | Peak JS heap | Full check | Incremental, 1,500 / 0 new |
+| ------------------------------------ | ------------ | -------- | ------------ | ---------- | -------------------------- |
+| 5,000                                | 15,000       | 211 MB   | 97 MB        | 6.8 s      | 0.31 s / 0.07 s            |
+| 10,000                               | 30,000       | 257 MB   | 134 MB       | 14.2 s     | 0.33 s / 0.09 s            |
+| 20,000                               | 67,884       | 259 MB   | 135 MB       | 33.7 s     | 0.31 s / 0.08 s            |
+| 40,000                               | 127,884      | 263 MB   | 136 MB       | 61.1 s     | 0.33 s / 0.09 s            |
+| 40,000, heap limited to 128 MB       | 127,884      | 250 MB   | 115 MB       | 63.0 s     | 0.40 s / 0.11 s            |
+| 10,004, while 4 writers were at work | growing      | 259 MB   | 135 MB       | 16.2 s     | 0.35 s / 0.11 s            |
+
+Every result was consistent. The first size is smaller than one part (20,000 transactions); from the second on memory stays level. This shows a bound in the measured range, not constant memory for any ledger. The longest part took 6.1 s of its 30 s, the slowest statement 84 ms of its 5 s.
+
+**Query plans.** Reading by account and by transaction uses the indexes. These read a whole table each time: the sums over all accounts (34 ms at 40,000 accounts) and the search for unknown players (32 ms, once for each part). Both grow with the number of accounts. For small tables PostgreSQL may prefer a scan elsewhere too. The opening sum of one account with 1,000,000 entries took about 0.5 s, all in memory; from a cold disk it was not measured.
+
+**Tests on PostgreSQL (Stage B).** `pg-verifier.test.ts`: 29 cases. Among them: the same findings, counts and samples as the unchanged `LedgerReconciler` on the same database, valid and with 12 kinds of damage; a connection lost during the account pass; 16,383, 16,384 and 16,385 open stakes; and a disagreement followed by a restart.
+
+**Tests (Stage A, no database).** 400 generated ledgers, valid and damaged, are compared with the unchanged `reconcileDataset()` (`test/ledger/verification-differential.test.ts`). Further cases cover parts and pages of many sizes, writers during the account pass, changed rows and the open-stake limit.

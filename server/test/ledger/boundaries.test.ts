@@ -16,8 +16,10 @@ import {
 } from "../../src/ledger/money";
 import { validatePosting, winEntries } from "../../src/ledger/posting";
 import { reconcile } from "../../src/ledger/reconcile";
+import { MAX_OPEN_STAKES } from "../../src/ledger/verification";
 import { EXPECTED_MIGRATIONS } from "../../src/persistence/ledger-reconciler";
 import { readMigrations } from "../../src/persistence/migrate";
+import { MAX_BETS_PER_ROUND } from "../../src/scheduler/bet-book";
 import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-wallet";
 import { MemoryLedgerStore } from "../helpers/memory-ledger-store";
 
@@ -94,6 +96,7 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
 
   it("holds exactly the allow-listed modules", () => {
     expect(ledgerFiles.map((f) => relative(LEDGER_DIR, f)).sort()).toEqual([
+      "account-verification.ts",
       "economy.ts",
       "keys.ts",
       "money.ts",
@@ -258,9 +261,12 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     expect(importers(LEDGER_VERIFIER)).toEqual([RECONCILIATION_MONITOR]);
     expect(importers(RECONCILIATION_MONITOR)).toEqual([]);
     // The pure rules are used only by them (and tests).
-    const users = [...READERS, RECONCILIATION_MONITOR];
     const pure = join(LEDGER_DIR, "verification.ts");
-    expect(importers(join(LEDGER_DIR, "reconciliation.ts"))).toEqual([pure, ...users].sort());
+    const byAccount = join(LEDGER_DIR, "account-verification.ts");
+    expect(importers(join(LEDGER_DIR, "reconciliation.ts"))).toEqual(
+      [pure, byAccount, ...READERS].sort(),
+    );
+    expect(importers(byAccount)).toEqual([pure, LEDGER_VERIFIER, RECONCILIATION_MONITOR].sort());
     expect(importers(pure)).toEqual([LEDGER_VERIFIER, RECONCILIATION_MONITOR].sort());
   });
 
@@ -315,6 +321,10 @@ describe("architecture isolation (P8-9a is not a live wallet)", () => {
     for (const code of [harness, verifier, recovery]) {
       expect(code).toMatch(/forbiddenCredentials\(\s*process\.env/);
     }
+  });
+
+  it("S-2: the limit on open stakes is four completely full rounds of the bet book", () => {
+    expect(MAX_OPEN_STAKES).toBe(4 * MAX_BETS_PER_ROUND);
   });
 
   it("P8-9c-1: the reader's schema gate is exactly the migration inventory", () => {

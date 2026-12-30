@@ -7,10 +7,20 @@ import { AQC } from "../../src/ledger/economy";
 import { withWrites } from "../../src/ledger/reconcile";
 import { accountKey } from "../../src/ledger/types";
 import {
+  startAccounts,
+  verifyAccounts,
+  type AccountPass,
+  type AccountSlice,
+} from "../../src/ledger/account-verification";
+import {
   compareHistory,
   EMPTY_STATE,
   fingerprintOf,
+  HISTORY_START,
   type HistorySummary,
+  MAX_OPEN_STAKES,
+  sameHistoryAt,
+  startFullCheck,
   summaryOf,
   type VerificationState,
 } from "../../src/ledger/verification";
@@ -129,8 +139,16 @@ class FakeLedger {
     return this;
   }
 
+  private sums(ids: unknown, within: (seq: bigint) => boolean): Row[] {
+    return (ids as string[]).flatMap((x) => {
+      const own = this.entries.filter((e) => e.account_id === x && within(big(e.tx_seq)));
+      const amount = own.reduce((n, e) => n + big(e.amount_minor), 0n);
+      return own.length === 0 ? [] : [{ id: x, amount: `${amount}`, last_seq: own.at(-1)!.tx_seq }];
+    });
+  }
+
   private answer(sql: string, v: unknown[]): Row[] {
-    const [, settings, verify, role, schema, , currencies, accounts, , , rounds, lease] =
+    const [, settings, verify, role, schema, , currencies, , , , rounds, lease] =
       RECONCILER_STATEMENTS;
     const list = (x: unknown) => new Set(x as string[]);
     const upTo = (t: Row, max: unknown) => big(t.seq) <= big(max);
@@ -173,10 +191,6 @@ class FakeLedger {
         }));
       case currencies:
         return this.currencies;
-      case accounts:
-        return this.accounts
-          .filter((a) => v[0] === null || big(a.id) > big(v[0]))
-          .slice(0, v[1] as number);
       case rounds:
         return (v[0] as string[]).map((round_number) => ({ round_number, authority_epoch: "1" }));
       case lease:
@@ -226,20 +240,54 @@ class FakeLedger {
         }
         return [...latest.values()];
       }
-      case SQL.tail: {
-        const sums = new Map<string, Row>();
+      case SQL.openings:
+        return this.sums(v[0], (seq) => seq <= big(v[1]));
+      case SQL.tails:
+        return this.sums(v[0], (seq) => seq > big(v[1]));
+      case SQL.tailTotals: {
+        const totals = new Map<string, bigint>();
         for (const e of this.entries) {
           const a = this.accounts.find((x) => x.id === e.account_id)!;
           if (big(e.tx_seq) <= big(v[0]) || a.owner_kind !== "player") continue;
-          const old = sums.get(`${a.id}`);
-          sums.set(`${a.id}`, {
-            player_id: a.player_id,
-            currency: a.currency,
-            delta: `${big(old?.delta ?? "0") + big(e.amount_minor)}`,
-            last_seq: e.tx_seq,
-          });
+          const c = a.currency as string;
+          totals.set(c, (totals.get(c) ?? 0n) + big(e.amount_minor));
         }
-        return [...sums.values()];
+        return [...totals].map(([currency, total]) => ({ currency, total: `${total}` }));
+      }
+      case SQL.accountPage: {
+        const order = (a: Row, b: Row) =>
+          `${a.player_id}:${a.currency}` === `${b.player_id}:${b.currency}`
+            ? Number(big(a.id) - big(b.id))
+            : `${a.player_id}:${a.currency}` < `${b.player_id}:${b.currency}`
+              ? -1
+              : 1;
+        const last = { player_id: v[0], currency: v[1], id: v[2] };
+        return this.accounts
+          .filter((a) => a.owner_kind === "player" && (v[0] === null || order(a, last) > 0))
+          .sort(order)
+          .slice(0, v[3] as number);
+      }
+      case SQL.transactionsByAccount: {
+        const [players, codes, afters] = v as string[][];
+        return players!
+          .flatMap((p, i) =>
+            this.transactions
+              .filter((t) => t.player_id === p && t.currency === codes![i])
+              .filter((t) => big(t.seq) > big(afters![i]) && upTo(t, v[3]))
+              .map((t) => ({ n: `${i + 1}`, place: t.seq, ...t })),
+          )
+          .slice(0, v[4] as number);
+      }
+      case SQL.entriesByAccount: {
+        const [ids, afters, untils] = v as string[][];
+        return ids!
+          .flatMap((x, i) =>
+            this.entries
+              .filter((e) => e.account_id === x)
+              .filter((e) => big(e.tx_seq) > big(afters![i]) && big(e.tx_seq) <= big(untils![i]))
+              .map((e) => ({ n: `${i + 1}`, place: e.tx_seq, ...e })),
+          )
+          .slice(0, v[3] as number);
       }
       case SQL.totals: {
         const totals = new Map<string, bigint>();
@@ -306,25 +354,58 @@ async function activity(): Promise<MemoryLedgerStore> {
 }
 const LAST = 12n;
 
-/** Every part up to the horizon; the state, or the codes found. */
-async function verify(
+interface Outcome {
+  state: VerificationState | null;
+  codes: string[];
+  /** Parts by transaction. */
+  parts: number;
+}
+/** Every part from `from` to `through`. */
+async function parts(
   v: LedgerVerifier,
-  from: VerificationState = EMPTY_STATE,
-  compare: "touched" | "all" = "all",
+  from: VerificationState,
+  through: bigint,
   since = SINCE,
-): Promise<{ state: VerificationState | null; codes: string[]; parts: number }> {
-  const h = await v.horizon();
-  if (h.status !== "ok") throw new Error(h.reason);
+): Promise<Outcome> {
   let state = from;
-  for (let parts = 1; ; parts += 1) {
-    const r = await v.part(state, h.horizon, compare, since);
+  for (let n = 1; ; n += 1) {
+    const r = await v.part(state, through, from.pending === null ? "touched" : "totals", since);
     if (r.status === "discrepancies") {
-      return { state: null, codes: r.discrepancies.map((d) => d.code), parts };
+      return { state: null, codes: r.discrepancies.map((d) => d.code), parts: n };
     }
     if (r.status !== "consistent") throw new Error(`${r.status} ${r.reason} ${r.sqlState}`);
     state = r.state!;
-    if (state.position === h.horizon) return { state, codes: [], parts };
+    if (state.position === through) return { state, codes: [], parts: n };
   }
+}
+/** The whole account pass; `between` runs after every part of it that is not the last. */
+async function accounts(v: LedgerVerifier, state: VerificationState, between = () => {}) {
+  let pass: AccountPass | null = null;
+  for (let n = 1; ; n += 1) {
+    const r = await v.accounts(state, pass);
+    const codes = r.discrepancies.map((d) => d.code);
+    if (r.pass === null) return { state: r.state, codes, reason: r.reason, parts: n };
+    pass = r.pass;
+    between();
+  }
+}
+/** Both passes of a full check up to `through`. */
+async function full(v: LedgerVerifier, through: bigint, since = SINCE): Promise<Outcome> {
+  const first = await parts(v, startFullCheck(), through, since);
+  if (first.state === null) return first;
+  const { state, codes, reason } = await accounts(v, first.state);
+  if (reason !== null) throw new Error(reason);
+  return { state, codes, parts: first.parts };
+}
+/** Up to the horizon: a full check, or an incremental one from `from`. */
+async function verify(
+  v: LedgerVerifier,
+  from: VerificationState | null = null,
+  since = SINCE,
+): Promise<Outcome> {
+  const h = await v.horizon();
+  if (h.status !== "ok") throw new Error(h.reason);
+  return from === null ? full(v, h.horizon, since) : parts(v, from, h.horizon, since);
 }
 const only = (n: number) => ({ limits: { maxTransactions: n } });
 
@@ -334,7 +415,9 @@ describe("the ledger in parts", () => {
     expect(whole).toMatchObject({ codes: [], parts: 1 });
     expect(whole.state).toMatchObject({ position: LAST, transactions: LAST });
     const aqc = whole.state!.carries.get(AQC)!;
-    expect(aqc.balances.get(`player:${player(1)}:AQC`)).toBe(50_000n);
+    expect(aqc.playersTotal).toBe(50_000n + 99_600n);
+    expect([...aqc.balances.keys()].sort()).toEqual(["escrow:AQC", "house:AQC", "issuance:AQC"]);
+    expect(aqc.lastSeq.size).toBe(0);
     expect([...aqc.openBets.keys()]).toEqual([bet(2)]);
     for (const size of [1, 2, 3, 5]) {
       const parts = await verify(new FakeLedger(await activity()).verifier(only(size)));
@@ -347,7 +430,7 @@ describe("the ledger in parts", () => {
   it("an empty ledger is a state at 0, and a later part continues from it", async () => {
     const empty = await verify(new FakeLedger(new MemoryLedgerStore()).verifier());
     expect(empty.state).toMatchObject({ position: 0n, chain: EMPTY_STATE.chain });
-    const next = await verify(new FakeLedger(await activity()).verifier(), empty.state!, "touched");
+    const next = await verify(new FakeLedger(await activity()).verifier(), empty.state!);
     expect(next.state!.position).toBe(LAST);
   });
 
@@ -363,7 +446,7 @@ describe("the ledger in parts", () => {
     expect(r.state).toMatchObject({ position: BigInt(n), transactions: BigInt(n) });
   }, 60_000);
 
-  it("a changed row anywhere is found, also when only touched accounts are compared", async () => {
+  it("a changed row anywhere is found, by a full check and by an incremental one", async () => {
     const cases: [string, (l: FakeLedger) => void, string][] = [
       ["amount", (l) => (l.tx(`stake:${bet(2)}`).amount_minor = "401"), "digest-mismatch"],
       ["entry", (l) => (l.entries.at(-1)!.amount_minor = "50001"), "posting-invalid"],
@@ -377,42 +460,46 @@ describe("the ledger in parts", () => {
       ],
     ];
     for (const [what, change, code] of cases) {
-      for (const compare of ["all", "touched"] as const) {
+      for (const from of [null, EMPTY_STATE]) {
         const ledger = new FakeLedger(await activity());
         change(ledger);
-        const r = await verify(ledger.verifier(), EMPTY_STATE, compare);
+        // Else the sum of all balances, which the first pass compares, ends the full check.
+        if (from === null && what === "balance") {
+          ledger.account(player(1)).balance_minor = `${50_000 + 99_599}`;
+        }
+        const r = await verify(ledger.verifier(), from);
         expect(r.state, what).toBeNull();
         if (what !== "missing account") expect(r.codes, what).toContain(code);
       }
     }
   });
 
-  it("a last part that is exactly full compares the stored balances too", async () => {
+  it("a last part that is exactly full compares the sum of the stored balances too", async () => {
     const ledger = new FakeLedger(await activity());
     ledger.account(player(2)).balance_minor = "1";
     for (const size of [4, 6, 12]) {
-      expect((await verify(ledger.verifier(only(size)))).codes, `${size}`).toContain(
-        "player-balance-mismatch",
-      );
+      expect((await verify(ledger.verifier(only(size)))).codes, `${size}`).toEqual([
+        "projection-total-mismatch",
+      ]);
+      expect((await verify(ledger.verifier(only(size)), EMPTY_STATE)).codes).not.toEqual([]);
     }
   });
 
-  it("an untouched account whose stored balance changed: the sum finds it at once, the full check names it", async () => {
+  it("an untouched account whose stored balance changed: the sum finds it at once; two that cancel out: the account pass", async () => {
     const ledger = new FakeLedger(await activity());
     const { state } = await verify(ledger.verifier());
     ledger.account(player(2)).balance_minor = "99601";
-    expect((await verify(ledger.verifier(), state!, "touched")).codes).toEqual([
-      "projection-total-mismatch",
-    ]);
-    expect((await verify(ledger.verifier())).codes).toEqual([
-      "player-balance-mismatch",
-      "projection-total-mismatch",
-    ]);
+    for (const from of [state, null]) {
+      expect((await verify(ledger.verifier(), from)).codes).toEqual(["projection-total-mismatch"]);
+    }
+    ledger.account(player(1)).balance_minor = "49999";
+    expect((await verify(ledger.verifier(), state)).codes).toEqual([]); // nobody used them since
+    expect((await verify(ledger.verifier())).codes).toEqual(["player-balance-mismatch"]);
   });
 
   it("a key used before the part, and a second settlement of an earlier bet, are found", async () => {
     const ledger = new FakeLedger(await activity());
-    const first = await ledger.verifier(only(5)).part(EMPTY_STATE, 5n, "none", SINCE);
+    const first = await ledger.verifier(only(5)).part(startFullCheck(), 5n, "none", SINCE);
     ledger.transactions[5] = { ...ledger.tx(`loss:${bet(1)}`), seq: "6" };
     ledger.entries = [
       ...ledger.entries.filter((e) => e.tx_seq !== "6"),
@@ -427,56 +514,70 @@ describe("the ledger in parts", () => {
   it("transactions after the horizon are taken out of the stored balances", async () => {
     const ledger = new FakeLedger(await activity());
     for (const through of [2n, 5n, 7n, 11n]) {
-      const r = await ledger.verifier().part(EMPTY_STATE, through, "all", SINCE);
-      expect([through, r.status, r.discrepancies]).toEqual([through, "consistent", []]);
+      for (const size of [1, 3, 12]) {
+        const v = ledger.verifier(only(size));
+        const checks = [await full(v, through), await parts(v, EMPTY_STATE, through)];
+        expect([through, size, checks.map((r) => r.codes)]).toEqual([through, size, [[], []]]);
+      }
     }
   });
 });
 
 describe("running totals", () => {
-  const recomputed = (s: VerificationState) =>
-    [...s.carries].map(([currency, c]) => {
-      let total = 0n;
-      for (const [key, balance] of c.balances) if (key.startsWith("player:")) total += balance;
-      return [currency, total];
-    });
   const running = (s: VerificationState) => [...s.carries].map(([c, x]) => [c, x.playersTotal]);
 
-  it("equal the derived and the stored balances after every transaction, in parts of any size", async () => {
+  it("equal the sums of the entries after every transaction and the stored balances, in parts of any size", async () => {
     const ledger = new FakeLedger(await activity());
-    for (const size of [1, 2, 5, 12]) {
-      let state = EMPTY_STATE;
-      while (state.position < LAST) {
-        state = (await ledger.verifier(only(size)).part(state, LAST, "none", SINCE)).state!;
-        expect(running(state)).toEqual(recomputed(state));
+    const players = new Map(
+      ledger.accounts.filter((a) => a.owner_kind === "player").map((a) => [a.id, a.currency]),
+    );
+    const upTo = (position: bigint, currency: string) =>
+      ledger.entries
+        .filter((e) => big(e.tx_seq) <= position && players.get(e.account_id) === currency)
+        .reduce((n, e) => n + big(e.amount_minor), 0n);
+    for (const start of [startFullCheck(), EMPTY_STATE]) {
+      const compare = start.pending === null ? "touched" : "none";
+      for (const size of [1, 2, 5, 12]) {
+        let state = start;
+        while (state.position < LAST) {
+          state = (await ledger.verifier(only(size)).part(state, LAST, compare, SINCE)).state!;
+          expect(running(state)).toEqual(
+            [...state.carries.keys()].map((c) => [c, upTo(state.position, c)]),
+          );
+        }
+        const stored = [...state.carries.keys()].map((currency) => [
+          currency,
+          ledger.accounts
+            .filter((a) => a.owner_kind === "player" && a.currency === currency)
+            .reduce((n, a) => n + big(a.balance_minor), 0n),
+        ]);
+        expect(running(state)).toEqual(stored);
       }
-      const stored = [...state.carries.keys()].map((currency) => [
-        currency,
-        ledger.accounts
-          .filter((a) => a.owner_kind === "player" && a.currency === currency)
-          .reduce((n, a) => n + big(a.balance_minor), 0n),
-      ]);
-      expect(running(state)).toEqual(stored);
     }
   });
 
   it("a wrong one is found by both kinds of check, also if the stored sum was changed to match", async () => {
     const ledger = new FakeLedger(await activity());
-    const { state } = await verify(ledger.verifier());
-    const wrong = (compare: "touched" | "all", total = 0n) => {
-      const aqc = state!.carries.get(AQC)!;
-      const carries = new Map(state!.carries).set(AQC, {
+    const wrong = (state: VerificationState): VerificationState => {
+      const aqc = state.carries.get(AQC)!;
+      const carries = new Map(state.carries).set(AQC, {
         ...aqc,
         playersTotal: aqc.playersTotal + 1n,
       });
-      ledger.account(player(2)).balance_minor = `${99_600n + total}`;
-      return verify(ledger.verifier(), { ...state!, carries }, compare);
+      return { ...state, carries };
     };
-    expect((await wrong("touched")).codes).toEqual(["projection-total-mismatch"]);
-    expect((await wrong("all")).codes).toEqual(["projection-total-mismatch"]);
-    expect((await wrong("all", 1n)).codes).toEqual([
-      "player-balance-mismatch",
+    const { state } = await verify(ledger.verifier());
+    expect((await verify(ledger.verifier(), wrong(state!))).codes).toEqual([
       "projection-total-mismatch",
+    ]);
+    const first = (await parts(ledger.verifier(), startFullCheck(), LAST)).state!;
+    expect((await accounts(ledger.verifier(), wrong(first))).codes).toEqual([
+      "projection-total-mismatch",
+    ]);
+    ledger.account(player(2)).balance_minor = "99601";
+    expect((await parts(ledger.verifier(), wrong(first), LAST)).codes).toEqual([]);
+    expect((await accounts(ledger.verifier(), wrong(first))).codes).toEqual([
+      "player-balance-mismatch",
     ]);
   });
 
@@ -518,6 +619,9 @@ function indexed(ledger: FakeLedger): FakeLedger {
   const slow = answers.answer.bind(ledger);
   const accountRows = new Map(ledger.accounts.map((a) => [a.id, a]));
   const players = new Map(ledger.accounts.map((a) => [a.player_id, a]));
+  const inOrder = ledger.accounts.filter((a) => a.owner_kind === "player");
+  const granted = new Map<unknown, Row>(ledger.transactions.map((t) => [t.player_id, t]));
+  const credited = new Map<unknown, Row>(ledger.entries.map((e) => [e.account_id, e]));
   const pick = (from: Map<unknown, Row>, ids: unknown) =>
     (ids as string[]).flatMap((x) => (from.has(x) ? [from.get(x)!] : []));
   answers.answer = (sql, v) => {
@@ -543,16 +647,265 @@ function indexed(ledger: FakeLedger): FakeLedger {
     }
     if (sql === SQL.accountsById) return pick(accountRows, v[0]);
     if (sql === SQL.accountsByPlayer) return pick(players, v[0]);
-    if (sql === SQL.tail && Number(v[0]) >= ledger.transactions.length) return [];
-    if (sql === SQL.earlierKeys) return [];
-    if (sql === RECONCILER_STATEMENTS[7]) {
-      const from = v[0] === null ? 0 : Number(v[0]); // ids are 1, 2, 3, …
-      return ledger.accounts.slice(from, from + (v[1] as number));
+    if (sql === SQL.tails || sql === SQL.tailTotals || sql === SQL.earlierKeys) return [];
+    // One grant for each player: their order is the order of the accounts and of the seqs.
+    if (sql === SQL.accountPage) {
+      const last = v[0] === null ? undefined : players.get(v[0]);
+      const from = last ? inOrder.indexOf(last) + (big(v[2]) < big(last.id) ? 0 : 1) : 0;
+      return inOrder.slice(from, from + (v[3] as number));
+    }
+    if (sql === SQL.transactionsByAccount) {
+      return (v[0] as string[])
+        .map((p, i): Row => ({ n: `${i + 1}`, place: granted.get(p)!.seq, ...granted.get(p)! }))
+        .filter((t) => big(t.seq) > big((v[2] as string[])[Number(t.n) - 1]))
+        .slice(0, v[4] as number);
+    }
+    if (sql === SQL.entriesByAccount) {
+      return (v[0] as string[])
+        .map((a, i): Row => ({
+          n: `${i + 1}`,
+          place: credited.get(a)!.tx_seq,
+          ...credited.get(a)!,
+        }))
+        .filter((e) => big(e.tx_seq) > big((v[1] as string[])[Number(e.n) - 1]))
+        .slice(0, v[3] as number);
     }
     return slow(sql, v);
   };
   return ledger;
 }
+
+describe("the account pass", () => {
+  const afterFirst = async (ledger: FakeLedger, options: VerifierOptions = {}) =>
+    (await parts(ledger.verifier(options), startFullCheck(), LAST)).state!;
+
+  it("in snapshots and pages of any size, also when an account's history is split, gives the verified state", async () => {
+    const whole = (await verify(new FakeLedger(await activity()).verifier())).state!;
+    const counts = new Set<number>();
+    for (const maxTransactions of [1, 2, 3, 4, 5, 7, 12, 13]) {
+      for (const pageSize of [1, 2, 3, 500]) {
+        const ledger = new FakeLedger(await activity());
+        const v = ledger.verifier({ limits: { maxTransactions, pageSize } });
+        const state = await afterFirst(ledger, { limits: { maxTransactions, pageSize } });
+        expect(state.pending).not.toBeNull();
+        const r = await accounts(v, state);
+        expect([maxTransactions, pageSize, r.codes, r.reason]).toEqual([
+          ...[maxTransactions, pageSize],
+          ...[[], null],
+        ]);
+        expect(r.state!.pending).toBeNull();
+        expect(sameHistory(r.state!, whole)).toBe(true);
+        counts.add(r.parts);
+      }
+    }
+    expect(counts.size).toBeGreaterThan(4);
+  });
+
+  it("what is written meanwhile changes nothing: new transactions, new accounts before and after the place it is at", async () => {
+    const ledger = new FakeLedger(await activity());
+    const state = await afterFirst(ledger);
+    let n = 0;
+    const between = () => {
+      n += 1;
+      const seq = `${LAST + BigInt(n)}`;
+      const target =
+        n % 2 === 0
+          ? ledger.account(player(1))
+          : {
+              ...{ id: `${100 + n}`, owner_kind: "player", currency: AQC },
+              ...{ balance_minor: "0", ledger_seq: "0" },
+              // Before every other account, between them, and after them.
+              player_id: [id("0", n), player(1).replace(/1$/, "10"), id("f", n)][n % 3]!,
+            };
+      if (!ledger.accounts.includes(target)) ledger.accounts.push(target);
+      ledger.transactions.push({ ...ledger.transactions[0], seq, player_id: target.player_id });
+      const leg = { tx_seq: seq, leg: "2", account_id: target.id, currency: AQC };
+      ledger.entries.push({ ...leg, amount_minor: "5" });
+      target.balance_minor = `${big(target.balance_minor) + 5n}`;
+      target.ledger_seq = seq;
+    };
+    const r = await accounts(ledger.verifier(only(1)), state, between);
+    expect([r.codes, r.reason, n > 8]).toEqual([[], null, true]);
+    expect(r.state!.position).toBe(LAST);
+  });
+
+  it("a row that differs from what the first pass read, or is missing or new: no result, and no finding", async () => {
+    const cases: [string, (l: FakeLedger) => void][] = [
+      ["creation time", (l) => (l.tx(`stake:${bet(1)}`).created_us = "5")],
+      ["digest", (l) => (l.tx(`stake:${bet(1)}`).digest = "0".repeat(64))],
+      ["round", (l) => (l.tx(`stake:${bet(1)}`).round_number = "2")],
+      ["leg number", (l) => (l.entries.find((e) => e.tx_seq === "4")!.leg = "3")],
+      // Without a player entry: only the transactions by player show it.
+      ["a loss is gone", (l) => void l.transactions.splice(13, 1)],
+      ["a loss of another player", (l) => (l.transactions[13]!.player_id = player(3))],
+      ["the account is gone", (l) => (l.accounts = l.accounts.filter((a) => a.currency === AQC))],
+      [
+        "an entry without a transaction of the player",
+        (l) => void l.entries.splice(8, 0, { ...l.entries[2]!, tx_seq: "5", account_id: "8" }),
+      ],
+      [
+        "a malformed key",
+        (l) => (l.tx(`grant:${player(1)}:replenish:${request(1)}`).key = "grant:x"),
+      ],
+    ];
+    for (const [what, change] of cases) {
+      for (const size of [1, 4, 20]) {
+        const store = await activity();
+        const w = new AquaCoinWallet(store);
+        ok(await w.reserveStake({ ...own(2), betId: bet(5), stakeMinor: 1n, roundNumber: 1n })); // 13
+        ok(await w.settleLoss({ ...own(2), betId: bet(5) })); // 14
+        const ledger = new FakeLedger(store);
+        const state = (await parts(ledger.verifier(), startFullCheck(), 14n)).state!;
+        change(ledger);
+        const r = await accounts(ledger.verifier(only(size)), state);
+        expect([what, size, r.reason, r.codes, r.state]).toEqual([
+          ...[what, size, "pass-disagreement"],
+          ...[[], null],
+        ]);
+      }
+    }
+  });
+
+  it("an entry that is not the player's own is no finding, even if the stored balance was changed to match", async () => {
+    // Left out silently, it would show as a wrong stored balance: a consequence instead of the cause.
+    const ledger = new FakeLedger(await activity());
+    const state = await afterFirst(ledger);
+    const target = ledger.account(player(1));
+    const foreign = ledger.transactions.find((t) => t.player_id !== player(1))!;
+    ledger.entries.push({
+      ...{ tx_seq: foreign.seq, leg: "3", account_id: target.id },
+      ...{ currency: target.currency, amount_minor: "5" },
+    });
+    ledger.entries.sort((a, b) => Number(big(a.tx_seq) - big(b.tx_seq)));
+    target.balance_minor = `${big(target.balance_minor) + 5n}`;
+    const r = await accounts(ledger.verifier(), state);
+    expect([r.reason, r.codes, r.state]).toEqual(["pass-disagreement", [], null]);
+  });
+
+  it("the history read again, in parts of any size, is the one of the first pass exactly if no row changed", async () => {
+    const changes: ((l: FakeLedger) => void)[] = [
+      (l) => (l.tx(`stake:${bet(1)}`).created_us = "5"),
+      (l) => (l.entries.find((e) => e.tx_seq === "4")!.leg = "3"),
+      (l) => (l.entries.find((e) => e.tx_seq === "4")!.leg = null),
+      (l) => void l.entries.splice(3, 1),
+      (l) => void l.transactions.splice(-1, 1), // its entries stay, without a transaction
+      (l) => void l.transactions.splice(4, 1),
+    ];
+    for (const size of [1, 3, 20]) {
+      const again = async (ledger: FakeLedger) => {
+        let read = HISTORY_START;
+        while (read.position !== LAST) {
+          const r = await ledger.verifier(only(size)).history(read, LAST);
+          if (r.status !== "ok") throw new Error(r.reason);
+          read = r.history;
+        }
+        return read;
+      };
+      const ledger = new FakeLedger(await activity());
+      const first = summaryOf(await afterFirst(ledger));
+      expect(sameHistoryAt(await again(ledger), first)).toBe(true);
+      for (const [n, change] of changes.entries()) {
+        const changed = new FakeLedger(await activity());
+        change(changed);
+        expect([size, n, sameHistoryAt(await again(changed), first)]).toEqual([size, n, false]);
+      }
+    }
+  });
+
+  it("a finding is told at once, before the passes are compared, even if a changed row caused it", async () => {
+    const ledger = new FakeLedger(await activity());
+    const state = await afterFirst(ledger);
+    ledger.transactions.splice(4, 1); // the loss of bet 1: the replenishment after it looks wrong
+    const r = await accounts(ledger.verifier(), state);
+    expect([r.codes, r.state]).toEqual([["replenishment-rule-violation"], null]);
+  });
+
+  it("two accounts of one player and currency follow each other, also across snapshots", async () => {
+    for (const size of [1, 20]) {
+      const ledger = new FakeLedger(await activity());
+      const state = await afterFirst(ledger);
+      ledger.accounts.push({ ...ledger.account(player(1)), id: "99" });
+      const r = await accounts(ledger.verifier(only(size)), state);
+      // Split, the second one's transactions are met first: more rows than the first pass read.
+      expect(r.state).toBeNull();
+      if (size === 20) expect(r.codes).toContain("player-account-duplicate");
+    }
+  });
+
+  it("belongs to its transaction pass: another key, position or kind of part is refused", async () => {
+    const ledger = new FakeLedger(await activity());
+    const v = ledger.verifier(only(1));
+    const [a, b] = [await afterFirst(ledger), await afterFirst(ledger)];
+    const pass = (await v.accounts(a, null)).pass!;
+    await expect(ledger.verifier().accounts(b, pass)).rejects.toThrow(RangeError);
+    const verified = (await accounts(v, a)).state!;
+    await expect(v.accounts(verified, null)).rejects.toThrow(RangeError);
+    await expect(v.part(verified, LAST, "totals", SINCE)).rejects.toThrow(RangeError);
+    await expect(v.part(a, LAST, "touched", SINCE)).rejects.toThrow(RangeError);
+  });
+
+  it("what is kept between two parts does not grow with the accounts", async () => {
+    const size = (value: unknown): number => {
+      if (value instanceof Map || value instanceof Set) return [...value].length;
+      if (value === null || typeof value !== "object" || value instanceof Uint8Array) return 0;
+      return Object.values(value).reduce((n: number, x) => n + size(x), 0);
+    };
+    const kept: number[][] = [];
+    for (const players of [20, 200]) {
+      const store = new MemoryLedgerStore();
+      const w = new AquaCoinWallet(store);
+      for (let i = 1; i <= players; i += 1) ok(await w.grantInitial(own(i)));
+      const v = new FakeLedger(store).verifier(only(7));
+      let most = 0;
+      const keep = (value: { carries?: VerificationState["carries"] }) => {
+        most = Math.max(most, size(value));
+        for (const c of value.carries?.values() ?? []) most = Math.max(most, size(c));
+      };
+      let state = startFullCheck();
+      while (state.position < BigInt(players)) {
+        state = (await v.part(state, BigInt(players), "none", SINCE)).state!;
+        keep(state);
+      }
+      for (let pass = (await v.accounts(state, null)).pass; pass !== null;) {
+        keep(pass as object);
+        pass = (await v.accounts(state, pass)).pass;
+      }
+      let incremental = EMPTY_STATE;
+      while (incremental.position < BigInt(players)) {
+        incremental = (await v.part(incremental, BigInt(players), "touched", SINCE)).state!;
+        keep(incremental);
+      }
+      kept.push([most]);
+    }
+    expect(kept[0]).toEqual(kept[1]);
+  });
+});
+
+describe("open stakes", () => {
+  it("above the limit there is no result, in either kind of part; at the limit there is", async () => {
+    const ledger = new FakeLedger(await activity()); // bet 2 stays open
+    for (const from of [startFullCheck(), EMPTY_STATE]) {
+      const compare = from.pending === null ? "touched" : "totals";
+      const r = await ledger.verifier({ maxOpenStakes: 0 }).part(from, LAST, compare, SINCE);
+      expect(r).toMatchObject({
+        ...{ status: "incomplete", reason: "open-stake-limit" },
+        ...{ state: null, discrepancies: [] },
+      });
+      const one = await ledger.verifier({ maxOpenStakes: 1 }).part(from, LAST, compare, SINCE);
+      expect(one.status).toBe("consistent");
+    }
+  });
+
+  it("a discrepancy is told even above the limit; the limit can be lowered, never raised", async () => {
+    const ledger = new FakeLedger(await activity());
+    ledger.tx(`stake:${bet(2)}`).digest = "0".repeat(64);
+    const v = ledger.verifier({ maxOpenStakes: 0 });
+    expect((await v.part(startFullCheck(), LAST, "none", SINCE)).status).toBe("discrepancies");
+    for (const maxOpenStakes of [MAX_OPEN_STAKES + 1, -1, 1.5, Number.NaN]) {
+      expect(() => ledger.verifier({ maxOpenStakes })).toThrow(RangeError);
+    }
+  });
+});
 
 describe("the 24 hours of a replenishment, to the microsecond", () => {
   const second = `grant:${player(1)}:replenish:${request(2)}`;
@@ -567,10 +920,37 @@ describe("the 24 hours of a replenishment, to the microsecond", () => {
       const want = found ? ["replenishment-rule-violation"] : [];
       expect((await verify(ledger.verifier())).codes).toEqual(want);
       // The first replenishment lies before the second part: its time is read again.
-      const before = await ledger.verifier().part(EMPTY_STATE, 11n, "all", SINCE);
-      expect((await verify(ledger.verifier(), before.state!, "touched")).codes).toEqual(want);
+      const before = await full(ledger.verifier(), 11n);
+      expect((await verify(ledger.verifier(), before.state!)).codes).toEqual(want);
+      // The same, one transaction at a time, by account and by transaction.
+      expect((await verify(ledger.verifier(only(1)))).codes).toEqual(want);
+      expect((await verify(ledger.verifier(only(1)), EMPTY_STATE)).codes).toEqual(want);
     });
   }
+});
+
+it("a replenishment without an initial grant before it: found; after one: allowed", async () => {
+  const ledger = new FakeLedger(await activity());
+  const account: Row = {
+    ...ledger.account(player(1)),
+    ...{ balance_minor: "50000", ledger_seq: "6" },
+  };
+  // Transactions 1 (grant), 4 and 5 (a lost bet) lead to balance 0 before the replenishment, 6.
+  const from = (seqs: string[]) => {
+    const slice = {
+      ...{ account, until: null, tail: null },
+      transactions: ledger.transactions.filter((t) => seqs.includes(t.seq as string)),
+      entries: ledger.entries.filter(
+        (e) => e.account_id === account.id && seqs.includes(e.tx_seq as string),
+      ),
+    };
+    const r = verifyAccounts(startAccounts(6n, new Uint8Array(32)), [
+      slice as unknown as AccountSlice,
+    ]);
+    return r.status === "discrepancies" ? r.discrepancies.map((d) => d.code) : r.status;
+  };
+  expect(from(["1", "4", "5", "6"])).toBe("consistent");
+  expect(from(["6"])).toEqual(["replenishment-rule-violation"]);
 });
 
 describe("the amount of an initial AQC grant", () => {
@@ -590,13 +970,11 @@ describe("the amount of an initial AQC grant", () => {
       [5_000n, ["initial-grant-violation"]],
       [0n, ["initial-grant-violation"]],
     ] as const) {
-      const r = await verify(ledger.verifier(), EMPTY_STATE, "all", since);
+      const r = await verify(ledger.verifier(), null, since);
       expect([since, r.codes]).toEqual([since, codes]);
     }
     ledger.tx(`grant:${player(1)}:initial`).created_us = "x"; // no time, no exemption
-    expect((await verify(ledger.verifier(), EMPTY_STATE, "all", 5_001n)).codes).toContain(
-      "malformed-row",
-    );
+    expect((await verify(ledger.verifier(), null, 5_001n)).codes).toContain("malformed-row");
   });
 });
 
@@ -604,10 +982,10 @@ describe("the history of a position (what a record holds of it)", () => {
   it("of every position: a check from the first transaction, in parts of any size, has the same history there", async () => {
     const ledger = new FakeLedger(await activity());
     for (let at = 0n; at <= LAST; at += 1n) {
-      const once = await ledger.verifier().part(EMPTY_STATE, at, "all", SINCE);
+      const once = await full(ledger.verifier(), at);
       const { position, transactions, chain } = summaryOf(once.state!);
       for (const size of [1, 5]) {
-        let state = EMPTY_STATE;
+        let state = startFullCheck();
         while (state.position < at) {
           state = (await ledger.verifier(only(size)).part(state, at, "none", SINCE)).state!;
         }
@@ -623,7 +1001,7 @@ describe("the history of a position (what a record holds of it)", () => {
 
   it("one that says anything else about its position is a finding: each field", async () => {
     const ledger = new FakeLedger(await activity());
-    const { state } = await ledger.verifier().part(EMPTY_STATE, 7n, "all", SINCE);
+    const { state } = await full(ledger.verifier(), 7n);
     const own = summaryOf(state!);
     const codes = (patch: Partial<HistorySummary>) =>
       compareHistory(state!, { ...own, ...patch }).map((d) => d.code);
@@ -657,10 +1035,10 @@ describe("the history of a position (what a record holds of it)", () => {
     const ledger = new FakeLedger(await activity());
     const { state } = await verify(ledger.verifier());
     ledger.transactions[0]!.created_us = "5";
-    expect((await verify(ledger.verifier(), state!, "touched")).codes).toEqual([]);
-    const full = await verify(ledger.verifier());
-    expect(full.codes).toEqual([]);
-    expect(sameHistory(full.state!, state!)).toBe(false);
+    expect((await verify(ledger.verifier(), state!)).codes).toEqual([]);
+    const again = await verify(ledger.verifier());
+    expect(again.codes).toEqual([]);
+    expect(sameHistory(again.state!, state!)).toBe(false);
   });
 });
 
@@ -715,17 +1093,33 @@ describe("the reader", () => {
 
   it("a part is one verified snapshot that ends with ROLLBACK; a failing statement yields nothing", async () => {
     const ledger = new FakeLedger(await activity());
-    await ledger.verifier().part(EMPTY_STATE, LAST, "all", SINCE);
-    expect(ledger.sent.slice(0, 5)).toEqual(RECONCILER_STATEMENTS.slice(0, 5));
-    expect(ledger.sent.at(-1)).toBe("ROLLBACK");
-    expect(ledger.sent.filter((s) => s === "ROLLBACK")).toHaveLength(1);
-    for (const failOn of [SQL.transactions, SQL.entries, SQL.totals, SQL.tail]) {
-      const broken = new FakeLedger(await activity());
-      broken.failOn = failOn!;
-      const r = await broken.verifier().part(EMPTY_STATE, LAST, "all", SINCE);
-      expect(["incomplete", "unavailable"]).toContain(r.status);
-      expect(r).toMatchObject({ sqlState: "57014", state: null, discrepancies: [] });
-      expect(broken.sent.at(-1)).toBe("ROLLBACK");
+    const { state } = await ledger.verifier().part(startFullCheck(), LAST, "totals", SINCE);
+    const kinds = {
+      totals: (l: FakeLedger) => l.verifier().part(startFullCheck(), LAST, "totals", SINCE),
+      touched: (l: FakeLedger) => l.verifier().part(EMPTY_STATE, LAST, "touched", SINCE),
+      accounts: (l: FakeLedger) => l.verifier().accounts(state!, null),
+    };
+    const own = {
+      totals: ["transactions", "entries", "unknownAccounts", "totals", "tailTotals"],
+      touched: ["transactions", "accountsByPlayer", "openings", "tails", "totals", "tailTotals"],
+      accounts: ["accountPage", "transactionsByAccount", "entriesByAccount", "tails"],
+    };
+    for (const [kind, read] of Object.entries(kinds)) {
+      ledger.sent.length = 0;
+      expect((await read(ledger)).status, kind).toBe("consistent");
+      expect(ledger.sent.slice(0, 5)).toEqual(RECONCILER_STATEMENTS.slice(0, 5));
+      expect(ledger.sent.at(-1)).toBe("ROLLBACK");
+      expect(ledger.sent.filter((s) => s === "ROLLBACK")).toHaveLength(1);
+      for (const name of own[kind as keyof typeof own]) {
+        const broken = new FakeLedger(await activity());
+        broken.failOn = SQL[name]!;
+        const r = await read(broken);
+        expect(r, `${kind} ${name}`).toMatchObject({
+          ...{ status: "unavailable", reason: "query", sqlState: "57014" },
+          ...{ state: null, discrepancies: [] },
+        });
+        expect(broken.sent.at(-1)).toBe("ROLLBACK");
+      }
     }
   });
 

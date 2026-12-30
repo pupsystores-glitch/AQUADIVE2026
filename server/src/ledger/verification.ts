@@ -2,16 +2,27 @@
 //
 // PURE. The ledger is examined in consecutive parts (reconcileDataset() with a continuation), so the
 // cost of a check follows what is new, not the whole history. A VerificationState is everything a
-// part hands on: the last seq examined, the derived balances, the open stakes, and a hash chain over
-// every transaction with its entries. A state exists only for a history without a discrepancy: a part
-// with a finding yields none, so nothing can continue past it.
+// part hands on: the last seq examined, the system balances, the running total of the player balances,
+// the open stakes, and a hash chain over every transaction with its entries. It holds NO player's
+// balance. A state exists only for a history without a discrepancy: a part with a finding yields none,
+// so nothing can continue past it.
 //
-// Projections. A player's stored balance belongs to the snapshot, which may already hold transactions
-// after the state's position (`tail`). compareProjections() takes them out first. An incremental check
-// compares the accounts it touched, and the sum of all balances per currency; a full one compares every
-// account. The derived side of that sum is a running total, carried from part to part; the stored side
-// is summed by PostgreSQL over every account, each time. A full check also sums the derived balances
-// again: a running total that differs from them is a finding.
+// Two kinds of part (README §39.11, S-2):
+//   transaction pass   of a full check (`pending` is set). Every rule but those that need one player's
+//                      balance. Those are the account pass's (account-verification.ts), which reads the
+//                      same history again by account; confirmAccounts() joins the two.
+//   incremental        (`pending` is null). Every rule. The opening balance of each account the part
+//                      concerns is the sum of that account's own entries up to the position, NEVER its
+//                      stored balance, and the stored balance is compared at the end of the part.
+//
+// Stored balances belong to the snapshot, which may already hold transactions after the part (`tails`):
+// they are taken out first. compareTotals() compares the sum of all balances per currency, which also
+// covers every account that no part concerned. Its derived side is the running total, carried from
+// part to part; the stored side is summed by PostgreSQL over every account, each time. The account pass
+// also sums the derived balances again: a running total that differs from them is a finding.
+//
+// Open stakes are the one collection that grows with the ledger's state instead of a part. They are
+// never dropped: above MAX_OPEN_STAKES the check has no result.
 //
 // Conditions. A full check starts from nothing, and must have the same history (compareHistory()) as
 // what was verified before it: at the newest consistent position on record, the same count and chain
@@ -22,13 +33,27 @@
 // reader (persistence/ledger-verifier.ts) starts a part only up to a position below which every
 // transaction has ended.
 
-import { createHash } from "node:crypto";
-import { isLedgerId } from "./keys";
-import { isBalance, isCurrencyCode } from "./money";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  addRows,
+  compareStored,
+  entrySums,
+  NO_ROWS,
+  playerKey,
+  rawSum,
+  sameRows,
+  startAccounts,
+  type AccountPass,
+  type EntrySum,
+  type RawSumRow,
+  type RowSums,
+} from "./account-verification";
+import { isCurrencyCode } from "./money";
 import {
   rawInt64,
   reconcileDataset,
   Tally,
+  type DiscrepancyCode,
   type DiscrepancySummary,
   type LedgerDataset,
   type RawAccountRow,
@@ -36,11 +61,17 @@ import {
   type RawTransactionRow,
 } from "./reconciliation";
 import type { EarlierFacts, LedgerCarry } from "./reconcile";
-import { accountKey } from "./types";
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 /** The chain of an empty history. */
 export const CHAIN_START = sha256("aquadive|ledger-verification|v1");
+
+/**
+ * Most stakes without a settlement a state may hold: four completely full rounds (4 x 4,096 bets,
+ * scheduler/bet-book.ts MAX_BETS_PER_ROUND; test/ledger/boundaries.test.ts pins the two). One round is
+ * open at a time, so more means that settlement has stopped. PROVISIONAL.
+ */
+export const MAX_OPEN_STAKES = 16_384;
 
 export interface VerificationState {
   /** The last seq examined; 0 before the first. */
@@ -48,19 +79,34 @@ export interface VerificationState {
   /** Transactions examined since the first. */
   readonly transactions: bigint;
   readonly chain: string;
-  /** By currency. */
+  /** By currency. `balances` holds the system accounts only, `lastSeq` nothing. */
   readonly carries: ReadonlyMap<string, LedgerCarry>;
-  /** The player accounts (accountKey()) with entries since their projection was last compared. */
-  readonly touched: ReadonlySet<string>;
+  /** What the account pass must still confirm; null: every account is verified up to `position`. */
+  readonly pending: { readonly key: Uint8Array; readonly rows: RowSums } | null;
 }
 
+/** Nothing examined. Incremental parts can continue from it: an empty history needs no account pass. */
 export const EMPTY_STATE: VerificationState = Object.freeze({
   position: 0n,
   transactions: 0n,
   chain: CHAIN_START,
   carries: new Map<string, LedgerCarry>(),
-  touched: new Set<string>(),
+  pending: null,
 });
+
+/** The beginning of a full check, with a key of its own (account-verification.ts). */
+export const startFullCheck = (key: Uint8Array = randomBytes(32)): VerificationState =>
+  Object.freeze({ ...EMPTY_STATE, pending: Object.freeze({ key, rows: NO_ROWS }) });
+
+/** The accounts an incremental part concerns, in the part's snapshot. */
+export interface ConcernedAccounts {
+  /** Every account of every player with a transaction in the part, and every one its entries name. */
+  readonly accounts: readonly RawAccountRow[];
+  /** Their entries up to the state's position. */
+  readonly openings: readonly RawSumRow[];
+  /** Their entries after `through`. */
+  readonly tails: readonly RawSumRow[];
+}
 
 /** The transactions after a state's position up to and including `through`, and what they name. */
 export interface VerificationPart {
@@ -69,13 +115,26 @@ export interface VerificationPart {
   readonly earlier: EarlierFacts;
   /** Since when an initial AQC grant must have the economy's amount (reconcile()). */
   readonly economySinceUs: bigint;
+  /** null exactly in the transaction pass. */
+  readonly concerned: ConcernedAccounts | null;
 }
 
-export interface PartResult {
-  readonly discrepancies: readonly DiscrepancySummary[];
-  /** null exactly when there is a discrepancy. */
-  readonly state: VerificationState | null;
+export type PartResult =
+  | { readonly status: "consistent"; readonly state: VerificationState }
+  | { readonly status: "discrepancies"; readonly discrepancies: readonly DiscrepancySummary[] }
+  | { readonly status: "open-stake-limit" };
+
+/** A history as far as it was read: how much, and the hash chain over it. */
+export interface HistoryRead {
+  readonly position: bigint;
+  readonly transactions: bigint;
+  readonly chain: string;
 }
+export const HISTORY_START: HistoryRead = Object.freeze({
+  position: 0n,
+  transactions: 0n,
+  chain: CHAIN_START,
+});
 
 function extendChain(chain: string, tx: RawTransactionRow, legs: readonly RawEntryRow[]): string {
   return sha256(
@@ -89,173 +148,261 @@ function extendChain(chain: string, tx: RawTransactionRow, legs: readonly RawEnt
   );
 }
 
-/** Examines the next part. `part.dataset.transactions` must be in seq order. */
-export function verifyPart(state: VerificationState, part: VerificationPart): PartResult {
-  const { dataset, through } = part;
-  const result = reconcileDataset(dataset, {
-    position: state.position,
-    carries: state.carries,
-    earlier: part.earlier,
-    economySinceUs: part.economySinceUs,
-  });
-  if (result.status !== "consistent") {
-    return Object.freeze({ discrepancies: result.discrepancies, state: null });
-  }
-  // Consistent: every row is well-formed, every entry has its transaction.
+/** Need a player's balance, earlier transactions or stored account: the account pass examines them. */
+const ACCOUNT_CODES: readonly DiscrepancyCode[] = [
+  "player-balance-out-of-range",
+  "replenishment-rule-violation",
+  "player-account-empty",
+];
+
+/**
+ * `read` with the next rows, up to `through`. Applies no rule: whatever the rows are, they give the
+ * same chain exactly if they are the same rows. `transactions` must be in seq order.
+ */
+export function extendHistory(
+  read: HistoryRead,
+  transactions: readonly RawTransactionRow[],
+  entries: readonly RawEntryRow[],
+  through: bigint,
+): HistoryRead {
   const legs = new Map<unknown, RawEntryRow[]>();
-  for (const e of dataset.entries) {
+  for (const e of entries) {
     const list = legs.get(e.tx_seq);
     if (list === undefined) legs.set(e.tx_seq, [e]);
     else list.push(e);
   }
-  let chain = state.chain;
-  for (const tx of dataset.transactions) {
-    const own = legs.get(tx.seq)!;
-    own.sort((a, b) => (rawInt64(a.leg)! < rawInt64(b.leg)! ? -1 : 1));
+  let { chain } = read;
+  for (const tx of transactions) {
+    const own = legs.get(tx.seq) ?? [];
+    legs.delete(tx.seq);
+    own.sort((a, b) => ((rawInt64(a.leg) ?? 0n) < (rawInt64(b.leg) ?? 0n) ? -1 : 1));
     chain = extendChain(chain, tx, own);
   }
-  const touched = new Set(state.touched);
-  const players = new Map(dataset.accounts.map((a) => [a.id, playerKey(a)]));
-  for (const e of dataset.entries) {
-    const key = players.get(e.account_id);
-    if (key != null) touched.add(key);
-  }
+  // Entries without a transaction: no consistent history has one.
+  if (legs.size > 0) chain = sha256(JSON.stringify([chain, "orphaned", [...legs.values()]]));
   return Object.freeze({
-    discrepancies: Object.freeze([]),
-    state: Object.freeze({
-      position: through,
-      transactions: state.transactions + BigInt(dataset.transactions.length),
-      chain,
-      carries: result.carries,
-      touched,
-    }),
+    position: through,
+    transactions: read.transactions + BigInt(transactions.length),
+    chain,
   });
 }
 
-/** accountKey() of a raw player account row, or null if it is not one. */
-function playerKey(a: Pick<RawAccountRow, "owner_kind" | "player_id" | "currency">): string | null {
-  if (a.owner_kind !== "player" || !isLedgerId(a.player_id) || !isCurrencyCode(a.currency)) {
-    return null;
-  }
-  return accountKey({ owner: "player", playerId: a.player_id, currency: a.currency });
-}
+const isPlayerKey = (key: string) => key.startsWith("player:");
+const found = (discrepancies: readonly DiscrepancySummary[]) =>
+  ({ status: "discrepancies", discrepancies: Object.freeze(discrepancies) }) as const;
+const NOTHING: LedgerCarry = Object.freeze({
+  position: 0n,
+  balances: new Map(),
+  playersTotal: 0n,
+  lastSeq: new Map(),
+  openBets: new Map(),
+});
 
-/** The entries of one player account after a position, in the snapshot that also holds its balance. */
-export interface RawTailRow {
-  readonly player_id: unknown;
-  readonly currency: unknown;
-  readonly delta: unknown;
-  readonly last_seq: unknown;
-}
-export interface RawTotalRow {
-  readonly currency: unknown;
-  /** The sum of all stored player balances. */
-  readonly total: unknown;
-}
-
-const SUM_TEXT = /^-?[0-9]{1,40}$/;
-const sum = (v: unknown) => (typeof v === "string" && SUM_TEXT.test(v) ? BigInt(v) : null);
-
-interface Tail {
-  readonly delta: bigint;
-  readonly lastSeq: bigint;
-  readonly currency: string;
-}
-/** By accountKey(), or null if a row is malformed. */
-function tailOf(rows: readonly RawTailRow[]): Map<string, Tail> | null {
-  const out = new Map<string, Tail>();
-  for (const r of rows) {
-    const key = playerKey({ ...r, owner_kind: "player" });
-    const delta = sum(r.delta);
-    const lastSeq = rawInt64(r.last_seq);
-    if (key === null || delta === null || lastSeq === null || out.has(key)) return null;
-    out.set(key, { delta, lastSeq, currency: r.currency as string });
+/** `carries` with the opening balances of the concerned accounts. */
+function withOpenings(
+  carries: ReadonlyMap<string, LedgerCarry>,
+  accounts: readonly RawAccountRow[],
+  openings: ReadonlyMap<string, EntrySum>,
+): ReadonlyMap<string, LedgerCarry> {
+  const out = new Map(carries);
+  const own = new Map<string, { balances: Map<string, bigint>; lastSeq: Map<string, bigint> }>();
+  for (const a of accounts) {
+    const key = playerKey(a);
+    const opening = openings.get(a.id as string);
+    if (key === null || opening === undefined) continue;
+    const currency = a.currency as string;
+    let maps = own.get(currency);
+    if (maps === undefined) {
+      const carry = carries.get(currency) ?? NOTHING;
+      maps = { balances: new Map(carry.balances), lastSeq: new Map() };
+      own.set(currency, maps);
+      out.set(currency, { ...carry, balances: maps.balances, lastSeq: maps.lastSeq });
+    }
+    maps.balances.set(key, opening.amount);
+    maps.lastSeq.set(key, opening.lastSeq);
   }
   return out;
 }
 
-const summed = (carry: LedgerCarry) => {
-  let total = 0n;
-  for (const [key, balance] of carry.balances) if (key.startsWith("player:")) total += balance;
-  return total;
-};
-
-export interface ProjectionRows {
-  /** "touched": the accounts in state.touched. "all": every account of the ledger. */
-  readonly scope: "touched" | "all";
-  readonly accounts: readonly RawAccountRow[];
-  readonly tail: readonly RawTailRow[];
-  readonly totals: readonly RawTotalRow[];
+/** `carries` without any player's balance: what a state keeps does not grow with the accounts. */
+function withoutPlayers(
+  carries: ReadonlyMap<string, LedgerCarry>,
+): ReadonlyMap<string, LedgerCarry> {
+  return new Map(
+    [...carries].map(([currency, carry]) => [
+      currency,
+      Object.freeze({
+        ...carry,
+        balances: new Map([...carry.balances].filter(([key]) => !isPlayerKey(key))),
+        lastSeq: NOTHING.lastSeq,
+      }),
+    ]),
+  );
 }
 
-/** Compares stored player accounts with a state at whose position the history was examined. */
-export function compareProjections(
-  state: VerificationState,
-  rows: ProjectionRows,
+/** Compares the stored balances of the concerned accounts with the derived ones. */
+function compareConcerned(
+  carries: ReadonlyMap<string, LedgerCarry>,
+  part: VerificationPart,
+  accounts: readonly RawAccountRow[],
+  tails: ReadonlyMap<string, EntrySum>,
 ): readonly DiscrepancySummary[] {
   const tally = new Tally();
-  const tail = tailOf(rows.tail);
-  if (tail === null) tally.add("malformed-row", null);
   const seen = new Set<string>();
-  for (const a of rows.accounts) {
-    if (a.owner_kind !== "player") continue;
+  for (const a of accounts) {
     const key = playerKey(a);
-    const balance = rawInt64(a.balance_minor);
-    const ledgerSeq = rawInt64(a.ledger_seq);
-    if (key === null || balance === null || ledgerSeq === null) {
+    if (key === null) {
       tally.add("malformed-row", null);
       continue;
     }
-    const currency = a.currency as string;
-    if (seen.has(key)) tally.add("player-account-duplicate", currency);
+    if (seen.has(key)) tally.add("player-account-duplicate", a.currency as string);
     seen.add(key);
-    const carry = state.carries.get(currency);
-    const after = tail?.get(key);
-    if (balance !== (carry?.balances.get(key) ?? 0n) + (after?.delta ?? 0n)) {
-      tally.add("player-balance-mismatch", currency);
-    }
-    if (!isBalance(balance)) tally.add("player-balance-out-of-range", currency);
-    if (ledgerSeq !== (after?.lastSeq ?? carry?.lastSeq.get(key) ?? 0n)) {
-      tally.add("player-ledger-seq-mismatch", currency);
-    }
-    if (ledgerSeq === 0n) tally.add("player-account-empty", currency);
+    const carry = carries.get(a.currency as string);
+    const derived = {
+      amount: carry?.balances.get(key) ?? 0n,
+      lastSeq: carry?.lastSeq.get(key) ?? 0n,
+    };
+    compareStored(tally, a, derived, tails.get(a.id as string));
   }
-  const expected: Iterable<string> =
-    rows.scope === "touched"
-      ? state.touched
-      : [...state.carries.values()].flatMap((c) =>
-          [...c.balances.keys()].filter((k) => k.startsWith("player:")),
-        );
-  for (const key of expected) {
-    if (!seen.has(key)) tally.add("player-account-missing", key.slice(key.lastIndexOf(":") + 1));
+  for (const a of part.dataset.accounts) {
+    const key = playerKey(a);
+    if (key !== null && !seen.has(key)) tally.add("player-account-missing", a.currency as string);
   }
+  return tally.summaries();
+}
 
-  // The sum also covers every account that was not compared one by one.
-  const wrong = new Set<string>();
-  const stored = new Map<string, bigint>();
-  for (const r of rows.totals) {
-    const total = sum(r.total);
-    if (total === null || !isCurrencyCode(r.currency)) tally.add("malformed-row", null);
-    else stored.set(r.currency, total);
+/**
+ * Examines the next part. `part.dataset.transactions` must be in seq order. The limit on open stakes
+ * applies to what a part hands on: within one there can be as many more as it has transactions.
+ */
+export function verifyPart(
+  state: VerificationState,
+  part: VerificationPart,
+  maxOpenStakes: number = MAX_OPEN_STAKES,
+): PartResult {
+  const { dataset, through, concerned } = part;
+  const { pending } = state;
+  if ((pending === null) !== (concerned !== null)) throw new RangeError("part of another pass");
+  let { carries } = state;
+  let tails: ReadonlyMap<string, EntrySum> = new Map();
+  if (concerned !== null) {
+    const openings = entrySums(concerned.openings);
+    const after = entrySums(concerned.tails);
+    if (openings === null || after === null) {
+      const tally = new Tally();
+      tally.add("malformed-row", null);
+      return found(tally.summaries());
+    }
+    tails = after;
+    carries = withOpenings(carries, concerned.accounts, openings);
   }
-  const after = new Map<string, bigint>();
-  for (const t of tail?.values() ?? []) {
-    after.set(t.currency, (after.get(t.currency) ?? 0n) + t.delta);
+  const result = reconcileDataset(dataset, {
+    position: state.position,
+    carries,
+    earlier: part.earlier,
+    economySinceUs: part.economySinceUs,
+  });
+  const own =
+    pending === null
+      ? result.discrepancies
+      : result.discrepancies.filter((d) => !ACCOUNT_CODES.includes(d.code));
+  if (own.length > 0) return found(own);
+  if (concerned !== null) {
+    const wrong = compareConcerned(result.carries, part, concerned.accounts, tails);
+    if (wrong.length > 0) return found(wrong);
   }
-  for (const c of new Set([...stored.keys(), ...state.carries.keys(), ...after.keys()])) {
+  let openStakes = 0;
+  for (const carry of result.carries.values()) openStakes += carry.openBets.size;
+  if (openStakes > maxOpenStakes) return { status: "open-stake-limit" };
+
+  // Consistent: every row is well-formed, every entry has its transaction.
+  const history = extendHistory(state, dataset.transactions, dataset.entries, through);
+  let rows = null;
+  if (pending !== null) {
+    const players = new Set(
+      dataset.accounts.filter((a) => a.owner_kind === "player").map((a) => a.id),
+    );
+    const entries = dataset.entries.filter((e) => players.has(e.account_id));
+    rows = addRows(pending.rows, pending.key, dataset.transactions, entries);
+  }
+  return Object.freeze({
+    status: "consistent",
+    state: Object.freeze({
+      ...history,
+      carries: withoutPlayers(result.carries),
+      pending: pending === null || rows === null ? null : Object.freeze({ key: pending.key, rows }),
+    }),
+  });
+}
+
+export interface RawTotalRow {
+  readonly currency: unknown;
+  readonly total: unknown;
+}
+export interface TotalRows {
+  /** The sum of all stored player balances. */
+  readonly stored: readonly RawTotalRow[];
+  /** The sum of all player entries after the state's position, in the same snapshot. */
+  readonly tails: readonly RawTotalRow[];
+}
+
+/** Compares the sum of all stored player balances with the running total. */
+export function compareTotals(
+  state: VerificationState,
+  rows: TotalRows,
+): readonly DiscrepancySummary[] {
+  const tally = new Tally();
+  const totals = (list: readonly RawTotalRow[]) => {
+    const out = new Map<string, bigint>();
+    for (const r of list) {
+      const total = rawSum(r.total);
+      if (total === null || !isCurrencyCode(r.currency)) tally.add("malformed-row", null);
+      else out.set(r.currency, total);
+    }
+    return out;
+  };
+  const [stored, tails] = [totals(rows.stored), totals(rows.tails)];
+  for (const c of new Set([...stored.keys(), ...state.carries.keys(), ...tails.keys()])) {
     const running = state.carries.get(c)?.playersTotal ?? 0n;
-    if ((stored.get(c) ?? 0n) !== running + (after.get(c) ?? 0n)) wrong.add(c);
+    if ((stored.get(c) ?? 0n) !== running + (tails.get(c) ?? 0n)) {
+      tally.add("projection-total-mismatch", c);
+    }
   }
-  if (rows.scope === "all") {
-    for (const [c, carry] of state.carries) if (carry.playersTotal !== summed(carry)) wrong.add(c);
-  }
-  for (const c of wrong) tally.add("projection-total-mismatch", c);
   return Object.freeze(tally.summaries());
 }
 
-/** The state once its touched accounts were compared. */
-export const compared = (state: VerificationState): VerificationState =>
-  Object.freeze({ ...state, touched: new Set<string>() });
+/** The account pass of a state whose transaction pass is complete. */
+export function accountsOf(state: VerificationState): AccountPass {
+  if (state.pending === null) throw new RangeError("no account pass is due");
+  return startAccounts(state.position, state.pending.key);
+}
+
+/**
+ * Joins the two passes once the last account was examined. They must have read the same rows, and the
+ * derived balances must add up to the running total. Then the state is verified, account by account.
+ */
+export function confirmAccounts(
+  state: VerificationState,
+  pass: AccountPass,
+): PartResult | { readonly status: "disagreement" } {
+  const { pending } = state;
+  if (pending === null || pass.key !== pending.key || pass.through !== state.position) {
+    throw new RangeError("accounts of another check");
+  }
+  if (pass.current !== null || !sameRows(pending.rows, pass.rows)) {
+    return { status: "disagreement" };
+  }
+  const tally = new Tally();
+  for (const c of new Set([...state.carries.keys(), ...pass.totals.keys()])) {
+    if ((state.carries.get(c)?.playersTotal ?? 0n) !== (pass.totals.get(c) ?? 0n)) {
+      tally.add("projection-total-mismatch", c);
+    }
+  }
+  const discrepancies = tally.summaries();
+  return discrepancies.length > 0
+    ? found(discrepancies)
+    : { status: "consistent", state: Object.freeze({ ...state, pending: null }) };
+}
 
 /**
  * One discrepancy that is not attributable to a transaction: verified history is gone, or other totals
@@ -270,8 +417,26 @@ export function historyDiscrepancy(
   return Object.freeze(tally.summaries());
 }
 
+/**
+ * A finding of a check. `pass-disagreement`: the two passes of a full check did not read the same rows.
+ * Below the horizon nothing changes a row, so this is never an ordinary failure; but which of the two
+ * reads was the true history, it does not say.
+ */
+export type CheckFinding = Omit<DiscrepancySummary, "code"> & {
+  readonly code: DiscrepancyCode | "pass-disagreement";
+};
+export const PASS_DISAGREEMENT: readonly CheckFinding[] = Object.freeze([
+  Object.freeze({
+    ...{ code: "pass-disagreement" as const, currency: null, count: 1n },
+    samples: Object.freeze([]),
+  }),
+]);
+/** Damage to history itself, which no clearance ends (D-3). */
+export const isPermanent = (f: CheckFinding): boolean =>
+  f.code === "cursor-ledger-mismatch" || f.code === "history-chain-mismatch";
+
 /** Names exactly these findings: same codes, currencies, counts and samples, same fingerprint. */
-export function fingerprintOf(discrepancies: readonly DiscrepancySummary[]): string {
+export function fingerprintOf(discrepancies: readonly CheckFinding[]): string {
   return sha256(
     JSON.stringify(
       discrepancies.map((d) => [d.code, d.currency, d.count.toString(), d.samples.map(String)]),
@@ -288,6 +453,12 @@ export interface HistoryPoint {
   readonly transactions: string;
   readonly chain: string;
 }
+
+/** Whether a history read again up to `point` is the one `point` names. */
+export const sameHistoryAt = (read: HistoryRead, point: HistoryPoint): boolean =>
+  read.position.toString() === point.position &&
+  read.transactions.toString() === point.transactions &&
+  read.chain === point.chain;
 
 /** A state in short form; no player or bet id. */
 export interface HistorySummary extends HistoryPoint {
@@ -327,14 +498,8 @@ export function compareHistory(
   state: VerificationState,
   other: HistoryPoint | HistorySummary,
 ): readonly DiscrepancySummary[] {
+  if (!sameHistoryAt(state, other)) return historyDiscrepancy("history-chain-mismatch");
   const own = summaryOf(state);
-  if (
-    own.position !== other.position ||
-    own.transactions !== other.transactions ||
-    own.chain !== other.chain
-  ) {
-    return historyDiscrepancy("history-chain-mismatch");
-  }
   // The same transactions, but other totals or open stakes: `other` was not derived from them.
   const derived = (h: HistorySummary) => JSON.stringify([h.totals, h.openStakes]);
   return !("totals" in other) || derived(own) === derived(other)

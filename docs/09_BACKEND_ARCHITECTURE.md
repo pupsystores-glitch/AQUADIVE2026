@@ -3223,7 +3223,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ## 62. P8-9 scheduled ledger verification (Checkpoint 2, 2026-12-29)
 
-**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Uncommitted, on top of `08c7273`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed; NOT finally accepted.** Stage B: 562 distinct cases passed, conditional pass. Stage C: Correction A implemented, 128 focused cases passed. Stage D: S-1, the in-memory part of S-3 and the R-2 correction implemented, 425 focused cases passed. Those results are from before Correction B-1. **B-1: IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 qualification PASSED on 2026-12-29 (1,192 distinct cases, 0 failed, 0 skipped).** The full regression was not run. Committed locally as `fe1e12e`. **S-2 (bounded memory): IMPLEMENTED LOCALLY; focused Windows PostgreSQL 16.16 tests passed on 2026-12-30.** Uncommitted, on top of `d54d697`. Details, results and limitations: `server/README.md` §39. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 ### 62.1 Decision register
 
@@ -3240,6 +3240,9 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Correction B-2 — REQUIRED before any deployment beyond isolated local play-money development:** signed evidence under another administrator. Not required to begin local P8-10 work.
 - **S-4 — NOT APPROVED:** Correction A is not relaxed.
 - **Database rule for opening a round — MANDATORY P8-10 DESIGN DECISION** before live integration.
+- **S2-D1 — APPROVED:** opening balances come from the account's own ledger entries, never from the stored balance under verification.
+- **S2-D2 — APPROVED:** any disagreement stops new rounds at once. Confirmed damage to history is permanent (D-3); an operational failure or an inconsistent read is recorded as incomplete, not as damage, and needs a new successful check. **Stricter since Stage B:** if the two passes read different rows, that is recorded as a discrepancy of its own (`pass-disagreement`), which only the owner's clearance ends, because a restart must not resolve it. Operational failures stay incomplete.
+- **S2-D3 — APPROVED:** an explicit limit on open stakes, provisionally 16,384 (four full rounds). Exceeding it makes the check incomplete; no stake is ignored.
 
 ### 62.2 Architecture
 
@@ -3247,6 +3250,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Separation:** a verifier process of its own reads the ledger as `aquadive_auditor`, which can write nothing, and writes the records as `aquadive_verifier`, which cannot read the ledger. The Authority only reads the records.
 - **Fail-closed signal (S2):** `mayOpenRound()` is false until the verifier has completed a full check in the Authority's own epoch, without fresh incremental evidence, as soon as an incremental or a full check fails or is incomplete, with an overdue full check, with an open discrepancy, with unreadable records, and for good once the lease is lost or its epoch changes. An open round is allowed to finish.
 - **Late commits:** a check covers only transactions below a horizon at which every earlier writer has ended.
+- **Full check in two passes (S-2):** by transaction and by account, up to the same horizon, joined by a keyed checksum of the rows both have read.
 - **No repair:** nothing is corrected automatically.
 
 ### 62.3 Correction B-1 (implemented locally, focused Windows qualification passed)
@@ -3263,7 +3267,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 ### 62.4 Scalability (nothing measured)
 
 - **S-1 — IMPLEMENTED:** the position on record is only one to be reached. A start no longer stays closed when more than 20,000 accounts changed.
-- **S-2 — DEFERRED** to a stage of its own: two passes, by transaction and by account, with bounded memory.
+- **S-2 — IMPLEMENTED LOCALLY, focused PostgreSQL tests passed:** two passes, by transaction and by account. Peak memory stayed level at about 260 MB from 10,000 to 40,000 accounts; the duration still grows with the ledger.
 - **S-3 — IN-MEMORY PART IMPLEMENTED:** running totals. The SQL sum of all balances every 60 seconds stays until it was measured and reviewed, because it carries a guarantee.
 - **S-4 — NOT APPROVED:** resumable and early full checks would relax Correction A.
 
@@ -3272,6 +3276,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Before P8-10 integration:** the decision on a database rule that refuses rounds without valid records (D-6), and its implementation.
 - **Connecting the signal to live play** remains a P8-10 entry gate. The development harness only demonstrates it.
 - **Closed by Correction B-1:** false journal records could hide that the newest history was deleted. No Authority login can write a record that counts any more. The schema owner, a superuser and an old backup remain (B-2).
+- **S-2, open stakes in old history:** more than 16,384 of them open where a part ends stops every later full check, even when all are settled. A proposal is in `server/README.md` §39.11; it needs an owner decision.
 - **Not measured:** the duration and memory of a full check, and so of every start, on a large ledger.
 - **Checkpoint 3 — NOT IMPLEMENTED:** A10, migration timeouts, ledger performance, PostgreSQL mutation testing. Then the full regression and Linux qualification. The remaining items of §60.5 stay open.
 

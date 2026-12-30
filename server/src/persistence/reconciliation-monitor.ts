@@ -22,26 +22,52 @@
 // starts from the first transaction and, after the first, runs in the background, one part at a time
 // between incremental checks. On its way it must have the same history as the newest consistent
 // position on record, of whichever instance, and as the incremental checks. A ledger that ends before
-// either has lost transactions. A full check that fails is recorded as incomplete and started AGAIN
+// either has lost transactions. It has three stages (S-2, README §39.11):
+//   transactions   up to the newest horizon, without any player's balance;
+//   accounts       the same history again, account by account;
+//   rest           what the incremental checks verified meanwhile, with incremental parts, because a
+//                  result below the position on record would be refused.
+// What the first pass read stays a condition for the next full check, in this epoch and the next, until
+// a full check is on record.
+//
+// If the two passes did not read the same rows, that is a finding too (`pass-disagreement`): only a
+// record that a restart cannot forget keeps the rounds closed. An operational failure is not one: it is
+// recorded as incomplete, and a new complete check ends it.
+//
+// Rewritten history. A finding can be the mere consequence of rows that were changed after the first
+// pass read them. That is damage no clearance may end (D-3), and only this process still knows what it
+// read. So with such a history in memory a finding is recorded at once, which closes the rounds, and
+// then the history is read again up to that position, without any rule: if it is another one, that is
+// recorded as well, as history-chain-mismatch. This takes a run of its own, begun before the finding is
+// recorded, because the database accepts no later one of this instance (AQ050). If the history is the
+// same, or cannot be read again before the process ends, the finding stands as it is.
+//
+// A full check that fails is recorded as incomplete and started AGAIN
 // from the first transaction, as a new run: keeping the verified parts would date them later than they
 // are.
 //
 // Discrepancy. The first one is final for this process: it is recorded (repeated until it is), and no
 // further check is begun, in no epoch. Nothing is repaired. A new process verifies everything again.
 
-import type { DiscrepancySummary } from "../ledger/reconciliation";
+import type { AccountPass } from "../ledger/account-verification";
 import {
   compareHistory,
-  EMPTY_STATE,
   fingerprintOf,
+  HISTORY_START,
   historyDiscrepancy,
+  isPermanent,
+  PASS_DISAGREEMENT,
+  sameHistoryAt,
+  startFullCheck,
   summaryOf,
+  type CheckFinding,
   type HistoryPoint,
+  type HistoryRead,
   type HistorySummary,
   type VerificationState,
 } from "../ledger/verification";
 import { sqlState } from "./db";
-import type { Verifier } from "./ledger-verifier";
+import type { Comparison, PartVerification, Verifier } from "./ledger-verifier";
 import type { RunKind, RunResult, VerificationRecorder } from "./verification-records";
 
 export const RECONCILIATION_DEFAULTS = Object.freeze({
@@ -70,9 +96,9 @@ export type ReconciliationEvent =
   | {
       readonly type: "discrepancy";
       readonly fingerprint: string;
-      readonly findings: readonly DiscrepancySummary[];
+      readonly findings: readonly CheckFinding[];
     }
-  /** The discrepancy is on record. */
+  /** Every discrepancy is on record, and nothing is left to be read again. */
   | { readonly type: "recorded" }
   /** A check, a record or the epoch could not be completed or read: a fixed word or a SQLSTATE. */
   | {
@@ -103,9 +129,23 @@ interface FullCheck {
   /** What it must still reach and have in common, by position. */
   anchors: (HistoryPoint | HistorySummary)[];
   state: VerificationState;
+  stage: "transactions" | "accounts" | "rest";
+  /** Between two parts of the account pass. */
+  accounts: AccountPass | null;
+}
+
+/** A history to be read again after a finding. */
+interface Reread {
+  readonly point: HistoryPoint;
+  /** Its own run; null: not begun yet. */
+  run: string | null;
+  attempts: number;
+  read: HistoryRead;
 }
 
 const RETRY_MS = 1_000;
+/** So often the run of a Reread is tried; then the finding is recorded without it. */
+const REREAD_ATTEMPTS = 3;
 const at = (p: HistoryPoint) => BigInt(p.position);
 const word = (error: unknown) => sqlState(error) ?? "failed";
 
@@ -132,6 +172,8 @@ export class ReconciliationMonitor {
   #begun = false;
   #stopped = false;
   #found = false;
+  /** "recorded" was told. */
+  #told = false;
   #busy: Promise<void> | null = null;
   /** The incremental checks: verified up to its position. Null until a full check is on record. */
   #state: VerificationState | null = null;
@@ -139,6 +181,8 @@ export class ReconciliationMonitor {
   #horizon = 0n;
   #economySinceUs = 0n;
   #full: FullCheck | null = null;
+  /** What the last transaction pass read, until a full check is on record. */
+  #read: HistorySummary | null;
   /** When the last full check on record began. */
   #fullAt: Instant | null = null;
   #fullFailedAt: Instant | null = null;
@@ -146,6 +190,7 @@ export class ReconciliationMonitor {
   #lastStart: Instant | null = null;
   /** Results still to be written: first those of failed runs, last the discrepancy. */
   readonly #unrecorded: { readonly run: string; readonly result: RunResult }[] = [];
+  #reread: Reread | null = null;
   #retryAt: Instant | null = null;
   #checks = 0;
   #fullChecks = 0;
@@ -156,6 +201,8 @@ export class ReconciliationMonitor {
     recorder: VerificationRecorder,
     epoch: bigint,
     options: ReconciliationMonitorOptions = {},
+    /** `unconfirmed` of the monitor of the epoch before. */
+    unconfirmed: HistorySummary | null = null,
   ) {
     const { now, wallNow, ...timing } = options;
     if (epoch < 1n) throw new RangeError("epoch");
@@ -163,6 +210,7 @@ export class ReconciliationMonitor {
     this.#verifier = verifier;
     this.#recorder = recorder;
     this.#epoch = epoch;
+    this.#read = unconfirmed;
     this.#now = now ?? (() => performance.now());
     this.#wallNow = wallNow ?? (() => Date.now());
   }
@@ -180,6 +228,11 @@ export class ReconciliationMonitor {
   /** A discrepancy was found: no further check. */
   get found(): boolean {
     return this.#found;
+  }
+
+  /** A history that a full check read without coming to a result: a condition for the next one. */
+  get unconfirmed(): HistorySummary | null {
+    return this.#read;
   }
 
   subscribe(listener: (event: ReconciliationEvent) => void): () => void {
@@ -217,8 +270,13 @@ export class ReconciliationMonitor {
       incrementalChecks: this.#checks,
       fullChecks: this.#fullChecks,
       unavailable: this.#unavailable,
-      unrecorded: this.#unrecorded.length,
+      unrecorded: this.#open,
     });
+  }
+
+  /** Results still to be written. */
+  get #open(): number {
+    return this.#unrecorded.length + (this.#reread === null ? 0 : 1);
   }
 
   #instant(): Instant {
@@ -232,7 +290,7 @@ export class ReconciliationMonitor {
 
   #tick(): void {
     if (this.#busy !== null || this.#stopped) return;
-    if (this.#unrecorded.length > 0 && this.#age(this.#retryAt) >= RETRY_MS) {
+    if (this.#open > 0 && this.#age(this.#retryAt) >= RETRY_MS) {
       return void this.#exclusive(() => this.#flush());
     }
     if (this.#found) return;
@@ -321,6 +379,7 @@ export class ReconciliationMonitor {
       anchors = [
         ...(trusted === null ? [] : [trusted]),
         ...(this.#state === null ? [] : [summaryOf(this.#state)]),
+        ...(this.#read === null ? [] : [this.#read]),
       ].sort((a, b) => (at(a) < at(b) ? -1 : 1));
     } catch (error) {
       this.#fail(run, "full", word(error));
@@ -329,7 +388,8 @@ export class ReconciliationMonitor {
     const last = anchors.at(-1);
     const reached = last === undefined ? 0n : at(last);
     if (!(await this.#updateHorizon(run, "full", reached))) return false;
-    this.#full = { run, began, anchors, state: EMPTY_STATE };
+    const state = startFullCheck();
+    this.#full = { run, began, anchors, state, stage: "transactions", accounts: null };
     return true;
   }
 
@@ -355,68 +415,107 @@ export class ReconciliationMonitor {
     run: string,
     state: VerificationState,
     through: bigint,
-    compare: "none" | "touched" | "all",
+    compare: Comparison,
     kind: RunKind,
   ): Promise<VerificationState | null> {
-    const r = await this.#verifier
-      .part(state, through, compare, this.#economySinceUs)
-      .catch(() => null);
+    const part = this.#verifier.part(state, through, compare, this.#economySinceUs);
+    const r = await this.#judge(run, kind, part);
+    if (r === null) return null;
+    if (r.state !== null) return r.state;
+    this.#fail(run, kind, "failed");
+    return null;
+  }
+
+  /** The result, if it is consistent. Anything else ends the run. */
+  async #judge<T extends PartVerification>(
+    run: string,
+    kind: RunKind,
+    part: Promise<T>,
+  ): Promise<T | null> {
+    const r = await part.catch(() => null);
     // Found is found, even if the process is about to end.
     if (r?.status === "discrepancies") {
       this.#block(run, r.discrepancies);
+      return null;
+    }
+    if (r?.reason === "pass-disagreement") {
+      this.#block(run, PASS_DISAGREEMENT);
       return null;
     }
     if (this.#stopped) {
       this.#close(run, "stopped");
       return null;
     }
-    if (r === null || r.status !== "consistent" || r.state === null) {
+    if (r === null || r.status !== "consistent") {
       this.#fail(run, kind, r?.sqlState ?? r?.reason ?? "failed");
       return null;
     }
-    return r.state;
+    return r;
   }
 
   /** The next part of the full check. */
   async #fullPart(): Promise<"more" | "complete" | "failed"> {
     const full = this.#full!;
-    // First exactly to each earlier position, then to the horizon.
-    const anchor = full.anchors[0];
-    const through = anchor === undefined ? this.#horizon : at(anchor);
-    const last = through === this.#horizon;
-    const next = await this.#part(full.run, full.state, through, last ? "all" : "none", "full");
-    if (next === null) {
-      this.#full = null;
-      await this.#flush();
-      return "failed";
-    }
-    full.state = next;
-    if (next.position !== through) return "more";
-    while (full.anchors[0] !== undefined && at(full.anchors[0]) === next.position) {
-      const found = compareHistory(next, full.anchors.shift()!);
-      if (found.length === 0) continue;
-      this.#full = null;
-      this.#block(full.run, found);
-      await this.#flush();
-      return "failed";
-    }
-    if (!last) return "more";
+    const outcome =
+      full.stage === "accounts" ? await this.#accountPart(full) : await this.#seqPart(full);
+    if (outcome === "more") return outcome;
     this.#full = null;
-    if (!(await this.#publish(full.run, "full", next))) {
+    if (outcome === "failed" || !(await this.#publish(full.run, "full", full.state))) {
       await this.#flush();
       return "failed";
     }
     // The incremental checks continue from the first one's state.
-    this.#state ??= next;
+    this.#state ??= full.state;
+    this.#read = null;
     this.#fullAt = full.began;
     this.#fullFailedAt = null;
     this.#fullChecks += 1;
     return "complete";
   }
 
+  /** By transaction: the first stage and the last. */
+  async #seqPart(full: FullCheck): Promise<"more" | "complete" | "failed"> {
+    // First exactly to each earlier position, then to the horizon.
+    const anchor = full.anchors[0];
+    const through = anchor === undefined ? this.#horizon : at(anchor);
+    const last = through === this.#horizon;
+    const compare = full.stage === "rest" ? "touched" : last ? "totals" : "none";
+    const next = await this.#part(full.run, full.state, through, compare, "full");
+    if (next === null) return "failed";
+    full.state = next;
+    if (next.position !== through) return "more";
+    while (full.anchors[0] !== undefined && at(full.anchors[0]) === next.position) {
+      const found = compareHistory(next, full.anchors.shift()!);
+      if (found.length === 0) continue;
+      this.#block(full.run, found);
+      return "failed";
+    }
+    if (!last) return "more";
+    if (full.stage === "rest") return "complete";
+    full.stage = "accounts";
+    this.#read = summaryOf(next);
+    return "more";
+  }
+
+  /** By account. */
+  async #accountPart(full: FullCheck): Promise<"more" | "complete" | "failed"> {
+    const part = this.#verifier.accounts(full.state, full.accounts);
+    const r = await this.#judge(full.run, "full", part);
+    if (r === null) return "failed";
+    full.accounts = r.pass;
+    if (r.pass !== null) return "more";
+    if (r.state === null) {
+      this.#fail(full.run, "full", "failed");
+      return "failed";
+    }
+    full.state = r.state;
+    full.stage = "rest";
+    return full.state.position === this.#horizon ? "complete" : "more";
+  }
+
   /** A consistent result. It counts only if it is on record. */
   async #publish(run: string, kind: RunKind, state: VerificationState): Promise<boolean> {
-    if (state.touched.size > 0) throw new Error("accounts not compared"); // cannot happen
+    if (state.pending !== null) throw new Error("accounts not verified"); // cannot happen
     const { position, transactions, chain } = summaryOf(state);
     try {
       await this.#recorder.finish(run, { outcome: "consistent", position, transactions, chain });
@@ -428,9 +527,18 @@ export class ReconciliationMonitor {
     return true;
   }
 
-  #block(run: string, found: readonly DiscrepancySummary[]): void {
+  #block(run: string, found: readonly CheckFinding[]): void {
     if (this.#found) return;
     this.#found = true;
+    if (this.#read !== null && !found.some(isPermanent)) {
+      // A full check that is under way does not go on: its run serves.
+      const own = this.#full !== null && this.#full.run !== run ? this.#full.run : null;
+      this.#reread = { point: this.#read, run: own, attempts: 0, read: HISTORY_START };
+    }
+    this.#discrepancy(run, found);
+  }
+
+  #discrepancy(run: string, found: readonly CheckFinding[]): void {
     const fingerprint = fingerprintOf(found);
     this.#unrecorded.push({
       run,
@@ -454,6 +562,50 @@ export class ReconciliationMonitor {
 
   /** Writes the open results; what fails is tried again later. The discrepancy first. */
   async #flush(): Promise<void> {
+    if (!(await this.#beginReread())) return;
+    if (!(await this.#write())) return;
+    if (this.#reread !== null && !((await this.#readAgain()) && (await this.#write()))) return;
+    if (this.#found && !this.#told) this.#emit({ type: "recorded" });
+    this.#told = this.#found;
+  }
+
+  /** The run of a Reread, before the finding is on record. False: to be tried again first. */
+  async #beginReread(): Promise<boolean> {
+    const reread = this.#reread;
+    if (reread === null || reread.run !== null) return true;
+    try {
+      // Of the current epoch, which may have changed: another one would be refused.
+      reread.run = await this.#recorder.begin("full", await this.#recorder.epoch());
+      return true;
+    } catch (error) {
+      this.#retryAt = this.#instant();
+      this.#unavailableEvent("record", word(error));
+      reread.attempts += 1;
+      if (reread.attempts < REREAD_ATTEMPTS) return false;
+      this.#reread = null;
+      return true;
+    }
+  }
+
+  /** Reads the history again, to the end. False: it could not be read; the next attempt goes on. */
+  async #readAgain(): Promise<boolean> {
+    const { point, run } = this.#reread!;
+    while (this.#reread!.read.position !== at(point)) {
+      const r = await this.#verifier.history(this.#reread!.read, at(point)).catch(() => null);
+      if (r?.status !== "ok") {
+        this.#retryAt = this.#instant();
+        this.#unavailableEvent("full", r?.sqlState ?? r?.reason ?? "failed");
+        return false;
+      }
+      this.#reread!.read = r.history;
+    }
+    if (sameHistoryAt(this.#reread!.read, point)) this.#close(run!, "history-unchanged");
+    else this.#discrepancy(run!, historyDiscrepancy("history-chain-mismatch"));
+    this.#reread = null;
+    return true;
+  }
+
+  async #write(): Promise<boolean> {
     const order = (r: RunResult) => (r.outcome === "discrepancy" ? 0 : 1);
     this.#unrecorded.sort((a, b) => order(a.result) - order(b.result));
     for (const entry of [...this.#unrecorded]) {
@@ -465,12 +617,12 @@ export class ReconciliationMonitor {
         if (!(result.outcome === "incomplete" && sqlState(error) === "23505")) {
           this.#retryAt = this.#instant();
           this.#unavailableEvent("record", word(error));
-          return;
+          return false;
         }
       }
       this.#unrecorded.splice(this.#unrecorded.indexOf(entry), 1);
-      if (result.outcome === "discrepancy") this.#emit({ type: "recorded" });
     }
+    return true;
   }
 
   #emit(event: ReconciliationEvent): void {
@@ -569,7 +721,13 @@ export class VerificationService {
     if (this.#stopped || this.#monitor?.found) return this.#keep();
     this.#epoch = epoch;
     this.#emit({ type: "epoch", epoch: epoch.toString() });
-    const monitor = new ReconciliationMonitor(this.#verifier, this.#recorder, epoch, this.#options);
+    const monitor = new ReconciliationMonitor(
+      this.#verifier,
+      this.#recorder,
+      epoch,
+      this.#options,
+      this.#monitor?.unconfirmed ?? null,
+    );
     monitor.subscribe((event) => this.#emit(event));
     this.#monitor = monitor;
     void monitor.start();

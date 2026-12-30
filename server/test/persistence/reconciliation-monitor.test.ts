@@ -4,9 +4,19 @@
 // model in memory for the records and the rules of migration 0013. The model is NOT database evidence:
 // that is pg-verification-records.test.ts. What the checks find in a ledger is verification.test.ts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AccountPass } from "../../src/ledger/account-verification";
 import type { DiscrepancySummary } from "../../src/ledger/reconciliation";
-import { EMPTY_STATE, fingerprintOf, type VerificationState } from "../../src/ledger/verification";
+import {
+  accountsOf,
+  EMPTY_STATE,
+  fingerprintOf,
+  type HistoryRead,
+  type VerificationState,
+} from "../../src/ledger/verification";
 import type {
+  AccountsVerification,
+  Comparison,
+  HistoryResult,
   HorizonResult,
   PartVerification,
   Verifier,
@@ -64,6 +74,13 @@ class ScriptedLedger implements Verifier {
   /** Delays every part until it is resolved. */
   gate: Promise<void> | null = null;
   readonly parts: [from: bigint, to: bigint, compare: string][] = [];
+  /** The account pass: its parts, what each answers instead of being consistent, how many it takes. */
+  readonly accountParts: bigint[] = [];
+  accountResult: Partial<AccountsVerification> | null = null;
+  accountsNeed = 1;
+  /** Reads of the history again; the first `historyFails` of them fail. */
+  historyReads = 0;
+  historyFails = 0;
   readonly since = new Set<bigint>();
   constructor(readonly log: string[] = []) {}
 
@@ -81,9 +98,10 @@ class ScriptedLedger implements Verifier {
   async part(
     state: VerificationState,
     through: bigint,
-    compare: "none" | "touched" | "all",
+    compare: Comparison,
     economySinceUs: bigint,
   ): Promise<PartVerification> {
+    if ((state.pending === null) !== (compare === "touched")) throw new Error("wrong kind of part");
     this.since.add(economySinceUs);
     await this.gate;
     const none = { reason: null, sqlState: null, discrepancies: [], state: null, evidence: null! };
@@ -94,7 +112,36 @@ class ScriptedLedger implements Verifier {
     if (this.bad !== null && this.bad > state.position && this.bad <= end) {
       return { ...none, status: "discrepancies", discrepancies: FOUND };
     }
-    return { ...none, status: "consistent", state: this.state(end) };
+    const next = { ...this.state(end), pending: state.pending };
+    return { ...none, status: "consistent", state: next };
+  }
+  async history(from: HistoryRead, through: bigint): Promise<HistoryResult> {
+    this.historyReads += 1;
+    if (this.historyReads <= this.historyFails) {
+      return { status: "unavailable", reason: "connection-lost", sqlState: null };
+    }
+    const end = from.position + this.partSize < through ? from.position + this.partSize : through;
+    const { position, transactions, chain } = this.state(end);
+    return { status: "ok", history: { position, transactions, chain } };
+  }
+  async accounts(
+    state: VerificationState,
+    pass: AccountPass | null,
+  ): Promise<AccountsVerification> {
+    await this.gate;
+    this.log.push("accounts");
+    this.accountParts.push(state.position);
+    const none = { reason: null, sqlState: null, discrepancies: [], state: null, evidence: null! };
+    if (this.failing !== null) {
+      return { ...none, status: this.failing, reason: "query", pass: null };
+    }
+    if (this.accountResult !== null) {
+      return { ...none, status: "incomplete", pass: null, ...this.accountResult };
+    }
+    const parts = this.accountParts.filter((p) => p === state.position).length;
+    return parts % this.accountsNeed !== 0
+      ? { ...none, status: "consistent", pass: pass ?? accountsOf(state) }
+      : { ...none, status: "consistent", pass: null, state: { ...state, pending: null } };
   }
 }
 
@@ -274,6 +321,7 @@ describe("one epoch: the first checks", () => {
       "part",
       "part",
       "part",
+      "accounts",
       "finish full consistent",
       "begin incremental",
       "horizon",
@@ -281,9 +329,9 @@ describe("one epoch: the first checks", () => {
       "finish incremental consistent",
     ]);
     expect(ledger.parts).toEqual([
-      [0n, 4n, "all"],
-      [4n, 8n, "all"],
-      [8n, 10n, "all"],
+      [0n, 4n, "totals"],
+      [4n, 8n, "totals"],
+      [8n, 10n, "totals"],
       [10n, 10n, "touched"],
     ]);
     expect(events).toEqual([
@@ -596,6 +644,241 @@ describe("the full check", () => {
   );
 });
 
+describe("the account pass of a full check", () => {
+  const DISAGREE = { reason: "pass-disagreement" } as const;
+  const full = (l: ScriptedLedger) => l.parts.filter(([, , c]) => c !== "touched");
+
+  it("one part per turn; what incremental checks verified meanwhile is caught up before the result", async () => {
+    const ledger = new ScriptedLedger();
+    const { monitor, records } = monitorOn(ledger, undefined, { fullEveryMs: 90_000 });
+    await monitor.start();
+    ledger.accountsNeed = 200; // 50 seconds of turns: an incremental check runs in between
+    await pass(100_000);
+    ledger.length = 25n;
+    ledger.partSize = 4n;
+    await pass(60_000);
+    const [, second] = records.of("consistent", "full");
+    expect(second!.result).toMatchObject({ position: "25", chain: chainAt(25n) });
+    expect(ledger.accountParts.filter((p) => p === 10n).length).toBe(200);
+    const caughtUp = ledger.parts.filter(([from, , c]) => from >= 10n && c === "touched");
+    const inFull = caughtUp.slice(-4);
+    expect(inFull).toEqual([
+      [10n, 14n, "touched"],
+      [14n, 18n, "touched"],
+      [18n, 22n, "touched"],
+      [22n, 25n, "touched"],
+    ]);
+    expect([monitor.found, monitor.stats().unavailable]).toEqual([false, 0]);
+  });
+
+  it("a finding of it is recorded and final", async () => {
+    const ledger = new ScriptedLedger();
+    ledger.accountResult = { status: "discrepancies", discrepancies: FOUND };
+    const { monitor, records, types } = monitorOn(ledger);
+    await monitor.start();
+    expect([monitor.found, types()]).toEqual([true, ["discrepancy", "recorded"]]);
+    expect(records.runs.map((r) => r.result)).toEqual([
+      { outcome: "discrepancy", fingerprint: PRINT, findings: FOUND },
+      { outcome: "incomplete", reason: "history-unchanged" },
+    ]);
+  });
+
+  it.each([
+    ["is interrupted", { status: "unavailable", reason: "connection-lost" }, "connection-lost"],
+    ["gives neither a next part nor a state", { status: "consistent" }, "failed"],
+  ] as const)(
+    "that %s: incomplete, no round at once, no finding; a new full check from the first transaction opens again",
+    async (_what, result, reason) => {
+      const ledger = new ScriptedLedger();
+      const records = new Records();
+      serviceOn(ledger, records, "a", { fullEveryMs: 90_000 });
+      const { admission, reason: closed } = admissionOn(records);
+      await pass(3_000);
+      expect(admission.mayOpenRound()).toBe(true);
+      ledger.accountResult = result;
+      await pass(90_000);
+      expect(records.of("incomplete", "full")[0]!.result).toEqual({
+        outcome: "incomplete",
+        reason,
+      });
+      expect([admission.mayOpenRound(), closed()]).toEqual([false, "full-check-incomplete"]);
+      ledger.accountResult = null;
+      ledger.parts.length = 0;
+      await pass(65_000);
+      expect(full(ledger)[0]![0]).toBe(0n);
+      expect(records.of("discrepancy")).toEqual([]);
+      expect(admission.mayOpenRound()).toBe(true);
+    },
+  );
+
+  const rewrite = (l: ScriptedLedger) => {
+    l.state = (p) => ({ ...EMPTY_STATE, position: p, transactions: p });
+  };
+  const codes = (records: Records) =>
+    records.runs.map(({ result: r }) =>
+      r?.outcome === "discrepancy" ? r.findings[0]!.code : r?.outcome === "incomplete" && r.reason,
+    );
+
+  it("disagrees, or finds something: on record at once; then the history is read again, and if it was rewritten, that is on record too (D-3)", async () => {
+    for (const [result, code] of [
+      [DISAGREE, "pass-disagreement"],
+      [{ status: "discrepancies", discrepancies: FOUND }, "digest-mismatch"],
+    ] as const) {
+      for (const rewritten of [false, true]) {
+        const ledger = new ScriptedLedger();
+        const { monitor, records, types } = monitorOn(ledger);
+        ledger.accountResult = result;
+        const history = ledger.history.bind(ledger);
+        const before: unknown[] = [];
+        ledger.partSize = 4n;
+        ledger.history = (...args) => {
+          before.push(codes(records)[0]); // the finding is on record before the first read
+          if (rewritten) rewrite(ledger);
+          return history(...args);
+        };
+        await monitor.start();
+        expect(before).toEqual([code, code, code]);
+        expect(codes(records)).toEqual([
+          code,
+          rewritten ? "history-chain-mismatch" : "history-unchanged",
+        ]);
+        const told = rewritten ? ["discrepancy", "discrepancy"] : ["discrepancy"];
+        expect(types()).toEqual([...told, "recorded"]);
+        await pass(130_000);
+        expect(records.runs).toHaveLength(2); // final
+      }
+    }
+  });
+
+  it("a verifier that restarts after a disagreement, even before the history was read again: no round until it is cleared", async () => {
+    const ledger = new ScriptedLedger();
+    const records = new Records();
+    ledger.accountResult = DISAGREE;
+    ledger.historyFails = Infinity;
+    const first = monitorOn(ledger, records);
+    await first.monitor.start();
+    first.monitor.stop(); // as if it were killed: nothing more is written
+    expect(codes(records)).toEqual(["pass-disagreement", false]);
+    expect(first.types()).not.toContain("recorded");
+
+    ledger.accountResult = null;
+    await monitorOn(ledger, records, {}, "b").monitor.start();
+    expect(records.of("consistent")).toHaveLength(2);
+    const { admission, reason } = admissionOn(records);
+    await pass(2_000);
+    expect([admission.mayOpenRound(), reason()]).toEqual([false, "discrepancy"]);
+    records.of("discrepancy")[0]!.cleared = true;
+    const next = admissionOn(records).admission;
+    await pass(2_000);
+    expect(next.mayOpenRound()).toBe(true);
+  });
+
+  it("the history cannot be read again, or the epoch changes meanwhile: tried again until it is known", async () => {
+    const ledger = new ScriptedLedger();
+    const records = new Records();
+    ledger.accountResult = DISAGREE;
+    ledger.historyFails = 3;
+    const { monitor, types } = monitorOn(ledger, records);
+    const accounts = ledger.accounts.bind(ledger);
+    ledger.accounts = (...args) => {
+      records.current = 2n; // the run of the reading is of the epoch that is current then
+      rewrite(ledger);
+      return accounts(...args);
+    };
+    await monitor.start();
+    expect(monitor.stats().unrecorded).toBe(1);
+    await pass(5_000);
+    expect(codes(records)).toEqual(["pass-disagreement", "history-chain-mismatch"]);
+    expect(records.runs.map((r) => r.epoch)).toEqual([1n, 2n]);
+    expect([types().at(-1), monitor.stats().unrecorded]).toEqual(["recorded", 0]);
+  });
+
+  it("no run for the reading: tried three times, then the finding is recorded without it", async () => {
+    const ledger = new ScriptedLedger();
+    const { monitor, records } = monitorOn(ledger);
+    ledger.accountResult = DISAGREE;
+    const accounts = ledger.accounts.bind(ledger);
+    ledger.accounts = (...args) => {
+      records.failing = ["begin"];
+      return accounts(...args);
+    };
+    await monitor.start();
+    expect(codes(records)).toEqual([false]);
+    await pass(3_000);
+    expect(codes(records)).toEqual(["pass-disagreement"]);
+    expect([ledger.historyReads, monitor.stats().unrecorded]).toEqual([0, 0]);
+  });
+
+  it("an incremental check finds something during the account pass: the open run of the full check serves", async () => {
+    const ledger = new ScriptedLedger();
+    const { monitor, records } = monitorOn(ledger, undefined, { fullEveryMs: 90_000 });
+    await monitor.start();
+    ledger.accountsNeed = 1_000;
+    await pass(100_000);
+    ledger.length = 12n;
+    ledger.bad = 11n;
+    await pass(61_000);
+    expect(codes(records).slice(-2)).toEqual(["history-unchanged", "digest-mismatch"]);
+    expect(records.of(null)).toEqual([]);
+  });
+
+  it("what an interrupted check has read is a condition in the next epoch too, and for a ledger that has become shorter", async () => {
+    const ledger = new ScriptedLedger();
+    const records = new Records();
+    ledger.accountResult = { status: "unavailable", reason: "connection-lost" };
+    serviceOn(ledger, records, "a");
+    await pass(2_000);
+    expect(records.of("incomplete", "full")).toHaveLength(1);
+    ledger.accountResult = null;
+    ledger.length = 9n;
+    records.current = 2n;
+    await pass(3_000);
+    expect(records.of("discrepancy")[0]).toMatchObject({
+      epoch: 2n,
+      result: { findings: [{ code: "cursor-ledger-mismatch" }] },
+    });
+  });
+
+  it("stopped during it: recorded as such, never as consistent", async () => {
+    const ledger = new ScriptedLedger();
+    ledger.accountsNeed = 2;
+    const accounts = ledger.accounts.bind(ledger);
+    const { monitor, records } = monitorOn(ledger);
+    ledger.accounts = async (...args) => {
+      const r = await accounts(...args);
+      monitor.stop();
+      return r;
+    };
+    await monitor.start();
+    await monitor.close();
+    expect(records.runs.map((r) => r.result)).toEqual([
+      { outcome: "incomplete", reason: "stopped" },
+    ]);
+  });
+
+  it("too many open stakes: incomplete and no round, until a check is below the limit again", async () => {
+    const ledger = new ScriptedLedger();
+    const records = new Records();
+    serviceOn(ledger, records, "a");
+    const { admission, reason } = admissionOn(records);
+    await pass(3_000);
+    const part = ledger.part.bind(ledger);
+    ledger.part = async (...args) => ({
+      ...(await part(...args)),
+      ...{ status: "incomplete", reason: "open-stake-limit", state: null },
+    });
+    await pass(61_000);
+    expect(records.of("incomplete", "incremental")[0]!.result).toEqual({
+      outcome: "incomplete",
+      reason: "open-stake-limit",
+    });
+    expect([admission.mayOpenRound(), reason()]).toEqual([false, "check-incomplete"]);
+    ledger.part = part;
+    await pass(61_000);
+    expect(admission.mayOpenRound()).toBe(true);
+  });
+});
+
 describe("the history on record", () => {
   /** A verifier that ended, with position 10 on record. */
   async function earlier(ledger: ScriptedLedger) {
@@ -613,7 +896,7 @@ describe("the history on record", () => {
     await monitorOn(ledger, records, {}, "b").monitor.start();
     expect(ledger.parts).toEqual([
       [0n, 10n, "none"],
-      [10n, 14n, "all"],
+      [10n, 14n, "totals"],
       [14n, 14n, "touched"],
     ]);
   });
