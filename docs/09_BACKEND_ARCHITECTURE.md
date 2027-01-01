@@ -3152,7 +3152,7 @@ D-O6 (§55.3) required a periodic, fail-closed drift detection before any networ
 | Demonstrated effective privilege restrictions         | Verified on Windows (§57.5, §57.9)                                                                                        |
 | Database isolation                                    | Verified on Windows through CONNECT privileges (§57.7)                                                                    |
 | Bootstrap and migration compatibility                 | Verified on Windows for one migration runner at a time. **Concurrent runners as the migrator: GAP** (§60.4)               |
-| Dump and restore; O-6 on a restored database          | **OPEN,** not run                                                                                                         |
+| Dump and restore; O-6 on a restored database          | Run on 2026-12-31: passed, focused, on Windows (§68)                                                                      |
 | Regression coverage                                   | Verified on Windows (§57.8, §57.9, §58.4, §59.4)                                                                          |
 | Decision on the remaining app and migrator privileges | Decided: the app holds no advisory function (§57.9); migrator J-1; large objects and the lock table J-2, J-3 (local only) |
 | Startup enforcement and drift detection               | Verified on Windows (§57.6, §59)                                                                                          |
@@ -3303,7 +3303,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 ### 63.3 Open obligations
 
 - **Property test with 100,000 independent sequences: PASSED** on 2026-12-31, in memory (§67).
-- **Missing mandatory coverage:** dump and restore, with privileges and O-6 on the restored database; an older build against a newer database, and the rollback. None of these has an implementation.
+- **Dump and restore, with privileges and O-6 on the restored database; older builds against a newer database, and the rollback: PASSED** on 2026-12-31, focused, on Windows (§68).
 - **Coverage gaps of O-6:** it names 7 constraints. The loss of any other one, such as the unique idempotency key, one settlement for each bet or the balance range, is not reported as drift; nor is a changed column type, NOT NULL, default or identity, nor an UNLOGGED table. Reconciliation finds only damage that has already happened. The extension of the policy closes these gaps (§64).
 - **FI-4 to FI-9:** FI-7 is covered only as "a win is not below its stake", because the payout calculation belongs to P8-10. FI-9 rests on static tests.
 - **A10:** case 3 is corrected and passed its focused Windows run; the rest of case 2 is accepted only for isolated local development (§65).
@@ -3320,7 +3320,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Source of truth:** written in the policy, derived a second time from the migration files by a test, and compared once with the catalog recorded in Checkpoint 3 Stage B. Never read from a live database.
 - **Consistency (corrected by the qualification):** the new queries read catalog rows of one snapshot, but the column names inside a printed expression are the current ones, as are printed trigger definitions and the advisory-lock check. Through each of these, two wrong states were combined into one pass (case 3 of A10); the next check refused. Case 3 stays open and is **not accepted**.
 - **PostgreSQL 16 only.** Another major version is refused until the policy is reviewed.
-- **Open:** Linux; O-6 on a restored database; each later migration (0014, 0015) needs its change in the policy.
+- **Open:** Linux; O-6 on a restored database (since run: §68); each later migration (0014, 0015) needs its change in the policy.
 
 ## 65. P8-9 A10: one consistent observation of the catalog (Stages A and B, 2026-12-30)
 
@@ -3362,5 +3362,18 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Proof of execution:** every index from 0 to 99,999 exactly once, with 100,000 different 128-bit seeds. One range repeated in a new process gave the identical record.
 - **Sensitivity:** 12 of 12 deliberately broken rules were found.
 - **Limits:** the in-memory store runs one unit at a time. Constraints, triggers, isolation, locks, the lease and the rules of migration 0014 rest on the PostgreSQL tests alone.
+
+## 68. P8-9 backup, restore and older builds (2026-12-31)
+
+**Status: PASSED on Windows PostgreSQL 16.16 (focused; 18 tests, 0 failed).** Tests and documentation only. Procedure, results and limits: `server/README.md` §45. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+- **Restore:** only into a new, prepared, empty database, in one transaction. Rows, sequences, migrations, schema objects and privileges are then identical, and all five runtime logins pass O-6 and A10.
+- **An unprepared target is refused,** and while it exists every other database of the cluster is refused too: the dump does not carry the owner and privileges of the database itself.
+- **Admission after a restore:** no round and no stake before a new full and incremental verification in the new epoch. Accepted stakes can be settled before that. Open findings stay open; permanent ones cannot be cleared.
+- **Older builds** (of migrations 0010 and 0013) refuse a database of 0014 in every program and change nothing.
+- **Way back:** no down-migrations. The backup from before the upgrade goes into another database and runs with the older build. Transactions after the backup are lost there; the upgraded original is kept.
+- **B-2 stays required before any deployment:** a backup from before a finding does not know it, and after a clean verification rounds open.
+- **Lease in the dump:** until it has expired, its holder's login and epoch are still valid in the copy. The procedure waits for the expiry with all old processes stopped.
+- **Not covered:** Linux, another cluster or major version, large databases, storage and encryption of backups.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

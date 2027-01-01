@@ -2911,8 +2911,8 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 | Requirement                                                                   | State                                                                                                                                                                 |
 | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Property test: 100,000 independent sequences** (approved 2026-12-28)        | **PASSED on 2026-12-31 (§44)**, against the in-memory store: 100,000 sequences of 100 operations, with replenishments. This decision replaces the open interpretation |
-| **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **MISSING.** No tool or test exists                                                                                                                                   |
-| **Older build against a newer database, and the documented rollback** (§37.8) | **MISSING.** Depends on the restore                                                                                                                                   |
+| **Dump and restore; privileges and O-6 on a restored database** (O-9, §37.8)  | **PASSED on 2026-12-31 (§45)**, focused, on Windows. Limits: §45.4                                                                                                    |
+| **Older build against a newer database, and the documented rollback** (§37.8) | **PASSED on 2026-12-31 (§45)**, focused, on Windows, with builds of 0010 and 0013                                                                                     |
 | FI-4 to FI-9 as acceptance criteria                                           | FI-4, FI-5, FI-6 and FI-8 have mutants, passed on Windows. FI-7: only "a win is not below its stake"; the calculation of a payout is P8-10. FI-9: static tests only   |
 | A10                                                                           | Case 3 corrected (§42). The rest of case 2 is accepted only for isolated local development (§42.4)                                                                    |
 | O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                 |
@@ -3254,7 +3254,7 @@ No table, column, index or table privilege changes. Both functions run with the 
 
 ## 44. Property qualification: 100,000 operation sequences (2026-12-31)
 
-**Status: PASSED. 100,000 of 100,000 sequences, 10,000,000 operations, 0 failures; no production defect found.** Uncommitted, on top of `b6c3444`; only `test/ledger/property.test.ts` and the documentation changed. **This is no PostgreSQL evidence:** the store is the in-memory oracle (§44.4). **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: PASSED. 100,000 of 100,000 sequences, 10,000,000 operations, 0 failures; no production defect found.** Committed locally as `d868d2f`; only `test/ledger/property.test.ts` and the documentation changed. **This is no PostgreSQL evidence:** the store is the in-memory oracle (§44.4). **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 ### 44.1 What a sequence is
 
@@ -3336,4 +3336,91 @@ The test demands a minimum for 82 outcomes and situations, per 1,000 sequences a
 - **Sequences are serial.** Concurrent batches are in the routine test only (40 sequences, about 10,000 operations).
 - **A replenishment cannot conflict:** its key and the fixed amount are its whole content.
 - **Not covered:** payout calculation (P8-10), more than four players in one ledger, long histories, several units of one player at the database at once.
-- **Noticed while reading, not changed:** `reconcile()` accepts a replenishment if the player has an initial grant in any currency; the wallet requires one in AQC. The wallet is the stricter of the two, and AQC is the only permanent currency.
+- **Noticed while reading, not changed:** `reconcile()` accepts a replenishment if the player has an initial grant in any currency; the wallet requires one in AQC. The wallet is the stricter of the two, and AQC is the only permanent currency. _(2026-12-31, tested on PostgreSQL: only the incremental check misses it, and only if the other grant lies before the part it examines. The database (`AQ043`), the wallet, the full check and the reconciler all refuse or find it. A correction is proposed, not authorized.)_
+
+## 45. Backup, restore and older builds (2026-12-31)
+
+**Status: PASSED on Windows, PostgreSQL 16.16 (focused; 18 tests, 0 failed, 0 skipped in the final runs).** Uncommitted, on top of `d868d2f`. Only tests and documentation were added: no production source, migration, privilege or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+**In short:** a dump restored into a new, prepared database is the same database, and it opens no round before a new verification. Two limits need care: what is missing from an old backup is not noticed (B-2), and a copy must not be used before the lease inside it has expired (§45.4).
+
+### 45.1 How to restore
+
+This is the procedure the tests follow. There is no operational backup tool.
+
+1. **Dump** with `pg_dump --format=custom`, the same major version as the server. It may run while the Authority works.
+2. **Stop** every Authority, verifier and identity runtime that could reach the restored database.
+3. **Create a new, prepared, empty database** (`dev/pg-roles-dev.cjs --database <name> --create 1`). Never restore over an existing one, and never into one made with a plain `CREATE DATABASE` (§45.3).
+4. **Restore** as the superuser with `pg_restore --single-transaction --exit-on-error`: everything or nothing.
+5. **Wait until the lease in the dump has expired** (5 s by default, at most 60 s), counted from the dump.
+6. **Compare the date of the backup** with what is known outside the database: findings and transactions recorded after it are missing (§45.4).
+7. **Start the independent verifier, then the Authority.** It gets a new epoch and waits for a full and an incremental check.
+
+The dump holds no roles and no passwords. On another cluster the eight logins must be created first; this was not tested.
+
+### 45.2 What was shown
+
+| Question                            | Result                                                                                                                                                                                                                                                                                  |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Is the copy the same?               | Yes, for two dumps (115 and 131 rows): all 16 tables row by row, 7 sequences, the versions and checksums of the 14 migrations, and 893 catalog entries (constraints, indexes, columns, functions, triggers, persistence, all privileges). `pg_dump`'s own definitions are identical too |
+| Would a difference be noticed?      | Yes: 12 kinds of single changes were each seen. What O-6 does not judge, such as a function's planner cost, only the second comparison sees                                                                                                                                             |
+| Do the runtime logins accept it?    | All five (both Authority slots, identity, verifier, recovery) pass their start checks with O-6 and A10. A disabled trigger in the copy is found by all five                                                                                                                             |
+| New rounds and stakes               | Refused in the new epoch until a new full and incremental check has passed (`AQ070`, `AQ071`). The old epoch is refused (`AQ001`); its evidence, which came with the dump, opens nothing                                                                                                |
+| Stakes that were open in the backup | A void and a loss were settled at once, before any verification, each exactly once                                                                                                                                                                                                      |
+| Open findings                       | Stay open and block, also after a clean new verification. Evidence from before the restore clears nothing. A permanent finding cannot be cleared, and records cannot be changed or deleted                                                                                              |
+| A dump during writes                | One consistent moment: 5 grants before it, 37 in it, 78 when it ended; reconciliation clean                                                                                                                                                                                             |
+| Damaged dump, or a target in use    | Refused; the target stays empty, or unchanged. No password in any message                                                                                                                                                                                                               |
+| The original database               | Unchanged throughout                                                                                                                                                                                                                                                                    |
+
+The database held every kind of transaction, both forms of grant, grants from before 0011, an imported and cleared finding, played and open rounds, reveals, sessions and tickets.
+
+### 45.3 A database that was not prepared
+
+- The dump brings the owners and privileges of the schema, tables, sequences and functions, the hardened advisory-lock functions included. **It does not bring those of the database itself:** it belongs to the administrator and is open to PUBLIC.
+- All five logins refuse it (`designated-database`; O-6: ownership and privileges).
+- **While it exists, they refuse every other database of the cluster as well** (`foreign-database`), and a running O-6 check reports `isolation`. A careless restore can therefore stop a healthy service.
+- Preparing it afterwards made it equal to the original, and all five logins passed.
+
+### 45.4 Limits
+
+- **B-2, a rollback is not noticed.** A backup from before a finding does not contain it. After a new clean verification rounds open, and nothing in the database says that a finding or later transactions ever existed. Shown by a test. Only evidence outside the database can close this (B-2, required before any deployment beyond isolated local development).
+- **An unexpired lease comes along.** The copy cannot know that it is a copy. Until the lease in it expires, a process with the holder's login and epoch passes the rules for stakes there, on the old evidence. Shown by a test; openings follow the same rule. In operation this needs a dump and a restore within the lease's 5 s (at most 60 s) and an Authority that is pointed at the copy: steps 2 and 5 of §45.1 exclude it. Any new Authority ends it at once.
+- **Small databases, one cluster, one PostgreSQL version.** Not tested: another cluster or major version, large dumps, duration, encryption or storage of backups, point-in-time recovery, Linux.
+
+### 45.5 Older builds against a database of 0014
+
+Two builds were made from their commits, with their own build steps, in temporary directories: `3ebb257` (migrations to 0013) and `b26ebfe` (to 0010).
+
+| Program                      | `3ebb257`                            | `b26ebfe`                            |
+| ---------------------------- | ------------------------------------ | ------------------------------------ |
+| Authority (each slot it has) | refused, `migrations: ahead`, exit 2 | refused, `migrations: ahead`, exit 2 |
+| Authority with `--migrate 1` | refused, `migration-missing`, exit 1 | refused, `migration-missing`, exit 1 |
+| Verifier, recovery tool      | refused, `migrations: ahead`, exit 2 | do not exist yet                     |
+| Identity runtime             | refused, `migrations: ahead`, exit 1 | refused, `migrations: ahead`, exit 1 |
+
+None of them changed anything. Today's programs refuse a database of 0013 in the same way (`behind`).
+
+### 45.6 The way back from 0014
+
+**There are no down-migrations. The way back is the backup from before the upgrade, restored into another database, with the older build.** Tested with real processes:
+
+1. A 0013 database on which `3ebb257` had played a round was dumped.
+2. An upgrade that failed (`AQ011`) left it exactly as it was.
+3. The upgrade to 0014 then succeeded, and one more grant was written.
+4. The backup was restored into another database: identical to the state before the upgrade. There `3ebb257` started its identity runtime, recovery tool, verifier and Authority, played a round in a new epoch and ended with exit 0.
+5. The upgraded original was untouched, and the copy could be upgraded again.
+
+**The loss:** every transaction after the backup is missing from the copy. The grant of step 3 existed only in the original. So stop all runtimes before the dump, upgrade at once, and decide about a way back before new transactions are accepted. Keep the upgraded database: it is the only record of what came later.
+
+### 45.7 Running the tests
+
+```sh
+# Besides AQUADIVE_PG_TEST_URL (a private, isolated cluster on 127.0.0.1); without all three they are skipped
+AQUADIVE_PG_BIN_DIR=<absolute path of pg_dump and pg_restore> AQUADIVE_PG_EXPECT_SYSTEM_ID=<cluster> \
+  npx vitest run test/persistence/backup-restore.test.ts       # ALONE: one test opens a database to PUBLIC
+  npx vitest run test/persistence/build-compatibility.test.ts  # needs git and its history
+```
+
+- Only databases named `aqd_t_<12 hex>` on the expected cluster are dumped or restored into, and only an empty one is a target.
+- **Failed first, through the tests alone:** wrongly expected names of findings, an incomplete layout of today's build, and four unsuitable changes in the comparison test (one that O-6 does not judge, one without effect, one of a table that does not exist, one that the schema refuses). No production defect was found.
+- **Evidence** (outside the repository): `p89-backup-restore`.
