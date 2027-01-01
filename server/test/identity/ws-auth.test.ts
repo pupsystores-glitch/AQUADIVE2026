@@ -99,7 +99,7 @@ describe("P8-8 WebSocket guest authentication: success", () => {
   it("authenticated money commands are refused server-busy (no wallet yet), never auth-required", async () => {
     const { app } = await start();
     const { client } = await authenticated(app);
-    const round = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
+    const round = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
     for (const [t, p] of [
       ["bet.place", { roundId: round, slot: 0, amountMinor: "100", currency: "AQC" }],
       ["bet.cashout", { roundId: round, slot: 0 }],
@@ -127,7 +127,7 @@ describe("P8-8 WebSocket guest authentication: success", () => {
     const anon = await session(app);
     anon.send(
       clientFrame("bet.place", {
-        roundId: "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192",
+        roundId: "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3",
         slot: 0,
         amountMinor: "1",
         currency: "AQC",

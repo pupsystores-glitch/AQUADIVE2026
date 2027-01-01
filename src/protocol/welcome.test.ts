@@ -4,7 +4,7 @@
 // round; an absent one means the server has no round to report. These tests
 // pin the amendment's scope: only `welcome` changed, `sync.snapshot` still
 // requires a snapshot, the 43 frames that existed before the amendment are
-// byte-identical, and a welcome without a snapshot carries no invented round.
+// byte-identical (but for the round id, P8-5 V-1), and a welcome without a snapshot carries no invented round.
 import { describe, expect, it } from "vitest";
 import { decodeServerFrame, encodeServerFrame } from "./codec";
 import { SESSION_SERVER_MESSAGES, WelcomePayload } from "./messages/server-session";
@@ -20,6 +20,10 @@ const golden = (name: string) => GOLDEN_V1.find((g) => g.name === name)!.frame;
 // corpus order. Computed from commit 402376c (P8-1), where the corpus had 43 frames.
 const PRE_AMENDMENT_COUNT = 43;
 const PRE_AMENDMENT_FINGERPRINT = "62db2945a29441ef";
+// P8-5 amendment V-1 (2027-01-02) changed the form of the round id, and with it that one value in
+// these frames. The pin is taken with the old value put back: nothing else in them changed.
+const ROUND_ID = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
+const ROUND_ID_402376C = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
 
 function fnv1a64(text: string): string {
   let h = 0xcbf29ce484222325n;
@@ -93,9 +97,15 @@ describe("pre-amendment golden frames (compatibility)", () => {
     expect(preAmendment.length).toBe(PRE_AMENDMENT_COUNT);
   });
 
-  it("the 43 earlier frames are byte-identical to commit 402376c, in the same order", () => {
+  it("the 43 earlier frames differ from commit 402376c in the round id only, in the same order", () => {
     const fingerprint = fnv1a64(
-      JSON.stringify(preAmendment.map((g) => [g.name, g.direction, g.frame])),
+      JSON.stringify(
+        preAmendment.map((g) => [
+          g.name,
+          g.direction,
+          g.frame.replaceAll(ROUND_ID, ROUND_ID_402376C),
+        ]),
+      ),
     );
     expect(fingerprint).toBe(PRE_AMENDMENT_FINGERPRINT);
   });

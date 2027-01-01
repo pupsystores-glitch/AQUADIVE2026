@@ -11,7 +11,7 @@ import { PUBLIC_SERVER_MESSAGES, type PublicServerMessageType } from "./messages
 import { SESSION_SERVER_MESSAGES, type SessionServerMessageType } from "./messages/server-session";
 
 const ID = "0193f6a2-8000-7000-a000-000000000001";
-const ROUND = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
+const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
 const BET = "0193f6a2-7c1e-7b20-9c3d-5e6f70819203";
 const SESSION = "6b1f0c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
 const HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -172,6 +172,14 @@ const endedCrash = {
   crashMultiplier: "3.64",
   reveal: { serverSeed: HASH },
 };
+const endedJackpot = {
+  roundId: ROUND,
+  outcome: "jackpot",
+  terminalTick: 1206,
+  jackpotMultiplier: "142.18",
+  chests: ["2.31", "7.04", "1.12"],
+  reveal: { serverSeed: HASH },
+};
 
 const PUBLIC_CASES = {
   "round.betting": {
@@ -250,8 +258,15 @@ const PUBLIC_CASES = {
     ],
   },
   "round.sync": {
-    accept: [sync, with_(sync, { boost: "5.551115123125783e-17", multiplier: "1" })],
+    accept: [
+      sync,
+      // V-3: absent when not published.
+      without(without(sync, "boost"), "worldY"),
+      with_(sync, { boost: "5.551115123125783e-17", multiplier: "1" }),
+    ],
     reject: [
+      ["null boost", with_(sync, { boost: null })],
+      ["empty worldY", with_(sync, { worldY: "" })],
       ["multiplier below 1", with_(sync, { multiplier: "0.99" })],
       ["non-canonical multiplier", with_(sync, { multiplier: "1.50" })],
       ["boost above 1", with_(sync, { boost: "1.5" })],
@@ -260,8 +275,14 @@ const PUBLIC_CASES = {
     ],
   },
   "round.boost": {
-    accept: [{ roundId: ROUND, tick: 430, creatureId: 7 }],
-    reject: [["fractional creature id", { roundId: ROUND, tick: 430, creatureId: 7.5 }]],
+    accept: [
+      { roundId: ROUND, tick: 430, creatureId: 7 },
+      { roundId: ROUND, tick: 430 }, // V-4
+    ],
+    reject: [
+      ["null creature id", { roundId: ROUND, tick: 430, creatureId: null }],
+      ["fractional creature id", { roundId: ROUND, tick: 430, creatureId: 7.5 }],
+    ],
   },
   "round.crashed": {
     accept: [
@@ -291,18 +312,16 @@ const PUBLIC_CASES = {
   "round.ended": {
     accept: [
       endedCrash,
-      {
-        roundId: ROUND,
-        outcome: "jackpot",
-        terminalTick: 1206,
-        jackpotMultiplier: "142.18",
-        chests: ["2.31", "7.04", "1.12"],
-        reveal: { serverSeed: HASH },
-      },
+      endedJackpot,
+      // V-2: the seed is not disclosed yet.
+      without(endedCrash, "reveal"),
+      without(endedJackpot, "reveal"),
     ],
     reject: [
       ["unknown outcome", with_(endedCrash, { outcome: "void" })],
       ["crash without multiplier", without(endedCrash, "crashMultiplier")],
+      ["null reveal", with_(endedCrash, { reveal: null })],
+      ["empty reveal", with_(endedCrash, { reveal: {} })],
       ["short seed", with_(endedCrash, { reveal: { serverSeed: "ab" } })],
       [
         "jackpot without chests",

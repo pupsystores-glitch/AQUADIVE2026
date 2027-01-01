@@ -16,7 +16,7 @@ export interface GoldenFrame {
   readonly frame: string;
 }
 
-// Identifiers: request ids are UUIDv4/v7, server ids UUIDv7.
+// Identifiers: request ids are UUIDv4/v7, server ids UUIDv7, the round id 64 hex digits (V-1).
 const REQ_HELLO = "3f8e2b9a-1c4d-4e5f-8a6b-7c8d9e0f1a2b";
 const REQ_AUTH = "3f8e2b9a-1c4d-4e5f-9a6b-7c8d9e0f1a2c";
 const REQ_BET0 = "0193f6a2-8000-7000-a000-000000000001";
@@ -25,7 +25,7 @@ const REQ_CASH = "0193f6a2-8000-7000-a000-000000000003";
 const REQ_PICK = "0193f6a2-8000-7000-a000-000000000004";
 const REQ_SYNC = "0193f6a2-8000-7000-a000-000000000005";
 const REQ_PING = "0193f6a2-8000-7000-a000-000000000006";
-const ROUND = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
+const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
 const BET0 = "0193f6a2-7c1e-7b20-9c3d-5e6f70819203";
 const BET1 = "0193f6a2-7c1e-7c30-ad4e-6f7081920314";
 const SESSION = "6b1f0c2e-3d4a-4b5c-8d6e-7f8091a2b3c4";

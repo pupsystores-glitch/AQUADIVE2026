@@ -88,8 +88,9 @@ export const PublicSnapshotSchema = z
         startServerMs: ServerTimeMsSchema,
         tick: TickSchema,
         multiplier: MultiplierSchema,
-        boost: BoostSchema,
-        worldY: WorldYSchema,
+        // Absent when the server does not publish them (P8-5 amendment V-3).
+        boost: BoostSchema.optional(),
+        worldY: WorldYSchema.optional(),
       })
       .optional(),
     world: z.object({ fromTick: TickSchema, creatures: CreatureListSchema }).optional(),

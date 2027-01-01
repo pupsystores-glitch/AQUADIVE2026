@@ -11,7 +11,9 @@
 // - `auth.resume` → `server-busy` when the server has no identity service
 //   (the P8-2 skeleton and the spectator mode). With one, `auth.resume` is
 //   served by the connection (connection.ts, P8-8) and never reaches this table.
-// - `sync.request`, `ping` → `server-busy`: not available on this server yet.
+// - `ping` → `server-busy`: not available on this server yet.
+// - `sync.request` → `server-busy` while there is no live round to report: always without a round
+//   source, and with one (P8-5, sync.ts) between rounds. Otherwise it is answered with a snapshot.
 //
 // Authenticated (REFUSALS_AUTHENTICATED, P8-8): the money commands answer
 // `server-busy` instead of `auth-required`: the caller IS authenticated, but
@@ -21,7 +23,7 @@
 // Both codes are registered as "transient": refused before processing, not
 // stored, the same id may be resent. The registry has no dedicated "not
 // available" code; adding one would be a further protocol change (owner
-// decision). Resync is P8-5/P8-6.
+// decision).
 //
 // Privileged commands (R-10, PRIVILEGE): every request that changes a player's state (money,
 // bonus; wallet operations when they exist) is "privileged". The table is exhaustive over the

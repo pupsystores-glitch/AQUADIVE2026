@@ -16,9 +16,16 @@
 //   node dev/spectate-dev.cjs [--port 8791] [--chain random|vectors-A|vectors-B]
 //                             [--chain-length N] [--dist <build dir>] [--stop-on-stdin-end 1]
 //                             [--allow-origin http://127.0.0.1:<vite port>]…
+//                             [--protocol-v1 1]
 //
 // --allow-origin (OD-18.7, repeatable): also lets the Classic game page served by the Vite dev
 // server open the spectator socket (spectator mode, src/network/). Loopback http origins only.
+//
+// --protocol-v1 1 (P8-5; off by default, any other value is refused): also serves the same rounds
+// in protocol v1 on ws://127.0.0.1:<port>/ws, to the --allow-origin origins (at least one is
+// required). Its frames pass the publication gate (persistence/publication-gate.ts). THIS harness
+// has one Authority in memory and no database, so there is no lease to prove and no evidence to
+// ask for: both are stand-ins that always agree. They show the path, not the gate's guarantees.
 //
 // The bind address is fixed to 127.0.0.1 (owner directive OD-18.6: no LAN or public network).
 // Prints one JSON line {"ready":true,…} once listening. SIGINT / SIGTERM: stop broadcasting,
@@ -44,6 +51,7 @@ function parseArgs(argv) {
     dist: join(__dirname, "..", "dist"),
     stdinStop: false,
     extraOrigins: [],
+    protocolV1: false,
   };
   for (let i = 0; i < argv.length; i += 2) {
     const [flag, value] = [argv[i], argv[i + 1]];
@@ -60,6 +68,9 @@ function parseArgs(argv) {
     } else if (flag === "--stop-on-stdin-end") {
       if (value !== "1") fail("bad --stop-on-stdin-end");
       out.stdinStop = true;
+    } else if (flag === "--protocol-v1") {
+      if (value !== "1") fail("bad --protocol-v1");
+      out.protocolV1 = true;
     } else if (flag === "--dist") {
       out.dist = resolve(value);
     } else if (flag === "--allow-origin") {
@@ -72,6 +83,9 @@ function parseArgs(argv) {
     } else {
       fail(`unknown argument ${flag}`);
     }
+  }
+  if (out.protocolV1 && out.extraOrigins.length === 0) {
+    fail("--protocol-v1 needs at least one --allow-origin");
   }
   if (out.chain !== "random" && out.chainLength !== null) fail("--chain-length is for random only");
   return out;
@@ -91,13 +105,14 @@ async function main() {
     AQUADIVE_SERVER_HOST: HOST,
     AQUADIVE_SERVER_PORT: String(args.port),
     AQUADIVE_LOG_LEVEL: "warn",
+    ...(args.protocolV1 ? { AQUADIVE_WS_ALLOWED_ORIGINS: args.extraOrigins.join(",") } : {}),
   });
   if (!parsed.ok) fail("invalid configuration");
   const config = parsed.config;
 
   const relay = await AuthorityRelay.launch();
   const vectors = args.chain !== "random";
-  await relay.start({
+  const started = await relay.start({
     mode: process.env.NODE_ENV === "test" ? "test" : "development",
     chain: vectors ? "public-test-vectors" : "random",
     clock: "monotonic",
@@ -106,7 +121,17 @@ async function main() {
     eventCapacity: null,
   });
 
-  const { app, readiness } = await buildApp(config);
+  let rounds;
+  if (args.protocolV1) {
+    const { PublicRoundStream } = require(join(src, "gateway", "broadcast.js"));
+    // The chain's public facts, as the Authority stated them when it started.
+    const { fv, chainId } = started.chain;
+    rounds = new PublicRoundStream({
+      commitment: { fv, hash: chainId },
+      onFailure: (why) => void end(3, `protocol v1 stream stopped: ${why}`),
+    });
+  }
+  const { app, readiness } = await buildApp(config, { rounds });
   let origins = [];
   let spectate = null;
   let ending = false;
@@ -117,6 +142,7 @@ async function main() {
     if (reason) process.stderr.write(`${JSON.stringify({ level: "error", msg: reason })}\n`);
     readiness.markDraining();
     broadcaster.stop();
+    if (code !== 0) rounds?.fail("source-gone");
     if (spectate) code === 0 ? spectate.closeAll() : spectate.failAll();
     const hardStop = setTimeout(() => process.exit(code === 0 ? 4 : code), 10_000);
     try {
@@ -137,6 +163,24 @@ async function main() {
   const broadcaster = new SpectateBroadcaster(relay, {
     onFailure: (why) => void end(3, `broadcast stopped: ${why}`),
   });
+  if (rounds) {
+    const { PublicationGate } = require(join(src, "persistence", "publication-gate.js"));
+    const standIn = {
+      lease: {
+        fenceAfterMs: 1000,
+        state: "held",
+        canPublish: () => true,
+        confirm: async () => true,
+        revoke: () => undefined,
+      },
+      openings: { mayPublish: () => null, published: () => undefined, withheld: () => undefined },
+    };
+    const gate = new PublicationGate(standIn.lease, standIn.openings, {
+      onRevoked: (why) => rounds.fail(`gate revoked: ${why}`),
+    });
+    broadcaster.subscribe(gate.witness);
+    broadcaster.subscribe(gate.wrap(rounds.accept));
+  }
   spectate = await registerSpectateRoutes(app, {
     broadcaster,
     host: HOST,
@@ -167,6 +211,7 @@ async function main() {
       pid: process.pid,
       authorityPid: relay.pid,
       chain: args.chain,
+      ...(rounds ? { protocolV1: `ws://${HOST}:${port}/ws` } : {}),
     })}\n`,
   );
 }

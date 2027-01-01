@@ -7,6 +7,7 @@
 
 import Fastify, { type FastifyInstance } from "fastify";
 import type { ServerConfig } from "./config";
+import type { PublicRoundStream } from "./gateway/broadcast";
 import { registerGateway, type GatewayHandle } from "./gateway/server";
 import { registerAuthRoutes } from "./http/auth";
 import { registerErrorHandlers } from "./http/error-handlers";
@@ -39,6 +40,12 @@ export interface AppOptions {
    * app starts and stops the revocation sweep with its own lifecycle.
    */
   readonly identity?: IdentityService;
+  /**
+   * P8-5 protocol v1 public round stream on /ws: LOOPBACK DEVELOPMENT ONLY, off unless given.
+   * `main.ts` never gives one; `buildApp` rejects it with NODE_ENV=production or a non-loopback
+   * host (gateway/server.ts). Independent of `identity`, of PostgreSQL and of the ledger.
+   */
+  readonly rounds?: PublicRoundStream;
 }
 
 export interface ServerApp {
@@ -64,14 +71,14 @@ export async function buildApp(config: ServerConfig, options: AppOptions = {}): 
   });
   registerErrorHandlers(app);
   registerHealthRoutes(app, readiness);
-  const { identity } = options;
+  const { identity, rounds } = options;
   if (identity !== undefined) {
     registerAuthRoutes(app, identity, config.allowedOrigins);
     registerWsTicketRoute(app, identity, config.allowedOrigins);
     app.addHook("onReady", async () => identity.start(app.log)); // sweep failures are logged
     app.addHook("onClose", async () => identity.stop());
   }
-  const gateway = await registerGateway(app, { config, readiness, identity });
+  const gateway = await registerGateway(app, { config, readiness, identity, rounds });
 
   return { app, readiness, gateway };
 }

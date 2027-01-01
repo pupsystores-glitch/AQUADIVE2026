@@ -12,18 +12,22 @@
 // | `round.betting` | `{ roundId, roundNumber, commitment, closesAtServerMs, bettingMs }` | entry(betting) |
 // | `round.dive`    | `{ roundId, startServerMs }`                                     | entry(diving) |
 // | `round.world`   | `{ roundId, fromTick, creatures }` (W-A stream, OD-5)            | ahead of need |
-// | `round.sync`    | `{ roundId, tick, multiplier, boost, worldY }`                   | uniform cadence while diving |
-// | `round.boost`   | `{ roundId, tick, creatureId }`                                  | goldfish consumed |
+// | `round.sync`    | `{ roundId, tick, multiplier, boost?, worldY? }`                 | uniform cadence while diving |
+// | `round.boost`   | `{ roundId, tick, creatureId? }`                                 | goldfish consumed |
 // | `round.crashed` | `{ roundId, tick, multiplier }`                                  | entry(crashed) |
 // | `round.impact`  | `{ roundId, tick, jackpotMultiplier }`                           | entry(impact) |
 // | `round.bonus`   | `{ roundId, pickClosesAtServerMs, pickWindowMs }` — no values     | entry(bonus) |
 // | `round.chests`  | `{ roundId, chests: [m0, m1, m2] }`                              | pick window closed |
-// | `round.ended`   | crash: `{ …, terminalTick, crashMultiplier, reveal }`; jackpot: `{ …, terminalTick, jackpotMultiplier, chests, reveal }` | after settlement commits |
+// | `round.ended`   | crash: `{ …, terminalTick, crashMultiplier, reveal? }`; jackpot: `{ …, terminalTick, jackpotMultiplier, chests, reveal? }` | after settlement commits |
 // | `feed.bets`     | `{ roundId, entries: [{ alias, slot, amountMinor, currency, cashoutMultiplier? }] }` | batched |
 // | `server.notice` | `{ kind: "drain" \| "maintenance", retryAfterMs? }`               | before planned shutdown |
 //
 // `round.sync` and `round.world` carry what both client replica options of
 // docs/09 §34.11 need: tick-stamped samples and creature DTOs with server ids.
+// P8-5 amendment (V-2, V-3, V-4): `reveal`, `boost`, `worldY` and `creatureId`
+// are optional. Absent means "not published by this server"; a server never
+// fills the gap with a placeholder. A `round.ended` without `reveal` says that
+// the seed has not been disclosed yet.
 // The type system keeps session messages out of the broadcast path
 // (`PublicServerMessage`); runtime allow-list builders (P8-5) stay required.
 
@@ -76,7 +80,13 @@ export const DurationMsSchema = integerIn(0, MAX_DURATION_MS);
 export const BoostSchema = decimalIn(0, 1);
 export const WorldYSchema = decimalIn(0, MAX_WORLD_Y_PX);
 
-/** The provably-fair commitment published before betting opens (OD-6 draft: hash chain). */
+/**
+ * The fairness commitment published before betting opens (OD-6 draft: hash chain).
+ * `hash` is the CHAIN's published commitment x_0, the same for every round of the
+ * chain (P8-5 amendment V-5): the seed s_j of round `chainIndex` = j satisfies
+ * SHA-256^j(s_j) = x_0. It is not SHA-256(s_j), except for j = 1. fv = 1 is
+ * experimental; the frame makes no further verification claim.
+ */
 export const CommitmentSchema = z.object({
   fv: integerIn(1, MAX_FAIRNESS_VERSION),
   chainIndex: CounterSchema,
@@ -134,14 +144,14 @@ export const RoundSyncPayload = z.object({
   roundId: RoundIdSchema,
   tick: TickSchema,
   multiplier: MultiplierSchema,
-  boost: BoostSchema,
-  worldY: WorldYSchema,
+  boost: BoostSchema.optional(),
+  worldY: WorldYSchema.optional(),
 });
 
 export const RoundBoostPayload = z.object({
   roundId: RoundIdSchema,
   tick: TickSchema,
-  creatureId: CreatureIdSchema,
+  creatureId: CreatureIdSchema.optional(),
 });
 
 export const RoundCrashedPayload = z.object({
@@ -173,7 +183,7 @@ export const RoundEndedPayload = z.discriminatedUnion("outcome", [
     outcome: z.literal("crash"),
     terminalTick: TickSchema,
     crashMultiplier: MultiplierSchema,
-    reveal: RevealSchema,
+    reveal: RevealSchema.optional(),
   }),
   z.object({
     roundId: RoundIdSchema,
@@ -181,7 +191,7 @@ export const RoundEndedPayload = z.discriminatedUnion("outcome", [
     terminalTick: TickSchema,
     jackpotMultiplier: MultiplierSchema,
     chests: ChestValuesSchema,
-    reveal: RevealSchema,
+    reveal: RevealSchema.optional(),
   }),
 ]);
 

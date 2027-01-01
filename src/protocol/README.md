@@ -6,6 +6,8 @@
 
 **P8-8 amendment (owner directive OD-18.15 option A, 2026-12-07):** `auth.ok` is `{ playerId?, player? }` with at least one present; `PlayerIdSchema` added (§21). No other message, field, code or rule changed.
 
+**P8-5 amendment (owner decisions V-1 … V-5, 2027-01-02):** the round id is 64 hex digits; `reveal`, `boost`, `worldY` and `creatureId` are optional; `commitment.hash` is the chain's commitment (§22).
+
 This is a pure TypeScript contract library. It imports only `zod` (v3 API, the installed 3.25.76) and itself. Nothing in the frontend application imports it, so it has no effect on the running game. Since P8-2 the independent `server/` package consumes it from this source (through `server/src/protocol.ts`, never a copy). `index.ts` is the only public surface.
 
 A protocol contract is not its runtime enforcement. **This library does not implement** authentication, sessions, rate limits, WebSocket networking, ordering, replay protection, idempotency storage, ledger transactions, cashout authority, settlement, provable fairness or the RTP fix. It defines and validates the frames that those later milestones will exchange (§16 lists who owns what).
@@ -76,20 +78,20 @@ No client schema contains a field that carries server authority (multiplier, pay
 
 ### Public (broadcast; `re` forbidden)
 
-| Type            | Payload                                                                                                                                                                                | Sent at                         |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `round.betting` | `{ roundId, roundNumber, commitment: { fv, chainIndex, hash }, closesAtServerMs, bettingMs }`                                                                                          | entry(betting)                  |
-| `round.dive`    | `{ roundId, startServerMs }`                                                                                                                                                           | entry(diving)                   |
-| `round.world`   | `{ roundId, fromTick, creatures: [{ id, kind, x, worldY, size, phase, dir }] }`                                                                                                        | ahead of need (W-A, OD-5)       |
-| `round.sync`    | `{ roundId, tick, multiplier, boost, worldY }`                                                                                                                                         | uniform cadence while diving    |
-| `round.boost`   | `{ roundId, tick, creatureId }`                                                                                                                                                        | goldfish consumed (server fact) |
-| `round.crashed` | `{ roundId, tick, multiplier }`                                                                                                                                                        | entry(crashed)                  |
-| `round.impact`  | `{ roundId, tick, jackpotMultiplier }`                                                                                                                                                 | entry(impact)                   |
-| `round.bonus`   | `{ roundId, pickClosesAtServerMs, pickWindowMs }` — **no chest values**                                                                                                                | entry(bonus)                    |
-| `round.chests`  | `{ roundId, chests: [m0, m1, m2] }`                                                                                                                                                    | when the pick window closes     |
-| `round.ended`   | crash: `{ roundId, outcome, terminalTick, crashMultiplier, reveal: { serverSeed } }`; jackpot: `{ roundId, outcome, terminalTick, jackpotMultiplier, chests, reveal: { serverSeed } }` | after the settlement commits    |
-| `feed.bets`     | `{ roundId, entries: [{ alias, slot, amountMinor, currency, cashoutMultiplier? }] }` (≤ 50)                                                                                            | batched                         |
-| `server.notice` | `{ kind: "drain" \| "maintenance", retryAfterMs? }`                                                                                                                                    | before a planned shutdown       |
+| Type            | Payload                                                                                                                                                                                  | Sent at                         |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `round.betting` | `{ roundId, roundNumber, commitment: { fv, chainIndex, hash }, closesAtServerMs, bettingMs }`                                                                                            | entry(betting)                  |
+| `round.dive`    | `{ roundId, startServerMs }`                                                                                                                                                             | entry(diving)                   |
+| `round.world`   | `{ roundId, fromTick, creatures: [{ id, kind, x, worldY, size, phase, dir }] }`                                                                                                          | ahead of need (W-A, OD-5)       |
+| `round.sync`    | `{ roundId, tick, multiplier, boost?, worldY? }`                                                                                                                                         | uniform cadence while diving    |
+| `round.boost`   | `{ roundId, tick, creatureId? }`                                                                                                                                                         | goldfish consumed (server fact) |
+| `round.crashed` | `{ roundId, tick, multiplier }`                                                                                                                                                          | entry(crashed)                  |
+| `round.impact`  | `{ roundId, tick, jackpotMultiplier }`                                                                                                                                                   | entry(impact)                   |
+| `round.bonus`   | `{ roundId, pickClosesAtServerMs, pickWindowMs }` — **no chest values**                                                                                                                  | entry(bonus)                    |
+| `round.chests`  | `{ roundId, chests: [m0, m1, m2] }`                                                                                                                                                      | when the pick window closes     |
+| `round.ended`   | crash: `{ roundId, outcome, terminalTick, crashMultiplier, reveal?: { serverSeed } }`; jackpot: `{ roundId, outcome, terminalTick, jackpotMultiplier, chests, reveal?: { serverSeed } }` | after the settlement commits    |
+| `feed.bets`     | `{ roundId, entries: [{ alias, slot, amountMinor, currency, cashoutMultiplier? }] }` (≤ 50)                                                                                              | batched                         |
+| `server.notice` | `{ kind: "drain" \| "maintenance", retryAfterMs? }`                                                                                                                                      | before a planned shutdown       |
 
 Creature ids are **server** ids (the engine restarts its ids per fresh engine, docs/09 §34.10 A4). `round.sync` and `round.world` carry what both client replica options of docs/09 §34.11 need.
 
@@ -133,7 +135,8 @@ No world data before the dive: disclosing the world at betting open is the rejec
 
 | Field                                            | Format                                                                         |
 | ------------------------------------------------ | ------------------------------------------------------------------------------ |
-| `roundId`, `betId`, `sessionId`                  | lower-case canonical RFC 9562 UUID, any version (server-generated)             |
+| `roundId`                                        | 64 lower-case hex digits, the Authority's round id (§22)                       |
+| `betId`, `sessionId`, `playerId`                 | lower-case canonical RFC 9562 UUID, any version (server-generated)             |
 | request `id`, `re`                               | lower-case canonical UUID, **version 4 or 7 only**; ULIDs are not accepted     |
 | `roundNumber`                                    | decimal string, 1 … 2^63 − 1 (fits `BIGINT`)                                   |
 | `chainIndex`, `ledgerSeq`                        | decimal string, 0 … 2^63 − 1                                                   |
@@ -339,3 +342,20 @@ zod v3 validation dominates (for the largest snapshot ≈ 100 µs of ≈ 147 µs
 | Compatibility | Every frame valid before the amendment is still valid, including the old `auth.ok { player }`. A decoder built before it refuses `auth.ok` without `player`; no such decoder is deployed (no network client exists before P8-6)   |
 
 `playerId` is optional in the schema only so that the earlier draft frame stays valid. A server built from P8-8 on always sends it (server test). Making it required before the first release is a cheap, open owner choice (it would retire the old frame from the corpus under the draft rules of §13).
+
+## 22. Amendment: the public round stream (P8-5, 2027-01-02)
+
+**Owner decisions V-1 … V-5 (2027-01-02):** the draft is fitted to what the Authority publishes. The protocol stays **DRAFT v1**; this is not a release. Runtime: `server/README.md` §48.
+
+| Decision         | Rule                                                                                                                                                                                                                                                                                                                   |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V-1 Round id     | `roundId` is the Authority's id: exactly 64 lower-case hex digits. A UUID is refused. Every other id keeps its format                                                                                                                                                                                                  |
+| V-2 Seed         | `round.ended.reveal` is optional. Absent: the seed has not been disclosed yet. How it is delivered later is not defined                                                                                                                                                                                                |
+| V-3 Boost, depth | `boost` and `worldY` are optional in `round.sync` and `snapshot.dive`. Absent: not published                                                                                                                                                                                                                           |
+| V-4 Creature     | `round.boost.creatureId` is optional. OD-5 stays open                                                                                                                                                                                                                                                                  |
+| V-5 Commitment   | `commitment.hash` is the **chain's** published commitment x_0, the same for every round of the chain. For the seed s_j of the round with `chainIndex` j: SHA-256 applied j times to s_j gives x_0. It is **not** SHA-256(s_j), except for j = 1 (docs/09 §16 proposed that per-round value). fv = 1 stays experimental |
+
+- **Absent is not empty:** `null`, `""` and `{}` are refused. A server never sends a placeholder.
+- **`terminalTick`** is the dive's last tick, of the crash or the impact, as the golden frames always had it.
+- **Golden corpus:** no frame added. The round id changed in the frames that carry one, nothing else (`welcome.test.ts` checks the pin with the old id put back).
+- **Compatibility:** a frame with a UUID round id is no longer valid. No decoder is deployed (no network client before P8-6).

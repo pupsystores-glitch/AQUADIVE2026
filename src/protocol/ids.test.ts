@@ -1,14 +1,17 @@
 // Identifier and index formats (P8-1; P1-D6; docs/20 §5.3 test 4).
 import { describe, expect, it } from "vitest";
 import {
+  BetIdSchema,
   ChestIdSchema,
   CounterSchema,
   CreatureIdSchema,
   isCounterString,
   MAX_COUNTER,
+  PlayerIdSchema,
   RequestIdSchema,
   RoundIdSchema,
   RoundNumberSchema,
+  SessionIdSchema,
   Sha256HexSchema,
   SlotSchema,
   TickSchema,
@@ -20,8 +23,11 @@ const V7 = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
 const V1 = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
 describe("UUIDs", () => {
-  it("round and bet ids accept any canonical lower-case version", () => {
-    for (const id of [V4, V7, V1]) expect(RoundIdSchema.safeParse(id).success).toBe(true);
+  it("bet, session and player ids accept any canonical lower-case version", () => {
+    for (const schema of [BetIdSchema, SessionIdSchema, PlayerIdSchema]) {
+      for (const id of [V4, V7, V1]) expect(schema.safeParse(id).success).toBe(true);
+      expect(schema.safeParse("a".repeat(64)).success).toBe(false);
+    }
   });
 
   it("request ids accept v4 and v7 only", () => {
@@ -42,8 +48,33 @@ describe("UUIDs", () => {
     1,
     null,
   ])("rejects non-canonical %p", (id) => {
-    expect(RoundIdSchema.safeParse(id).success).toBe(false);
+    expect(BetIdSchema.safeParse(id).success).toBe(false);
     expect(RequestIdSchema.safeParse(id).success).toBe(false);
+  });
+});
+
+describe("round ids (P8-5 amendment V-1)", () => {
+  const ID = "0123456789abcdef".repeat(4);
+
+  it("accept exactly 64 lower-case hex digits", () => {
+    expect(RoundIdSchema.safeParse(ID).success).toBe(true);
+  });
+
+  it.each([
+    V4,
+    V7,
+    ID.toUpperCase(),
+    ID.slice(1),
+    `${ID}0`,
+    `${ID}\n`,
+    ` ${ID.slice(1)}`,
+    `0x${ID.slice(2)}`,
+    "g".repeat(64),
+    "",
+    1,
+    null,
+  ])("reject %j", (id) => {
+    expect(RoundIdSchema.safeParse(id).success).toBe(false);
   });
 });
 

@@ -12,8 +12,10 @@
 
 export {
   decodeClientFrame,
+  encodePublicServerFrame,
   encodeServerFrame,
   errorCodeSpec,
+  formatMultiplier,
   MAX_CLIENT_FRAME_BYTES,
   MAX_TICK_HZ,
   negotiateProtocol,
@@ -26,5 +28,6 @@ export {
   type DecodeErrorCode,
   type ErrorCode,
   type ErrorCodeFor,
+  type PublicServerMessageInput,
   type SessionServerMessageInput,
 } from "../../src/protocol";

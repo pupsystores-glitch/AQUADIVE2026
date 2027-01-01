@@ -496,10 +496,11 @@ describe("R-10 D2: the running app with the PostgreSQL sweep path (fake wire ser
     clients = [];
   });
 
+  const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
   const MONEY = [
-    ["bet.place", { roundId: SID, slot: 0, amountMinor: "100", currency: "AQC" }],
-    ["bet.cashout", { roundId: SID, slot: 0 }],
-    ["bonus.pick", { roundId: SID, chestId: 1 }],
+    ["bet.place", { roundId: ROUND, slot: 0, amountMinor: "100", currency: "AQC" }],
+    ["bet.cashout", { roundId: ROUND, slot: 0 }],
+    ["bonus.pick", { roundId: ROUND, chestId: 1 }],
   ] as const;
 
   async function moneyCodes(client: TestClient) {

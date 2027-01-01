@@ -6,7 +6,7 @@ import { decodeServerFrame } from "../../src/protocol";
 import { clientFrame, connect, handshake, helloFrame } from "./helpers/client";
 import { startServer, type TestServer } from "./helpers/server";
 
-const ROUND = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
+const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
 
 let server: TestServer;
 beforeEach(async () => {

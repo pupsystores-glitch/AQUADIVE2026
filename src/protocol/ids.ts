@@ -3,9 +3,11 @@
 // One canonical form per identifier, so that idempotency comparisons and log
 // joins are exact string comparisons:
 //
-// - `roundId`, `betId`, `sessionId`, `playerId`: lower-case RFC 9562 UUID
-//   strings, any version (server-generated; `betId` and `playerId` are UUIDv7
-//   by docs/09 §14, §19.1). A client never sends a player id (docs/09 §9.4).
+// - `roundId`: the Authority's canonical round id, 64 lower-case hex digits (a
+//   SHA-256 value; P8-5 amendment V-1). No UUID is a round id.
+// - `betId`, `sessionId`, `playerId`: lower-case RFC 9562 UUID strings, any
+//   version (server-generated; `betId` and `playerId` are UUIDv7 by docs/09
+//   §14, §19.1). A client never sends a player id (docs/09 §9.4).
 // - Request `id`: lower-case UUID, version 4 or 7 only (client-generated with
 //   `crypto.randomUUID()` or a v7 generator). ULIDs are not accepted.
 // - Unsigned 63-bit counters (`roundNumber`, `chainIndex`, `ledgerSeq`):
@@ -36,7 +38,7 @@ export const integerIn = (min: number, max: number) =>
     .max(max)
     .refine((n) => !Object.is(n, -0), "negative zero");
 
-export const RoundIdSchema = z.string().regex(UUID).brand<"RoundId">();
+export const RoundIdSchema = z.string().regex(SHA256_HEX).brand<"RoundId">();
 export const BetIdSchema = z.string().regex(UUID).brand<"BetId">();
 export const SessionIdSchema = z.string().regex(UUID).brand<"SessionId">();
 export const PlayerIdSchema = z.string().regex(UUID).brand<"PlayerId">();

@@ -14,13 +14,13 @@ The owner authorized P8-2 as a narrowly scoped Phase 8 implementation exception 
 
 ## 1. What it does, and what it does not
 
-| Does                                                                                                             | Does not                                                       |
-| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `GET /health/live`, `GET /health/ready`                                                                          | Run rounds, ticks, crashes, bonuses or any game state          |
-| WebSocket `GET /ws`: Origin check, connection limits, hello timeout, frame-size and frame-rate limits, heartbeat | Authenticate anyone (`auth.resume` is refused)                 |
-| `hello` → `welcome` with the negotiated protocol, a fresh connection id, the server time and 60 Hz               | Send a round snapshot (none exists) or private player state    |
-| Refuse every other request with an `error` frame before processing                                               | Place, cash out, pick, settle, pay or store anything           |
-| Close connections with documented codes; graceful shutdown                                                       | `sync.request` handling, `pong`, broadcasts (later milestones) |
+| Does                                                                                                             | Does not                                                 |
+| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `GET /health/live`, `GET /health/ready`                                                                          | Run rounds, ticks, crashes, bonuses or any game state    |
+| WebSocket `GET /ws`: Origin check, connection limits, hello timeout, frame-size and frame-rate limits, heartbeat | Authenticate anyone (`auth.resume` is refused)           |
+| `hello` → `welcome` with the negotiated protocol, a fresh connection id, the server time and 60 Hz               | Send a round snapshot (only §48) or private player state |
+| Refuse every other request with an `error` frame before processing                                               | Place, cash out, pick, settle, pay or store anything     |
+| Close connections with documented codes; graceful shutdown                                                       | `pong`; `sync.request` and broadcasts only with §48      |
 
 ## 2. Layout
 
@@ -165,7 +165,7 @@ A peer that does not answer a WebSocket ping within one heartbeat interval is di
 | Request                                  | Answer (`error`, `re` = the request id)                                        |
 | ---------------------------------------- | ------------------------------------------------------------------------------ |
 | `bet.place`, `bet.cashout`, `bonus.pick` | `auth-required` (money commands need an authenticated session; none can exist) |
-| `auth.resume`, `sync.request`, `ping`    | `server-busy` (not available on this server yet)                               |
+| `auth.resume`, `sync.request`, `ping`    | `server-busy` (not available on this server yet; `sync.request`: see §48)      |
 
 Both codes are registered as **transient**: refused before processing, not stored, the same id may be resent. Nothing is looked up, stored or forwarded. The protocol registry has no dedicated "not available" code; adding one would be a further protocol change (an owner decision, see §10).
 
@@ -3533,3 +3533,53 @@ Outside the repository, `%LOCALAPPDATA%\AQUADIVE-PGQ\harness-linux`: host check,
 - Without a database: 12 of 12 cases of the file, among them bursts and rounds on a virtual clock.
 - On the private PostgreSQL 16.16 cluster, profile `smoke` only: each workload passed, with a consistent ledger and equal balances. **Smoke runs are not measurements.**
 - The harness has never run on Linux.
+
+## 48. Protocol v1 public round stream (P8-5, 2027-01-02)
+
+**Status: IMPLEMENTED LOCALLY, uncommitted.** Play money only, loopback development only. **P8-5 is not complete** (§48.5). OD-5, Stage 2 and SD-9 stay open. The Linux qualification covers `0f63d69` and says nothing about this code.
+
+`/ws` can deliver the live round in protocol v1. The v0 channel (`/dev/spectate`) is unchanged.
+
+### 48.1 Path
+
+Authority relay → `SpectateBroadcaster` → `PublicationGate` → `PublicRoundStream` → every open connection. The new part starts behind the gate, as one of its listeners. Gate, broadcaster, Authority and scheduler are unchanged.
+
+| File in `src/gateway/` | Does                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------------- |
+| `broadcast.ts`         | Checks an approved frame again, turns its events into v1 messages, keeps the live round |
+| `snapshot-builder.ts`  | Builds the public snapshot from the live round                                          |
+| `sync.ts`              | Snapshot in `welcome`; answer to `sync.request`                                         |
+
+### 48.2 Rules
+
+- **One frame, one turn.** A frame is checked completely, then applied, then sent. A snapshot is exactly the state after the messages its connection already has, so nothing is lost or repeated around a phase change.
+- **Join, reconnect, resync** are the same: a full snapshot, then the stream. `lastSeq` and `roundId` of a request are ignored. Without a live round the answer is `server-busy`.
+- **`round.sync`** is sent once per frame while diving, at the broadcaster's 10 Hz, whatever the round will do.
+- **Older frames** change nothing. A gap, a contradiction or an unreadable frame ends the stream for good; its connections are closed with 1011. A revoked gate does the same.
+- **Early facts stay inside:** `round.admitted` precedes its opening and is not sent, so a withdrawn opening leaves no trace in v1.
+- **Slow readers** are closed with 1013 above 1 MiB unsent.
+- **Commands** are refused as before. `feed` says 0 players because no bet can be placed here.
+- **Server times** are derived from ticks and the local clock. They are for display, late by the delivery delay. Ticks are exact.
+
+### 48.3 Switching it on
+
+There is no configuration variable, and `main.ts` never does it. Only the harness can:
+
+```
+node dev/spectate-dev.cjs --protocol-v1 1 --allow-origin http://127.0.0.1:5173
+```
+
+- Refused: any other value, no `--allow-origin`, `NODE_ENV=production`, a bind address that is not loopback (even with `AQUADIVE_SERVER_ALLOW_NON_LOOPBACK`). Upgrades from another machine get 403.
+- It needs no PostgreSQL. **The harness therefore gives the gate a stand-in lease and stand-in evidence that always agree.** This shows the path, not the gate's guarantees; those rest on §43.11.
+
+### 48.4 Tests
+
+`test/gateway/public-stream.test.ts`, 30 cases: 1,000 scripted rounds through the real broadcaster, gate and connections, with random joins and resyncs; secrecy and rhythm; withdrawn openings; faults; the restrictions; a real loopback socket; and the harness with the real Authority on vector chain A.
+
+### 48.5 Still missing in P8-5
+
+- Creatures and the world stream (OD-5), delivery of the seed, boost and depth.
+- 5,000 connections within one tick (p99). Each connection validates and encodes its own frames today.
+- A message for an interrupted round: clients only notice that `round.sync` stops (OD-11).
+- `authority-pg-dev.cjs` does not serve v1, so the stream has not run behind a gate with a real lease.
+- SD-9 and Stage 2, before any network.

@@ -3399,4 +3399,14 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 **Before any deployment beyond isolated local development:** B-2 (signed evidence outside the database, under another administrator, with its key outside the database), separate operating-system accounts, `pg_hba.conf`, a commit-time guarantee to be evaluated.
 
+## 70. P8-5 protocol v1 public round stream (2027-01-02)
+
+**Status: IMPLEMENTED LOCALLY, uncommitted; P8-5 stays INCOMPLETE.** Loopback development only, off by default. Details: `server/README.md` §48; protocol: `src/protocol/README.md` §22. **P8-9 stays IN PROGRESS, O-9 OPEN, P8-10 NOT AUTHORIZED.**
+
+- **Limited exception (owner, 2027-01-02):** P8-5 was blocked by OD-5, Stage 2 and SD-9. This increment is allowed on loopback only. All three stay **OPEN**, and their restrictions on public networks stay binding.
+- **Owner decisions:** V-1 round id of 64 hex digits; V-2 seed optional in `round.ended`; V-3 boost and depth optional; V-4 creature id optional; V-5 `commitment.hash` is the chain's published commitment. V-1 and V-5 replace the forms in §8.6 and §16 (a per-round hash x_(j−1)) for the draft protocol.
+- **Built:** round lifecycle, `round.sync`, snapshots in `welcome` and for `sync.request`, behind the unchanged publication gate. No database, no ledger, no bets.
+- **Not covered by the Linux qualification,** which tests `0f63d69`.
+- **Open in P8-5:** creatures (OD-5), seed delivery, 5,000 connections, a message for interrupted rounds, a run behind a gate with a real lease.
+
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

@@ -8,15 +8,23 @@
 // closes larger frames with 1009), permessage-deflate off (docs/09 §8.10).
 // On shutdown every connection is closed with 1001. With an identity service (P8-8) a connection
 // may authenticate with `auth.resume` (connection.ts).
+//
+// Public rounds (P8-5, protocol v1). OFF by default: no configuration variable turns them on, and
+// main.ts never does; only a caller that passes `rounds` (dev/spectate-dev.cjs) does. OD-5,
+// Stage 2 and SD-9 are open, so this is a loopback development exception and fails closed:
+// registration is refused with NODE_ENV=production or a bind address that is not loopback, and
+// every upgrade from an address that is not loopback is answered 403, whatever address the caller
+// really listens on.
 
 import { randomUUID } from "node:crypto";
 import websocket from "@fastify/websocket";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import type { ServerConfig } from "../config";
+import { isLoopbackHost, type ServerConfig } from "../config";
 import { errorKind } from "../http/error-handlers";
 import type { IdentityService } from "../identity/service";
 import type { Readiness } from "../ops/readiness";
 import { MAX_CLIENT_FRAME_BYTES } from "../protocol";
+import type { PublicRoundStream } from "./broadcast";
 import { CLOSE } from "./close-codes";
 import { GatewayConnection, type GatewayIdentity } from "./connection";
 import { ConnectionRegistry } from "./connection-registry";
@@ -30,6 +38,8 @@ export interface GatewayDeps {
   readonly readiness: Readiness;
   /** P8-8: serve `auth.resume` (guest sessions). Absent: refused with `server-busy` as in P8-2. */
   readonly identity?: IdentityService;
+  /** P8-5: the public round stream; loopback development only. Absent: no round frame exists. */
+  readonly rounds?: PublicRoundStream;
 }
 
 export interface GatewayHandle {
@@ -44,10 +54,25 @@ export interface GatewayHandle {
 const refuseUpgrade = (reply: FastifyReply, status: 403 | 503) =>
   reply.code(status).send({ error: errorKind(status) });
 
+/** True iff a peer address belongs to this machine (IPv4-mapped IPv6 included). */
+export function isLoopbackPeer(address: string): boolean {
+  return isLoopbackHost(address.replace(/^::ffff:/i, ""));
+}
+
+function requireLoopbackDevelopment(host: string): void {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("the public round stream refuses NODE_ENV=production");
+  }
+  if (!isLoopbackHost(host)) {
+    throw new Error("the public round stream requires a loopback bind address");
+  }
+}
+
 export async function registerGateway(
   app: FastifyInstance,
-  { config, readiness, identity }: GatewayDeps,
+  { config, readiness, identity, rounds }: GatewayDeps,
 ): Promise<GatewayHandle> {
+  if (rounds !== undefined) requireLoopbackDevelopment(config.host);
   const gatewayIdentity: GatewayIdentity | undefined =
     identity === undefined
       ? undefined
@@ -92,6 +117,7 @@ export async function registerGateway(
       else socket.terminate();
     },
     preClose: async () => {
+      rounds?.close();
       for (const connection of registry.snapshot()) connection.goAway();
       await allClosed();
       app.websocketServer.close();
@@ -105,6 +131,10 @@ export async function registerGateway(
     preValidation: async (request, reply) => {
       if (!request.ws) return;
       if (!readiness.ready) return refuseUpgrade(reply, 503);
+      if (rounds !== undefined && !isLoopbackPeer(request.ip)) {
+        request.log.warn("websocket upgrade refused: not loopback");
+        return refuseUpgrade(reply, 403);
+      }
       if (!origins.allows(request.headers.origin)) {
         request.log.info("websocket upgrade refused: origin");
         return refuseUpgrade(reply, 403);
@@ -133,6 +163,7 @@ export async function registerGateway(
         onClosed: (closed) => release(address, closed),
         identity: gatewayIdentity,
         address,
+        rounds,
       });
       if (!registry.add(address, connection)) {
         log.warn("connection refused: capacity reached during upgrade");

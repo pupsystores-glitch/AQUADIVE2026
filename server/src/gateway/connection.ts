@@ -47,6 +47,13 @@
 // authenticated refusal because the session is not verified is logged with its reason. A future
 // handler belongs where `onPrivilegedCommand` says, and nowhere else.
 //
+// Public rounds (P8-5; loopback development only, off unless the gateway has a round source). The
+// `welcome` carries the live round's snapshot and the connection joins the stream in the same
+// synchronous turn, so nothing falls between them. `sync.request` is answered from the same state
+// (sync.ts). Every frame, public or not, is numbered by the one `seq` of the connection. A reader
+// with more than MAX_UNSENT_BYTES waiting is closed with 1013; if the source fails, 1011. Without a
+// source `sync.request` is refused and no round frame exists, exactly as in P8-2.
+//
 // Frames over the size limit never reach step 1: `ws` (maxPayload) closes
 // them with 1009 itself. Frame contents are never logged; a decode failure's
 // `detail` (a schema path and issue kind, never input values) is.
@@ -54,20 +61,25 @@
 import type { FastifyBaseLogger } from "fastify";
 import {
   decodeClientFrame,
+  encodePublicServerFrame,
   encodeServerFrame,
   errorCodeSpec,
   type ClientMessage,
   type DecodeErrorCode,
   type ErrorCodeFor,
+  type PublicServerMessageInput,
   type SessionServerMessageInput,
 } from "../protocol";
+import type { PublicRounds, PublicRoundSubscriber } from "./broadcast";
 import { CLOSE, CLOSE_HANDSHAKE_TIMEOUT_MS, type CloseCode } from "./close-codes";
 import type { BoundConnection, Eligibility, VerificationStamp } from "../identity/bindings";
 import type { AuthenticateOutcome, PlayerContext } from "../identity/port";
 import { answerHello } from "./handshake";
 import { monotonicNow, TokenBucket, type MonotonicClock } from "./rate-limit";
 import { isPrivilegedRequest, REFUSALS, REFUSALS_AUTHENTICATED } from "./request-policy";
+import type { DistributiveOmit, PublicMessageDraft } from "./snapshot-builder";
 import { SOCKET_OPEN, type GatewaySocket } from "./socket";
+import { answerSync, withSnapshot } from "./sync";
 
 export type ConnectionPhase = "awaiting-hello" | "open" | "closing" | "closed";
 
@@ -101,6 +113,9 @@ export type PrivilegeDecision =
 /** Upper bound on one ticket redemption (a hung store must not leave the request unanswered). */
 export const AUTH_REDEEM_TIMEOUT_MS = 5000;
 
+/** Most bytes a connection may leave unread before the round stream gives it up. */
+export const MAX_UNSENT_BYTES = 1_048_576;
+
 export interface ConnectionLimits {
   readonly helloTimeoutMs: number;
   readonly messageRatePerSecond: number;
@@ -124,8 +139,11 @@ export interface ConnectionOptions {
   readonly address?: string;
   /** Override of AUTH_REDEEM_TIMEOUT_MS (tests). */
   readonly authTimeoutMs?: number;
+  /** P8-5: the public round stream. Absent: no round frames, `sync.request` refused. */
+  readonly rounds?: PublicRounds;
 }
 
+type EncodeResult = ReturnType<typeof encodeServerFrame>;
 type ErrorFrameCode = ErrorCodeFor<"error">;
 
 const DECODE_FAILURE_CLOSE: Readonly<Record<DecodeErrorCode, CloseCode>> = {
@@ -135,12 +153,13 @@ const DECODE_FAILURE_CLOSE: Readonly<Record<DecodeErrorCode, CloseCode>> = {
   "unknown-type": CLOSE.POLICY,
 };
 
-export class GatewayConnection implements BoundConnection {
+export class GatewayConnection implements BoundConnection, PublicRoundSubscriber {
   private phase: ConnectionPhase = "awaiting-hello";
   private auth: AuthState = "anonymous";
   private player: PlayerContext | undefined;
   private boundSessionId: string | undefined;
   private authTimer: NodeJS.Timeout | undefined;
+  private leaveRounds: (() => void) | undefined;
   private seq = 0;
   private alive = true;
   private helloTimer: NodeJS.Timeout | undefined;
@@ -218,6 +237,25 @@ export class GatewayConnection implements BoundConnection {
       this.sendError("auth-expired");
       this.close(CLOSE.AUTH_FAILED, reason);
     });
+  }
+
+  /** P8-5: the public messages of one approved frame, in order. */
+  deliver(messages: readonly PublicMessageDraft[]): void {
+    this.guard(() => {
+      if (this.phase !== "open") return;
+      // `ws` counts the bytes not yet handed to the system; a test double may not.
+      const { bufferedAmount = 0 } = this.socket as { readonly bufferedAmount?: number };
+      if (bufferedAmount > MAX_UNSENT_BYTES) {
+        this.close(CLOSE.TRY_AGAIN_LATER, "too slow");
+        return;
+      }
+      for (const message of messages) if (!this.sendPublic(message)) return;
+    });
+  }
+
+  /** P8-5: the round stream has failed. */
+  roundSourceLost(): void {
+    this.guard(() => this.close(CLOSE.INTERNAL, "round source unavailable"));
   }
 
   /** Attach listeners and start the hello timeout and the heartbeat. */
@@ -302,8 +340,10 @@ export class GatewayConnection implements BoundConnection {
       this.close(CLOSE.PROTOCOL_UNSUPPORTED, "protocol unsupported");
       return;
     }
-    if (this.send(answer.welcome)) {
+    const { rounds } = this.options;
+    if (this.send(withSnapshot(answer.welcome, rounds))) {
       this.phase = "open";
+      this.leaveRounds = rounds?.subscribe(this);
       this.log.info({ protocol: answer.protocol }, "handshake complete");
     }
   }
@@ -322,6 +362,13 @@ export class GatewayConnection implements BoundConnection {
     if (isPrivilegedRequest(msg.t)) {
       this.onPrivilegedCommand(msg);
       return;
+    }
+    if (msg.t === "sync.request") {
+      const answer = answerSync(msg, this.options.rounds);
+      if (answer !== null) {
+        this.send(answer);
+        return;
+      }
     }
     const code =
       this.auth === "authenticated" && msg.t !== "auth.resume"
@@ -455,10 +502,22 @@ export class GatewayConnection implements BoundConnection {
 
   /** Number, stamp, validate and send one frame; false (and the socket closing) if refused. */
   private send(draft: DistributiveOmit<SessionServerMessageInput, "seq" | "ts">): boolean {
+    return this.emit((seq, ts) =>
+      encodeServerFrame({ ...draft, seq, ts } as SessionServerMessageInput),
+    );
+  }
+
+  /** The same for a public message; the encoder refuses anything that is not one. */
+  private sendPublic(draft: PublicMessageDraft): boolean {
+    return this.emit((seq, ts) =>
+      encodePublicServerFrame({ ...draft, seq, ts } as PublicServerMessageInput),
+    );
+  }
+
+  private emit(encode: (seq: number, ts: string) => EncodeResult): boolean {
     if (this.socket.readyState !== SOCKET_OPEN) return false;
     this.seq += 1;
-    const frame = { ...draft, seq: this.seq, ts: String(this.wallClockMs()) };
-    const encoded = encodeServerFrame(frame as SessionServerMessageInput);
+    const encoded = encode(this.seq, String(this.wallClockMs()));
     if (!encoded.ok) {
       this.log.error({ code: encoded.code, detail: encoded.detail }, "outbound frame refused");
       this.close(CLOSE.INTERNAL, "internal error");
@@ -490,6 +549,7 @@ export class GatewayConnection implements BoundConnection {
   private enterClosing(): void {
     if (this.phase === "closing" || this.phase === "closed") return;
     this.phase = "closing";
+    this.leaveRounds?.();
     this.stopTimers();
     this.closeTimer = setTimeout(() => this.socket.terminate(), CLOSE_HANDSHAKE_TIMEOUT_MS);
   }
@@ -497,6 +557,7 @@ export class GatewayConnection implements BoundConnection {
   private onSocketClosed(code: number): void {
     if (this.phase === "closed") return;
     this.phase = "closed";
+    this.leaveRounds?.();
     this.stopTimers();
     clearTimeout(this.closeTimer);
     this.releaseIdentity();
@@ -532,6 +593,3 @@ export class GatewayConnection implements BoundConnection {
     }
   }
 }
-
-/** `Omit` applied to each member of a union separately. */
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

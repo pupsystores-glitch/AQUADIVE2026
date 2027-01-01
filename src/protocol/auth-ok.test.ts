@@ -20,6 +20,9 @@ const golden = (name: string) => GOLDEN_V1.find((g) => g.name === name)!.frame;
 // method of welcome.test.ts). Computed from commit fcdc165, where the corpus had 44 frames.
 const PRE_AMENDMENT_COUNT = 44;
 const PRE_AMENDMENT_FINGERPRINT = "b2d780c4b9e43a54";
+// P8-5 V-1 changed the form of the round id only; the pin is taken with the old value put back.
+const ROUND_ID = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
+const ROUND_ID_FCDC165 = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
 
 function fnv1a64(text: string): string {
   let h = 0xcbf29ce484222325n;
@@ -125,9 +128,15 @@ describe("pre-amendment golden frames (compatibility)", () => {
     expect(preAmendment.length).toBe(PRE_AMENDMENT_COUNT);
   });
 
-  it("the 44 earlier frames are byte-identical to commit fcdc165, in the same order", () => {
+  it("the 44 earlier frames differ from commit fcdc165 in the round id only, in the same order", () => {
     const fingerprint = fnv1a64(
-      JSON.stringify(preAmendment.map((g) => [g.name, g.direction, g.frame])),
+      JSON.stringify(
+        preAmendment.map((g) => [
+          g.name,
+          g.direction,
+          g.frame.replaceAll(ROUND_ID, ROUND_ID_FCDC165),
+        ]),
+      ),
     );
     expect(fingerprint).toBe(PRE_AMENDMENT_FINGERPRINT);
   });

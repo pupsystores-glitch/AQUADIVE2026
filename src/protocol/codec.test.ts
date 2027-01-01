@@ -13,7 +13,7 @@ import { MAX_CLIENT_FRAME_BYTES, MAX_NESTING_DEPTH, MAX_SERVER_FRAME_BYTES } fro
 import { GOLDEN_V1 } from "./test/golden-v1";
 
 const ID = "0193f6a2-8000-7000-a000-000000000001";
-const ROUND = "0193f6a2-7c1e-7a10-8b2c-4d5e6f708192";
+const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
 const golden = (name: string) => GOLDEN_V1.find((g) => g.name === name)!.frame;
 
 afterEach(() => {
