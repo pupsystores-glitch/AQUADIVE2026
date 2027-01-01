@@ -68,7 +68,7 @@ export const CHAIN_START = sha256("aquadive|ledger-verification|v1");
 
 /**
  * Operational: most stakes without a settlement at the horizon of a check. Four completely full rounds
- * (4 x 4,096 bets, scheduler/bet-book.ts MAX_BETS_PER_ROUND; test/ledger/boundaries.test.ts pins both
+ * (4 x 4,096 bets, MAX_BETS_PER_ROUND of the bet book; test/ledger/boundaries.test.ts pins both
  * limits). One round is open at a time, so more means that settlement has stopped. PROVISIONAL.
  */
 export const MAX_OPEN_STAKES = 16_384;

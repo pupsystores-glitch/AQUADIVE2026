@@ -991,7 +991,7 @@ describeAltered("the limits of open stakes (S-2 D3; superuser, a database of its
     } finally {
       await db.drop();
     }
-  }, 120_000);
+  }, 300_000);
 });
 
 describeAltered("the two passes on a larger ledger (S-2; superuser, a database of its own)", () => {

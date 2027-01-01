@@ -15,11 +15,18 @@ import { clientFrame, handshake } from "../helpers/client";
 import { describePg, freshDatabase, type TestDatabase } from "../helpers/pg";
 import { startServer, TEST_ORIGIN, testConfig } from "../helpers/server";
 
+/** What the routes answer with (src/http/auth.ts, ws-ticket.ts); each test reads the fields of its route. */
+interface Body {
+  player: { id: string; kind?: string };
+  ticket: string;
+  expiresInMs: number;
+}
+
 interface Res {
   status: number;
   headers: Record<string, string | string[] | undefined>;
   text: string;
-  json: () => any;
+  json: () => Body;
 }
 
 function req(

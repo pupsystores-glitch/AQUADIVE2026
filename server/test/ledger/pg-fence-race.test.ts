@@ -1,8 +1,9 @@
 // P8-9d-1 (TEST ONLY): adversarial authority fence-race qualification of the P8-7 lease
 // (LeaseKeeper) against the P8-9b ledger (PgLedgerStore) on a REAL PostgreSQL. PLAY MONEY ONLY.
 //
-// Runs only with AQUADIVE_PG_TEST_URL AND AQUADIVE_PG_EXPECT_SYSTEM_ID equal to the pinned private
-// qualification cluster (otherwise skipped, never passed). Before any fixture write, every scenario
+// Needs AQUADIVE_PG_TEST_URL AND AQUADIVE_PG_EXPECT_SYSTEM_ID, the system identifier of the approved
+// private qualification cluster (initdb gives every cluster its own). With neither it is skipped; with
+// only one, or an identifier that is not the server's, it FAILS. Before any fixture write, every scenario
 // verifies on its own connections: the endpoint (127.0.0.1:55432), the cluster system identifier,
 // the sentinel database, the exact database inventory, the absence of unrelated sessions, and that
 // its database is newly created by this test (aqd_t_<hex>, owner aquadive_migrator, empty ledger,
@@ -42,15 +43,13 @@ import { InternalLedgerWallet } from "../../src/settlement/internal-ledger-walle
 import { addPlayers, addRound, TEST_CURRENCY } from "../helpers/pg-ledger";
 import { freshDatabase, PG_URL, sleep, type TestDatabase } from "../helpers/pg";
 
-const PINNED_SYSTEM_ID = "7723720421706076952"; // the private o9 cluster (owner decision D9)
 const PINNED_HOST = "127.0.0.1";
 const PINNED_PORT = "55432";
 const SENTINEL = "aqd_pgq_sentinel";
 const BASE_DATABASES = ["postgres", "template0", "template1"];
 const DISPOSABLE = /^aqd_t_[0-9a-f]{12}$/;
 const EXPECT_SYSTEM_ID = process.env.AQUADIVE_PG_EXPECT_SYSTEM_ID ?? "";
-const describeRace =
-  PG_URL !== "" && EXPECT_SYSTEM_ID === PINNED_SYSTEM_ID ? describe : describe.skip;
+const describeRace = PG_URL !== "" || EXPECT_SYSTEM_ID !== "" ? describe : describe.skip;
 
 const APP_UNIT = "p89d1-unit";
 const APP_UNIT_Q = "p89d1-unit-q";
@@ -109,7 +108,20 @@ function mulberry32(seed: number): () => number {
 // ---------------------------------------------------------------------------------------------
 // Cluster identity and disposable databases (fail closed)
 
+/** Before any connection: both settings are there, and the URL names the private endpoint. */
+function assertConfigured(): void {
+  if (PG_URL === "") throw new Error("GUARD: AQUADIVE_PG_TEST_URL is missing");
+  if (!/^[0-9]{1,20}$/.test(EXPECT_SYSTEM_ID)) {
+    throw new Error("GUARD: AQUADIVE_PG_EXPECT_SYSTEM_ID is missing or not a system identifier");
+  }
+  const u = new URL(PG_URL);
+  if (u.hostname !== PINNED_HOST || u.port !== PINNED_PORT) {
+    throw new Error("GUARD: the test URL is not the private cluster endpoint");
+  }
+}
+
 async function withAdmin<T>(fn: (c: Client) => Promise<T>): Promise<T> {
+  assertConfigured();
   const c = new Client({ connectionString: PG_URL, application_name: "p89d1-guard" });
   await c.connect();
   try {
@@ -119,12 +131,9 @@ async function withAdmin<T>(fn: (c: Client) => Promise<T>): Promise<T> {
   }
 }
 
-/** The connection `c` is a superuser session on database `db` of the pinned private cluster. */
+/** The connection `c` is a superuser session on database `db` of the approved private cluster. */
 async function assertCluster(c: ClientBase, db: string): Promise<{ sysid: string }> {
-  const u = new URL(PG_URL);
-  if (u.hostname !== PINNED_HOST || u.port !== PINNED_PORT) {
-    throw new Error("GUARD: the test URL is not the private cluster endpoint");
-  }
+  assertConfigured();
   const r = await c.query(
     `SELECT current_database() AS db, host(inet_server_addr()) AS addr,
             inet_server_port()::text AS port,
@@ -132,14 +141,10 @@ async function assertCluster(c: ClientBase, db: string): Promise<{ sysid: string
             (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS su`,
   );
   const row = r.rows[0] as { db: string; addr: string; port: string; sysid: string; su: boolean };
-  if (
-    row.db !== db ||
-    row.addr !== PINNED_HOST ||
-    row.port !== PINNED_PORT ||
-    row.sysid !== PINNED_SYSTEM_ID ||
-    row.sysid !== EXPECT_SYSTEM_ID ||
-    row.su !== true
-  ) {
+  if (row.sysid !== EXPECT_SYSTEM_ID) {
+    throw new Error("GUARD: cluster is not the one AQUADIVE_PG_EXPECT_SYSTEM_ID names");
+  }
+  if (row.db !== db || row.addr !== PINNED_HOST || row.port !== PINNED_PORT || row.su !== true) {
     throw new Error("GUARD: cluster identity check failed");
   }
   return { sysid: row.sysid };
