@@ -6,7 +6,8 @@
 // runtime's session authorization, runs the check on its own uncommitted view, and rolls back. What
 // only a second session can show is committed in a database of its own. Changes to the ROLES concern
 // the whole cluster: they run in the exclusive block only (private cluster, one file at a time).
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { copyFileSync, cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Pool } from "pg";
@@ -28,6 +29,7 @@ import {
   type PrivilegeReason,
 } from "../../src/persistence/privilege-policy";
 import { ROLES } from "../../src/persistence/roles";
+import { buildServer, SERVER } from "../helpers/engine-build";
 import {
   describePg,
   describePgExclusive,
@@ -775,4 +777,223 @@ describePgExclusive("drift of the cluster's roles (private cluster, run alone)",
     },
     120_000,
   );
+
+  // ── J-4: what a role can do with its own login, without any administrator ─────────────────────────
+
+  /**
+   * As `key`, on a new connection of its real login. The reader and the auditor begin read-only, but
+   * that is only a default of the session: the role itself can lift it.
+   */
+  const asRole = async (key: keyof typeof ROLES, sql: string, on = db, lift = true) => {
+    const pool = on.rolePool(key, { max: 1 });
+    try {
+      if (lift) await pool.query("SET default_transaction_read_only = off");
+      return (await pool.query(sql)).rows[0];
+    } finally {
+      await pool.end();
+    }
+  };
+  const SETTING = "ALTER ROLE CURRENT_USER SET synchronous_commit = off";
+  /** Every stop finding of one runtime's check, and that it was final at once. */
+  const stopOf = async (role: Runtime) => {
+    const outcome = await verifyOnce(role);
+    if (outcome.status !== "drift") return outcome.status;
+    const { response, confirmation, findings } = outcome.drift;
+    return [response, confirmation, ...findings.map((f) => `${f.reason} ${f.role}`)].join(", ");
+  };
+  const everyRuntime = async (wanted: string) => {
+    for (const role of RUNTIMES) expect([role, await stopOf(role)]).toEqual([role, wanted]);
+  };
+
+  it("J-4: each of the eight logins can store an unsafe setting on itself: it works, and every runtime stops", async () => {
+    for (const key of ["reader", "auditor"] as const) {
+      await expect(asRole(key, SETTING, db, false)).rejects.toMatchObject({ code: "25006" });
+    }
+    for (const [key, name] of NAMES) {
+      await asRole(key, SETTING);
+      try {
+        // Not only a deviation: new sessions of this login no longer commit durably.
+        expect([key, await asRole(key, "SHOW synchronous_commit")]).toEqual([
+          ...[key, { synchronous_commit: "off" }],
+        ]);
+        await everyRuntime(`stop, immediate, unsafe-setting ${key}`);
+      } finally {
+        await admin.query(`ALTER ROLE ${name} RESET synchronous_commit`);
+      }
+    }
+    await everyRuntime("pass");
+  }, 120_000);
+
+  it("J-4: each login but the migrator's that creates a large object stops every runtime, those of other databases too", async () => {
+    const other = await freshDatabase();
+    try {
+      for (const [key] of NAMES) {
+        const { oid } = await asRole(key, "SELECT lo_create(0)::text AS oid", other);
+        try {
+          // The policy expects the migrator to own objects: its large object is not seen (README §37.4).
+          await everyRuntime(key === "migrator" ? "pass" : `stop, immediate, ownership ${key}`);
+        } finally {
+          await other.pool({ max: 1 }).query("SELECT lo_unlink($1::oid)", [oid]);
+        }
+      }
+      await everyRuntime("pass");
+    } finally {
+      await other.drop();
+    }
+  }, 120_000);
+
+  it("J-4: to lock out a login, NOLOGIN is itself drift; a connection limit of 0 is not", async () => {
+    for (const role of RUNTIMES) {
+      const found = await contained(admin, "ALTER ROLE aquadive_reader NOLOGIN", role);
+      expect(found.map((f) => f.reason)).toContain("role-attributes");
+      expect(await contained(admin, "ALTER ROLE aquadive_reader CONNECTION LIMIT 0", role)).toEqual(
+        [],
+      );
+    }
+  });
+
+  it("J-4: the reader's login alone ends both Authorities, the identity runtime and the verifier with exit 8, and blocks their restart until the database is corrected", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "aqd-j4-"));
+    const own = await freshDatabase();
+    const procs: ChildProcess[] = [];
+    try {
+      const dist = buildServer(tmp);
+      // Laid out like the package: the identity runtime looks for its migrations beside its build.
+      copyFileSync(join(SERVER, "package.json"), join(tmp, "package.json"));
+      cpSync(MIGRATIONS, join(tmp, "migrations"), { recursive: true });
+      const url = (key: keyof typeof ROLES) => own.roleUrl(key);
+      const authority = [
+        ...["--port", "0", "--chain", "random", "--debug-commands", "1", "--ttl-ms", "3000"],
+        ...["--renew-ms", "500", "--fence-ms", "2000", "--poll-ms", "200"],
+      ];
+      const tool = (name: string, ...args: string[]) => [
+        ...[join(SERVER, "dev", name), "--dist", dist, ...args],
+      ];
+      const PROGRAMS = {
+        slotA: [tool("authority-pg-dev.cjs", ...authority), { AQUADIVE_DATABASE_URL: url("app") }],
+        slotB: [
+          tool("authority-pg-dev.cjs", ...authority, "--slot", "b"),
+          { AQUADIVE_DATABASE_URL: url("appB") },
+        ],
+        identity: [
+          [join(dist, "server", "src", "main.js")],
+          {
+            NODE_ENV: "development",
+            AQUADIVE_IDENTITY_ENABLED: "true",
+            AQUADIVE_IDENTITY_DATABASE_URL: url("identity"),
+            AQUADIVE_SERVER_HOST: "127.0.0.1",
+            AQUADIVE_SERVER_PORT: "0",
+          },
+        ],
+        verifier: [
+          tool("ledger-verifier-dev.cjs", "--stop-on-stdin-end", "1"),
+          {
+            AQUADIVE_AUDITOR_DATABASE_URL: url("auditor"),
+            AQUADIVE_VERIFIER_DATABASE_URL: url("verifier"),
+          },
+        ],
+        recovery: [
+          tool("ledger-recovery-dev.cjs", "--list", "1"),
+          { AQUADIVE_RECOVERY_DATABASE_URL: url("recovery") },
+        ],
+      } as const;
+      const env = Object.entries(process.env).filter(([k]) => !/^(AQUADIVE_|PG)/i.test(k));
+      const start = (name: keyof typeof PROGRAMS) => {
+        const [args, vars] = PROGRAMS[name];
+        const proc = spawn(process.execPath, [...args], {
+          cwd: SERVER,
+          env: {
+            ...Object.fromEntries(env),
+            ...{ NODE_ENV: "test", NODE_PATH: join(SERVER, "node_modules") },
+            ...vars,
+          },
+          windowsHide: true,
+        });
+        procs.push(proc);
+        let out = "";
+        for (const s of [proc.stdout, proc.stderr]) s.on("data", (d) => (out += d));
+        const exited = new Promise<[name: string, code: number | null, at: number]>((r) =>
+          proc.once("close", (code) => r([name, code, performance.now()])),
+        );
+        const until = async (text: string) => {
+          for (const end = performance.now() + 60_000; !out.includes(text); await sleep(20)) {
+            if (proc.exitCode !== null || performance.now() > end) {
+              throw new Error(`${name}: no ${text}: ${out.slice(-2_000)}`);
+            }
+          }
+        };
+        return { proc, exited, until, out: () => out };
+      };
+      const log = async () =>
+        (
+          await own.pool({ max: 1 }).query(
+            `SELECT count(*)::int AS lines,
+                    (count(*) FILTER (WHERE action = 'authority.released'))::int AS released
+               FROM audit_log`,
+          )
+        ).rows[0] as { lines: number; released: number };
+      /** The holder (slot A), then the others. */
+      const startAll = async () => {
+        const [verifier, slotA] = [start("verifier"), start("slotA")];
+        await slotA.until('"ready":true');
+        const [slotB, identity] = [start("slotB"), start("identity")];
+        await Promise.all([slotB.until('"standby"'), identity.until("listening")]);
+        return [slotA, slotB, identity, verifier];
+      };
+
+      let object = "";
+      for (const [what, attack, reason, correct] of [
+        [
+          "setting",
+          () => asRole("reader", SETTING, own),
+          "unsafe-setting",
+          () => "ALTER ROLE aquadive_reader RESET synchronous_commit",
+        ],
+        [
+          "large object",
+          async () => {
+            object = (await asRole("reader", "SELECT lo_create(0)::text AS oid", own)).oid;
+          },
+          "ownership",
+          () => `SELECT lo_unlink(${object}::oid)`,
+        ],
+      ] as const) {
+        const running = await startAll();
+        const t0 = performance.now();
+        await attack();
+        try {
+          const ended = await Promise.all(running.map((p) => p.exited));
+          expect([what, ...ended.map(([name, code]) => [name, code])]).toEqual([
+            ...[what, ["slotA", 8], ["slotB", 8], ["identity", 8], ["verifier", 8]],
+          ]);
+          for (const p of running) expect(p.out()).toContain(`"reason":"${reason}"`);
+          const before = await log();
+          expect(before.released).toBe(0); // the lease was left to expire
+          const names = Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[];
+          const refused = names.map(start);
+          const codes = (await Promise.all(refused.map((p) => p.exited))).map(([n, code]) => [
+            ...[n, code],
+          ]);
+          expect([what, ...codes]).toEqual([
+            ...[what, ["slotA", 2], ["slotB", 2], ["identity", 1], ["verifier", 2]],
+            ["recovery", 2],
+          ]);
+          for (const p of refused) expect(p.out()).toContain(reason);
+          expect(await log()).toEqual(before);
+          const afterMs = Object.fromEntries(ended.map(([n, , at]) => [n, Math.round(at - t0)]));
+          process.stdout.write(`${JSON.stringify({ j4: { what, exitAfterMs: afterMs } })}\n`);
+        } finally {
+          await own.pool({ max: 1 }).query(correct());
+        }
+      }
+      const again = await startAll();
+      for (const p of again) p.proc.stdin.end("stop\n");
+      expect((await again[0]!.exited)[1]).toBe(7); // its own command, not drift
+    } finally {
+      for (const p of procs) p.kill();
+      await sleep(500);
+      await own.drop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 300_000);
 });

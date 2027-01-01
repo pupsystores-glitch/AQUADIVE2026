@@ -4,6 +4,7 @@
 // statements, NOT database evidence: that is pg-verifier.test.ts.
 import { describe, expect, it } from "vitest";
 import { AQC } from "../../src/ledger/economy";
+import { digestOf, keyOf, type LedgerCommand } from "../../src/ledger/keys";
 import { withWrites } from "../../src/ledger/reconcile";
 import { accountKey } from "../../src/ledger/types";
 import {
@@ -1064,6 +1065,102 @@ it("a replenishment without an initial grant before it: found; after one: allowe
   };
   expect(from(["1", "4", "5", "6"])).toBe("consistent");
   expect(from(["6"])).toEqual(["replenishment-rule-violation"]);
+});
+
+describe("an initial grant counts only in its own currency", () => {
+  /** A grant that no wallet would write, as the next transaction; every row and balance fits it. */
+  function append(ledger: FakeLedger, command: LedgerCommand & { kind: "grant" | "replenish" }) {
+    const { playerId, currency, amountMinor } = command;
+    if (ledger.account(playerId, currency) === undefined) {
+      const id = `${ledger.accounts.length + 1}`;
+      ledger.accounts.push({ id, owner_kind: "player", player_id: playerId, currency });
+    }
+    const last = ledger.transactions.at(-1)!;
+    const seq = `${big(last.seq) + 1n}`;
+    ledger.transactions.push({
+      ...{ seq, key: keyOf(command), digest: digestOf(command), kind: "grant" },
+      ...{ player_id: playerId, currency, bet_id: null, round_number: null, authority_epoch: "1" },
+      ...{ amount_minor: `${amountMinor}`, stake_minor: null, entry_count: "2" },
+      created_us: last.created_us,
+    });
+    const issuance = ledger.accounts.find(
+      (a) => a.owner_kind === "issuance" && a.currency === currency,
+    )!;
+    const entry = { tx_seq: seq, currency };
+    ledger.entries.push(
+      { ...entry, leg: "1", account_id: issuance.id, amount_minor: `${-amountMinor}` },
+      {
+        ...{ ...entry, leg: "2", amount_minor: `${amountMinor}` },
+        account_id: ledger.account(playerId, currency).id,
+      },
+    );
+    return ledger.project();
+  }
+  const replenishment = (n: number) => ({
+    ...{ kind: "replenish" as const, playerId: player(n), requestId: request(9) },
+    ...{ currency: AQC, amountMinor: 50_000n },
+  });
+  const wanted = ["replenishment-rule-violation"];
+
+  it("a replenishment after an XTS one only: found by a full check and by an incremental one from every position", async () => {
+    // Player 3 has transaction 3, an initial grant in XTS, and nothing in AQC.
+    const ledger = append(new FakeLedger(await activity()), replenishment(3));
+    for (const size of [1, 2, 5, 13]) {
+      const v = ledger.verifier(only(size));
+      expect([size, (await verify(v)).codes]).toEqual([size, wanted]);
+      expect([size, (await verify(v, EMPTY_STATE)).codes]).toEqual([size, wanted]);
+    }
+    // A new verifier that continues from what was verified before, by either kind of check.
+    for (let at = 1n; at <= LAST; at += 1n) {
+      for (const before of [
+        await full(ledger.verifier(), at),
+        await parts(ledger.verifier(), EMPTY_STATE, at),
+      ]) {
+        const r = await verify(ledger.verifier(), before.state);
+        expect([at, r.codes, r.state]).toEqual([at, wanted, null]);
+      }
+    }
+  });
+
+  it("the wallet refuses the same request", async () => {
+    const w = new AquaCoinWallet(await activity());
+    const r = await w.replenish({ ...own(3), requestId: request(9) });
+    expect(r).toMatchObject({ status: "not-eligible", reason: "no-initial-grant" });
+  });
+
+  it("the key used again in the other currency is still a duplicate, in one part and from every position", async () => {
+    const ledger = append(new FakeLedger(await activity()), {
+      ...{ kind: "grant", playerId: player(1), currency: "XTS", amountMinor: 700n },
+    });
+    expect((await verify(ledger.verifier())).codes).toEqual(["duplicate-key"]);
+    expect((await verify(ledger.verifier(), EMPTY_STATE)).codes).toEqual(["duplicate-key"]);
+    for (let at = 1n; at <= LAST; at += 1n) {
+      const before = await full(ledger.verifier(), at);
+      const r = await verify(ledger.verifier(), before.state);
+      expect([at, r.codes]).toEqual([at, ["duplicate-key"]]);
+    }
+  });
+
+  it("a historical AQC one counts, whatever its amount, and without an epoch", async () => {
+    const store = new MemoryLedgerStore();
+    const w = new AquaCoinWallet(store);
+    store.beforeEconomy = true;
+    ok(await w.grant({ ...own(1), amountMinor: 500n })); // 1
+    store.beforeEconomy = false;
+    store.nowMs = 9n;
+    ok(await w.grantInitial(own(2))); // 2
+    ok(await w.replenish({ ...own(1), requestId: request(1) })); // 3
+    const ledger = new FakeLedger(store);
+    ledger.transactions[0]!.authority_epoch = null;
+    for (const size of [1, 2, 3]) {
+      const v = ledger.verifier(only(size));
+      expect((await verify(v, null, 1n)).codes).toEqual([]);
+      for (const at of [1n, 2n]) {
+        const before = await full(v, at, 1n);
+        expect([size, at, (await verify(v, before.state, 1n)).codes]).toEqual([size, at, []]);
+      }
+    }
+  });
 });
 
 describe("the amount of an initial AQC grant", () => {

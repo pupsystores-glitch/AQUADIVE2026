@@ -2105,16 +2105,16 @@ PostgreSQL's shared lock table is one fixed-size table for the whole cluster. If
 
 O-6 stops on a critical finding, for **every** runtime of the database: both Authority slots and the identity runtime compare all six roles (§36.1). Startup then refuses until an administrator has corrected the database. So whoever can cause a critical finding can keep the service down.
 
-| Scenario                                                                                                                                                                  | Label                                                  |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| An **administrator** stores an unsafe setting on any one of the six roles (`ALTER ROLE … SET synchronous_commit = off`): found from all three runtime logins, as STOP     | **Verified** (§36.7)                                   |
-| A **role itself** stores such a setting on its own login. PostgreSQL lets an ordinary role change its own session defaults, and the policy does not ask who made a change | **Unverified**: expected by static analysis, never run |
-| A role other than the migrator **creates a large object**. It then owns an object, which the policy reports as `ownership`, also STOP                                     | **Unverified**: expected by static analysis, never run |
+| Scenario                                                                                                                                                                  | Label                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| An **administrator** stores an unsafe setting on any one of the six roles (`ALTER ROLE … SET synchronous_commit = off`): found from all three runtime logins, as STOP     | **Verified** (§36.7)                               |
+| A **role itself** stores such a setting on its own login. PostgreSQL lets an ordinary role change its own session defaults, and the policy does not ask who made a change | **Verified** (2027-01-01, §46.2): all eight logins |
+| A role other than the migrator **creates a large object**. It then owns an object, which the policy reports as `ownership`, also STOP                                     | **Verified** (2027-01-01, §46.2): seven logins     |
 
-- If the unverified cases hold, one compromised credential, even the reader's, is enough to stop both slots and the identity runtime and to block their restart.
+- One compromised credential, even the reader's, is therefore enough to stop both slots, the identity runtime and the verifier and to block their restart (§46.2).
 - This is the intended direction of failure: it costs availability, not integrity.
 - **Recovery:** §36.6. Also stop using the credential first and replace it; otherwise the change can simply be repeated. For a stored setting, the administrator's correction is `ALTER ROLE … RESET …`.
-- **Before network activation:** test the unverified cases, and decide whether STOP is the right response to them.
+- **Before network activation:** decide whether STOP is the right response to these cases. They were tested on 2027-01-01 (§46.2).
 
 ### 37.5 Required operational safeguards
 
@@ -2918,7 +2918,7 @@ Each mutant removes one protection in a transaction that is always rolled back, 
 | O-6: constraints, indexes, columns, durability                                | Gaps above, closed by the extension (§41): focused PostgreSQL tests passed on Windows                                                                                 |
 | Performance: 500/s with p99 ≤ 20 ms                                           | **Not measured** (smoke only); the Linux environment is not approved                                                                                                  |
 | Full regression on Windows, then Linux once                                   | Not run                                                                                                                                                               |
-| J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | Not verified                                                                                                                                                          |
+| J-4 (§37.4): a role storing its own unsafe setting, or owning a large object  | **Verified on 2027-01-01 (§46.2)** on Windows: both stop every runtime. The owner's decision for a network is open                                                    |
 
 ### 40.7 D-6: the design as it was proposed (since decided, implemented and tested on Windows PostgreSQL: §43)
 
@@ -3217,7 +3217,7 @@ No table, column, index or table privilege changes. Both functions run with the 
 | The database takes stakes for a round that is stored but was not shown                                           | Solved before P8-10                                   |
 | `mayStake` is optional, and leaving it out allows stakes                                                         | Mandatory, before P8-10                               |
 | The database does not know what was published                                                                    | Assess a durable publication record (a new migration) |
-| `concurrent-ddl.test.ts`, case 12, sometimes runs into its time limit (§43.11)                                   | A correction of the test, not yet authorized          |
+| `concurrent-ddl.test.ts`, case 12, sometimes ran into its time limit (§43.11)                                    | Corrected in the test on 2027-01-01 (§46.3)           |
 
 ### 43.11 The publication gate checks openings (2026-12-30)
 
@@ -3248,7 +3248,7 @@ No table, column, index or table privilege changes. Both functions run with the 
 
 - **The two scenarios of Stage B,** repeated on PostgreSQL with a real catalog repeat, confirmation 7 ms and 39 ms after the withdrawal, the repeat pending or already passed: all 4 refused, never shown.
 - **Real processes:** 12 openings whose evidence was gone, as far as the Authority knew, before they were sent: 12 refused, 0 shown. In 6 of them the gate's own state was recorded and shows that the gate refused. In 4 crashes between storing and showing, recovery interrupted the round.
-- **Not caused by this change:** case 12 of `concurrent-ddl.test.ts` failed twice and then passed. Its `VACUUM` waits to truncate `pg_shdepend` while the check under test holds a transaction open, and runs into its time limit. It happens only if that shared catalog has empty pages at its end (reproduced). The test is unchanged.
+- **Not caused by this change:** case 12 of `concurrent-ddl.test.ts` failed twice and then passed. Its `VACUUM` waits to truncate `pg_shdepend` while the check under test holds a transaction open, and runs into its time limit. It happens only if that shared catalog has empty pages at its end (reproduced). Corrected since (§46.3).
 - **Skipped:** 2 cases that change the whole cluster.
 - **Evidence** (outside the repository): `p89-d6-gate`.
 
@@ -3336,23 +3336,23 @@ The test demands a minimum for 82 outcomes and situations, per 1,000 sequences a
 - **Sequences are serial.** Concurrent batches are in the routine test only (40 sequences, about 10,000 operations).
 - **A replenishment cannot conflict:** its key and the fixed amount are its whole content.
 - **Not covered:** payout calculation (P8-10), more than four players in one ledger, long histories, several units of one player at the database at once.
-- **Noticed while reading, not changed:** `reconcile()` accepts a replenishment if the player has an initial grant in any currency; the wallet requires one in AQC. The wallet is the stricter of the two, and AQC is the only permanent currency. _(2026-12-31, tested on PostgreSQL: only the incremental check misses it, and only if the other grant lies before the part it examines. The database (`AQ043`), the wallet, the full check and the reconciler all refuse or find it. A correction is proposed, not authorized.)_
+- **Noticed while reading, not changed:** `reconcile()` accepts a replenishment if the player has an initial grant in any currency; the wallet requires one in AQC. The wallet is the stricter of the two, and AQC is the only permanent currency. _(2026-12-31, tested on PostgreSQL: only the incremental check misses it, and only if the other grant lies before the part it examines. The database (`AQ043`), the wallet, the full check and the reconciler all refuse or find it. Corrected since, §46.1. This section's 100,000 sequences ran on the code before that correction.)_
 
 ## 45. Backup, restore and older builds (2026-12-31)
 
-**Status: PASSED on Windows, PostgreSQL 16.16 (focused; 18 tests, 0 failed, 0 skipped in the final runs).** Uncommitted, on top of `d868d2f`. Only tests and documentation were added: no production source, migration, privilege or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+**Status: PASSED on Windows, PostgreSQL 16.16 (focused; 18 tests, 0 failed, 0 skipped in the final runs).** Committed locally as `04726aa`; not pushed. Only tests and documentation were added: no production source, migration, privilege or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
 
 **In short:** a dump restored into a new, prepared database is the same database, and it opens no round before a new verification. Two limits need care: what is missing from an old backup is not noticed (B-2), and a copy must not be used before the lease inside it has expired (§45.4).
 
 ### 45.1 How to restore
 
-This is the procedure the tests follow. There is no operational backup tool.
+**Every step is required.** The tests follow this procedure. There is no operational backup tool.
 
-1. **Dump** with `pg_dump --format=custom`, the same major version as the server. It may run while the Authority works.
+1. **Dump** with `pg_dump --format=custom`, the same major version as the server. It may run while the Authority works. If there is a choice, end the Authority with a planned drain first: the lease in the dump is then released, and step 5 is met at once.
 2. **Stop** every Authority, verifier and identity runtime that could reach the restored database.
 3. **Create a new, prepared, empty database** (`dev/pg-roles-dev.cjs --database <name> --create 1`). Never restore over an existing one, and never into one made with a plain `CREATE DATABASE` (§45.3).
 4. **Restore** as the superuser with `pg_restore --single-transaction --exit-on-error`: everything or nothing.
-5. **Wait until the lease in the dump has expired** (5 s by default, at most 60 s), counted from the dump.
+5. **Show that the lease in the copy has expired,** as the superuser, before any runtime is given the copy's address: `SELECT holder, epoch, expires_at <= clock_timestamp() AS expired FROM authority_lease`. Go on only if `expired` is true. It takes 5 s by default, at most 60 s, counted from the dump, but the clock of the **restoring** server decides: if that clock is behind, it takes that much longer.
 6. **Compare the date of the backup** with what is known outside the database: findings and transactions recorded after it are missing (§45.4).
 7. **Start the independent verifier, then the Authority.** It gets a new epoch and waits for a full and an incremental check.
 
@@ -3384,7 +3384,7 @@ The database held every kind of transaction, both forms of grant, grants from be
 ### 45.4 Limits
 
 - **B-2, a rollback is not noticed.** A backup from before a finding does not contain it. After a new clean verification rounds open, and nothing in the database says that a finding or later transactions ever existed. Shown by a test. Only evidence outside the database can close this (B-2, required before any deployment beyond isolated local development).
-- **An unexpired lease comes along.** The copy cannot know that it is a copy. Until the lease in it expires, a process with the holder's login and epoch passes the rules for stakes there, on the old evidence. Shown by a test; openings follow the same rule. In operation this needs a dump and a restore within the lease's 5 s (at most 60 s) and an Authority that is pointed at the copy: steps 2 and 5 of §45.1 exclude it. Any new Authority ends it at once.
+- **An unexpired lease comes along.** The copy cannot know that it is a copy. Until the lease in it expires, a process with the holder's login and epoch passes the rules for stakes there, on the old evidence. Shown by a test; openings follow the same rule. In operation this needs a dump and a restore within the lease's 5 s (at most 60 s) and an Authority that is pointed at the copy: steps 2 and 5 of §45.1 exclude it. Step 2 is what counts: a process that still holds that lease could also renew it in the copy, and it would then not expire (from reading the code, not run). Any new Authority ends it at once.
 - **Small databases, one cluster, one PostgreSQL version.** Not tested: another cluster or major version, large dumps, duration, encryption or storage of backups, point-in-time recovery, Linux.
 
 ### 45.5 Older builds against a database of 0014
@@ -3424,3 +3424,71 @@ AQUADIVE_PG_BIN_DIR=<absolute path of pg_dump and pg_restore> AQUADIVE_PG_EXPECT
 - Only databases named `aqd_t_<12 hex>` on the expected cluster are dumped or restored into, and only an empty one is a target.
 - **Failed first, through the tests alone:** wrongly expected names of findings, an incomplete layout of today's build, and four unsuitable changes in the comparison test (one that O-6 does not judge, one without effect, one of a table that does not exist, one that the schema refuses). No production defect was found.
 - **Evidence** (outside the repository): `p89-backup-restore`.
+
+## 46. Three focused corrections (2027-01-01)
+
+**Status: IMPLEMENTED; focused Windows runs on PostgreSQL 16.16 PASSED.** Uncommitted, on top of `04726aa`. Production source changed in two files only, for §46.1; §46.2 and §46.3 are tests. No migration, privilege, setting or dependency changed. **O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.**
+
+### 46.1 An initial grant counts only in its own currency
+
+- **The defect (production).** A replenishment needs an earlier initial grant in AQC. `reconcile()` looked only for the key `grant:{player}:initial`, which names the player but not the currency. In an incremental check, an initial grant in another currency that lay before the examined part was therefore enough, and an unfounded credit of 500.00 AQC passed.
+- **Who was affected.** Only the incremental check. The wallet and the database (`AQ043`) refuse such a replenishment, and the full check and the reconciler found it. It takes damage below the database's rules, and only test currencies besides AQC exist.
+- **The correction.** `reconcile()` keeps the accounts (player **and** currency) that have an initial grant. `LedgerVerifier` reads player and currency together with the earlier keys, in the same query.
+- **Unchanged:** one key is used once across all currencies (`duplicate-key`), and a historical initial AQC grant counts whatever its amount and without an epoch.
+
+| Layer, for an AQC replenishment after an XTS grant only                     | Before        | Now     |
+| --------------------------------------------------------------------------- | ------------- | ------- |
+| Wallet; database                                                            | refused       | refused |
+| Reconciler; full check, in parts of any size                                | found         | found   |
+| `reconcile()` by itself, over several currencies                            | **not found** | found   |
+| Incremental check, grant before the part, from every position of the ledger | **not found** | found   |
+| A new verifier that continues from a verified position                      | **not found** | found   |
+
+- **The tests detect the old fault.** With the old source, two of the new cases of `reconcile.test.ts`, the new one of `verification.test.ts`, the one on PostgreSQL and the comparison of 400 random ledgers fail. That comparison had given the verifier AQC keys only, which hid the fault; it now gives it what the database does.
+- **The 100,000 sequences of §44 ran on the code before this correction.** The routine 1,000 passed on the new code. **The full property qualification is to be repeated on the final code, in the consolidated qualification.**
+
+### 46.2 J-4: a role stops every runtime by itself
+
+Both cases that §37.4 had only expected are confirmed, with the real logins. Nothing in the policy was changed.
+
+| A role, on its own login                               | Works for                                  | Found by all five runtime logins as                             |
+| ------------------------------------------------------ | ------------------------------------------ | --------------------------------------------------------------- |
+| `ALTER ROLE CURRENT_USER SET synchronous_commit = off` | All eight                                  | `unsafe-setting` and the role: STOP, final at the first finding |
+| Creates a large object, **also in another database**   | All eight; the migrator's is not a finding | `ownership` and the role: STOP, final at the first finding      |
+
+- **Read-only does not prevent it.** The reader and the auditor begin read-only and are refused at first (`25006`). That is a default of the session, which the role can lift itself.
+- **The setting is a real loss,** not only a deviation: new sessions of that login no longer commit durably.
+- **Real programs, with the reader's login alone:** both Authority slots, the identity runtime and the verifier ended with exit 8, about 1 to 10 s after the change (the check runs every 10 s). The lease was not released but left to expire. Every restart was refused, the recovery tool's too, and wrote nothing to the audit log. After the administrator's correction the four programs started again.
+- **Availability:** each of the eight credentials can stop the whole service, as often as it likes, until it is replaced. Integrity is not affected. A large object stops the runtimes of every database in the cluster.
+- **To lock out the login, do not use `NOLOGIN`:** that is itself a finding (`role-attributes`) and keeps the runtimes down. `CONNECTION LIMIT 0` is not a finding. So: limit to 0, end the role's sessions, undo its change (`ALTER ROLE … RESET …`, `lo_unlink`), replace the password, restore the limit. Only the two findings were tested, not this whole sequence.
+- **Cannot be prevented completely:** PostgreSQL has no privilege that keeps a role from storing its own settings. Creating large objects could be revoked from `PUBLIC`, which alone would not help.
+- **Recommended decision:** keep the STOP, for local development and as the default for a network. Before network activation require the safeguards of §37.5 (separate secrets, `pg_hba.conf`, an alert on exit 8) and a rehearsed recovery. **The decision is the owner's and is open.**
+
+### 46.3 Concurrent schema changes, case 12
+
+- **A defect of the test, not of production.** Its plain `VACUUM` also tries to cut empty pages off the end of a table. For `pg_shdepend`, which the check under test has read in its open transaction, it waits for that transaction, which waits for the test: until the limit of 5 s.
+- **The correction** is `VACUUM (TRUNCATE false)`. Only the cutting is left out. Every assertion and every time limit is unchanged: the ledger units succeed, the check passes, and it is not repeated.
+
+| With empty pages at the end of `pg_shdepend`                      | Result                                 |
+| ----------------------------------------------------------------- | -------------------------------------- |
+| The plain `VACUUM` beside a transaction that has read it, 5 times | 5 times the time limit                 |
+| `VACUUM (TRUNCATE false)` in the same state, 5 times              | 5 times done, in about 10 ms           |
+| Case 12 as it was                                                 | 3 of 6 runs failed                     |
+| Case 12 corrected                                                 | **15 of 15 passed**, each in about 4 s |
+| Case 12 corrected, with one real catalog change added (must fail) | Failed: the check was repeated         |
+
+Without that state, 5 of 5 passed, and so did the whole file.
+
+### 46.4 Runs
+
+| Run (Windows, final code)                                                                                                                                          | Passed | Failed | Skipped |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ------ | ------- |
+| 9 files in the PostgreSQL environment: verifier, reconciler (2), verification records, economy, store, round admission, privilege drift, concurrent schema changes | 407    | 0      | 2       |
+| 14 files without a database, among them the 1,000 property sequences and the 400 random ledgers                                                                    | 515    | 0      | 2       |
+
+- **Skipped:** two memory measurements and the two entry points of the large property run, all opt-in.
+- **Run alone:** privilege drift, with the five cases of O6-7 that change the cluster's roles (§36.8): fresh evidence for them, and for all eight roles.
+- **Failed on the way, through the tests alone:** a wrongly expected status of the wallet; the read-only default of two logins, not considered at first; and a test build without its migrations directory.
+- **Afterwards** the cluster's roles, connection limits, memberships and settings were as before, no test database was left, and the cluster was stopped.
+- **Not run:** the full regression, the 100,000 sequences, Linux, performance.
+- **Evidence** (outside the repository): `p89-final-corrections`.

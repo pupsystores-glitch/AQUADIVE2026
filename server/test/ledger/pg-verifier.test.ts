@@ -326,6 +326,29 @@ async function fixture(staking = false) {
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+/** An AQC replenishment of `playerId`, who has no account in AQC: every row and balance fits it. */
+function unfounded(playerId: string): (string | [string, unknown[]])[] {
+  const facts = { playerId, requestId: randomUUID(), currency: AQC, amountMinor: 50_000n };
+  const command = { kind: "replenish" as const, ...facts };
+  const seq = "(SELECT max(seq) FROM ledger_transactions)";
+  const account = (owner: string) =>
+    `(SELECT id FROM ledger_accounts WHERE currency = 'AQC' AND ${owner})`;
+  return [
+    `INSERT INTO ledger_accounts (player_id, currency) VALUES ('${playerId}', 'AQC')`,
+    [
+      `INSERT INTO ledger_transactions (idempotency_key, digest, kind, player_id, currency,
+                                        authority_epoch, amount_minor, entry_count)
+       VALUES ($1, $2, 'grant', $3, 'AQC', 1, 50000, 2)`,
+      [replenishKey(playerId, facts.requestId), digestOf(command), playerId],
+    ],
+    `INSERT INTO ledger_entries (tx_seq, leg, account_id, currency, amount_minor)
+     VALUES (${seq}, 1, ${account("owner_kind = 'issuance'")}, 'AQC', -50000),
+            (${seq}, 2, ${account(`player_id = '${playerId}'`)}, 'AQC', 50000)`,
+    `UPDATE ledger_accounts SET balance_minor = 50000, ledger_seq = ${seq}
+      WHERE player_id = '${playerId}' AND currency = 'AQC'`,
+  ];
+}
+
 describePg("LedgerVerifier on PostgreSQL (aquadive_auditor, READ ONLY)", () => {
   let f: Fixture;
   beforeAll(async () => {
@@ -534,6 +557,38 @@ describeAltered("altered ledgers (superuser, triggers off, a database of their o
     }
   }, 60_000);
 
+  it("a replenishment whose player has an initial grant in another currency only: refused by the wallet, found by every check", async () => {
+    const f = await fixture();
+    try {
+      const target = f.players[4]!; // 7.00 XTS, nothing in AQC
+      const wallet = await f.wallet.replenish({ ...f.own(target), requestId: randomUUID() });
+      expect(wallet).toMatchObject({ status: "not-eligible", reason: "no-initial-grant" });
+      const before = (await verify(f.verifier())).state!;
+      await alter(f.db, unfounded(target));
+      const wanted = ["replenishment-rule-violation"];
+      expect((await new LedgerReconciler(f.reader).run()).discrepancies.map((d) => d.code)).toEqual(
+        wanted,
+      );
+      for (const maxTransactions of [1, 3, 20_000]) {
+        const v = f.verifier({ limits: { maxTransactions } });
+        expect([maxTransactions, (await verify(v)).codes]).toEqual([maxTransactions, wanted]);
+        // The XTS grant in the same part, in an earlier one, and before the verified position.
+        for (const from of [EMPTY_STATE, before]) {
+          const r = await verify(v, from);
+          expect([maxTransactions, `${from.position}`, r.codes]).toEqual([
+            ...[maxTransactions, `${from.position}`, wanted],
+          ]);
+        }
+        for (let at = 1n; at < before.position; at += 1n) {
+          const { state } = await partsOf(v, EMPTY_STATE, at);
+          expect([at, (await verify(f.verifier(), state)).codes]).toEqual([at, wanted]);
+        }
+      }
+    } finally {
+      await f.db.drop();
+    }
+  }, 60_000);
+
   it("more than 20,000 valid transactions, with the default limits, without a stop", async () => {
     const db = await ledgerDatabase();
     try {
@@ -726,7 +781,7 @@ describeAltered("against the existing reconciler, on the same database (S-2; sup
       const cases: [
         name: string,
         by: "nobody" | "transactions" | "totals" | "accounts",
-        string[],
+        (string | [string, unknown[]])[],
       ][] = [
         ["nothing", "nobody", []],
         ["one balance", "totals", [add(a, 1)]],
@@ -771,6 +826,7 @@ describeAltered("against the existing reconciler, on the same database (S-2; sup
         ["a stake is gone", "totals", forget(seqOf(betKey("stake", f.open)))],
         // Its bet looks open, and a replenishment came after it.
         ["a loss is gone", "accounts", forget(loss)],
+        ["replenished after an XTS grant only", "accounts", unfounded(f.players[4]!)],
         [
           "an account without entries",
           "accounts",

@@ -379,6 +379,67 @@ describe("replenishments (economy.ts)", () => {
     expect(detail(reorder(snap, key, grantKey(P1)))).toEqual([`${key}: no-initial-grant`]);
   });
 
+  /** `snap` with P1's initial grant in XTS instead: its key does not change. */
+  const inOtherCurrency = (snap: LedgerSnapshot): LedgerSnapshot =>
+    patchTx(snap, grantKey(P1), (tx) => ({
+      currency: "XTS",
+      digest: digestOf({
+        ...{ kind: "grant", playerId: P1 },
+        ...{ currency: "XTS", amountMinor: tx.amountMinor },
+      }),
+      ...mapEntries(tx, (e) => ({
+        ...{ currency: "XTS", amountMinor: e.amountMinor },
+        account: { ...e.account, currency: "XTS" },
+      })),
+    }));
+
+  it("one after an initial grant in another currency only is found", async () => {
+    expect(detail(inOtherCurrency(await replenished()))).toEqual([`${key}: no-initial-grant`]);
+  });
+
+  it("in a later part only an earlier initial grant in AQC counts, not its key", async () => {
+    const snap = await replenished();
+    const i = at(snap, key);
+    const head = reconcile(
+      { ...snap, transactions: snap.transactions.slice(0, i) },
+      { projections: false },
+    );
+    expect(head.findings).toEqual([]);
+    const later = (initialGrants: string[]) =>
+      reconcile(
+        { ...snap, transactions: snap.transactions.slice(i) },
+        {
+          opening: head.carry,
+          earlier: {
+            keys: new Set([grantKey(P1)]),
+            initialGrants: new Set(initialGrants),
+            replenishedAtUs: new Map(),
+          },
+        },
+      ).findings.map((f) => f.detail);
+    expect(later([`player:${P1}:AQC`])).toEqual([]);
+    for (const other of [[], [`player:${P1}:XTS`], [`player:${P2}:AQC`]]) {
+      expect(later(other)).toEqual([`${key}: no-initial-grant`]);
+    }
+  });
+
+  it("one key for initial grants in two currencies is a duplicate, in one part and across two", async () => {
+    const snap = await replenished();
+    const first = snap.transactions[0]!;
+    const again = { ...inOtherCurrency(snap).transactions[0]!, seq: 99n };
+    const duplicates = (r: ReturnType<typeof reconcile>) =>
+      r.findings.filter((f) => f.code === "duplicate-key").map((f) => f.seq);
+    const empty = { playerAccounts: [] };
+    expect(duplicates(reconcile({ ...empty, transactions: [first, again] }))).toEqual([99n]);
+    expect(duplicates(reconcile({ ...empty, transactions: [again] }))).toEqual([]);
+    const earlier = {
+      keys: new Set([first.key]),
+      initialGrants: new Set([`player:${P1}:AQC`]),
+      replenishedAtUs: new Map(),
+    };
+    expect(duplicates(reconcile({ ...empty, transactions: [again] }, { earlier }))).toEqual([99n]);
+  });
+
   it("one of another amount, or whose key names another request, is found", async () => {
     const snap = await replenished();
     const other = patchTx(snap, key, (tx) => ({

@@ -16,10 +16,10 @@
 // on one account, a non-zero sum in any currency); entries that differ from the posting rule for
 // the kind; a terminal settlement without an earlier stake, a second terminal settlement, or one
 // whose player, currency, stake or round differs from its stake; a replenishment the economy does not
-// allow (economy.ts): another currency or amount, no earlier initial grant, a balance that was not
-// low, an open bet, or less than 24 hours after the account's previous one. The 24 hours are checked
-// only if the snapshot has the creation times, by the clock that wrote them. An initial AQC grant of
-// another amount than the economy's is a finding if `economySinceUs` says since when the economy's rules
+// allow (economy.ts): another currency or amount, no earlier initial grant in its currency, a balance
+// that was not low, an open bet, or less than 24 hours after the account's previous one. The 24 hours
+// are checked only if the snapshot has the creation times, by the clock that wrote them. An initial AQC
+// grant of another amount than the economy's is a finding if `economySinceUs` says since when the economy's rules
 // are in force and it was created then or later; an older (historical) one keeps its own amount.
 // And over the whole history: a player balance that was ever negative or above MAX_MINOR; a bet
 // whose escrow does not net to its stake while open or to zero once settled; an escrow balance
@@ -86,8 +86,13 @@ export interface LedgerCarry {
 
 /** Facts from before `opening.position` that the carry does not hold. */
 export interface EarlierFacts {
-  /** The keys of this part (and the initial-grant keys of its replenished players) used before it. */
+  /** The keys of this part used before it, in any currency. */
   readonly keys: ReadonlySet<string>;
+  /**
+   * The accounts (accountKey()) with an earlier initial grant, at least of those replenished in this
+   * part. Not the key: it names the player, not the currency.
+   */
+  readonly initialGrants: ReadonlySet<string>;
   /** Per account (accountKey()) replenished in this part: its latest earlier replenishment. */
   readonly replenishedAtUs: ReadonlyMap<string, bigint>;
 }
@@ -261,6 +266,8 @@ export function reconcile(
   const unresolved = new Map<string, number>();
   /** Per player account: its latest replenishment so far. */
   const replenishedAtUs = new Map<string, bigint>(earlier?.replenishedAtUs);
+  /** The player accounts with an initial grant so far. */
+  const initialGrants = new Set<string>(earlier?.initialGrants);
   const accountOf = (t: { readonly playerId: string; readonly currency: string }) =>
     accountKey({ owner: "player", playerId: t.playerId, currency: t.currency });
   for (const [betId, stake] of opening?.openBets ?? []) {
@@ -278,6 +285,7 @@ export function reconcile(
 
     if (keys.has(tx.key)) add("duplicate-key", `key ${tx.key} is used twice`, seq);
     keys.add(tx.key);
+    if (tx.kind === "grant" && tx.key === grantKey(tx.playerId)) initialGrants.add(accountOf(tx));
 
     const valid = fieldsValid(tx);
     if (!valid) add("invalid-field", `transaction ${tx.key} has a malformed field`, seq);
@@ -322,7 +330,7 @@ export function reconcile(
           }
         }
         const refusal = replenishmentRefusal(balanceOf(account), {
-          initialGrant: keys.has(grantKey(tx.playerId)),
+          initialGrant: initialGrants.has(account),
           unresolvedBet: (unresolved.get(account) ?? 0) > 0,
           cooldownMs: leftUs > 0n ? (leftUs + 999n) / 1_000n : 0n,
         });

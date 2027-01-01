@@ -112,7 +112,8 @@ const UNKNOWN_IN_PART = `SELECT count(*)::text AS transactions,
 /** A player account without a player_id counts too: the account pass orders by it. */
 const UNKNOWN_ACCOUNTS = `SELECT count(*)::text AS accounts FROM ledger_accounts a
  WHERE a.owner_kind = 'player' AND NOT EXISTS (SELECT 1 FROM players p WHERE p.id = a.player_id)`;
-const EARLIER_KEYS = `SELECT idempotency_key AS key FROM ledger_transactions
+const EARLIER_KEYS = `SELECT idempotency_key AS key, player_id::text AS player_id, currency
+  FROM ledger_transactions
  WHERE ledger_transactions.idempotency_key = ANY($1::text[]) AND ledger_transactions.seq <= $2::bigint`;
 const EARLIER_REPLENISHMENTS = `SELECT player_id::text AS player_id, currency,
        (extract(epoch FROM max(created_at)) * 1000000)::bigint::text AS created_us
@@ -284,6 +285,8 @@ const texts = (values: Iterable<unknown>): string[] => [
   ...new Set([...values].filter((v): v is string => typeof v === "string")),
 ];
 type Row = Record<string, unknown>;
+const playerAccount = (r: Row): string =>
+  accountKey({ owner: "player", playerId: `${r.player_id}`, currency: `${r.currency}` });
 
 const NOTHING = {
   ...{ reason: null, sqlState: null, discrepancies: [], state: null, limited: null },
@@ -633,11 +636,13 @@ export class LedgerVerifier implements Verifier {
       if (grant !== null && grant.requestId !== null) replenished.add(grant.playerId);
     }
     const keys = new Set<string>();
+    const initialGrants = new Set<string>();
     const replenishedAtUs = new Map<string, bigint>();
     if (state.position > 0n) {
       const wanted = texts([...transactions.map((t) => t.key), ...[...replenished].map(grantKey)]);
       for (const r of await this.chunked(reader, "earlier", EARLIER_KEYS, wanted, [after])) {
         keys.add(String(r.key));
+        if (r.key === grantKey(`${r.player_id}`)) initialGrants.add(playerAccount(r));
       }
       const own = [...replenished];
       const perPlayer = MAX_CURRENCIES;
@@ -649,8 +654,7 @@ export class LedgerVerifier implements Verifier {
         [after],
         perPlayer,
       )) {
-        const account = { owner: "player", playerId: `${r.player_id}`, currency: `${r.currency}` };
-        replenishedAtUs.set(accountKey(account as never), count(r.created_us));
+        replenishedAtUs.set(playerAccount(r), count(r.created_us));
       }
     }
 
@@ -708,7 +712,7 @@ export class LedgerVerifier implements Verifier {
         transactionSamples: unknown.samples as unknown[],
       },
     } as unknown as LedgerDataset;
-    const earlier = { keys, replenishedAtUs };
+    const earlier = { keys, initialGrants, replenishedAtUs };
     return { part: { dataset, through: end, earlier, concerned }, totals };
   }
 }

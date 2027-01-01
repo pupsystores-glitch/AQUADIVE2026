@@ -16,7 +16,7 @@ import {
   type RawSumRow,
 } from "../../src/ledger/account-verification";
 import { AQC } from "../../src/ledger/economy";
-import { digestOf } from "../../src/ledger/keys";
+import { digestOf, replenishKey } from "../../src/ledger/keys";
 import {
   reconcileDataset,
   type DiscrepancyCode,
@@ -214,7 +214,11 @@ function byTransaction(l: Ledger, start: VerificationState, size: () => number):
     const through = next.length === 0 ? l.end : big(next.at(-1)!.seq);
     const earlier = l.transactions.filter((t) => big(t.seq) <= after);
     const replenishedAtUs = new Map<string, bigint>();
+    const initialGrants = new Set<string>();
     for (const t of earlier) {
+      if (t.key === `grant:${t.player_id}:initial`) {
+        initialGrants.add(`player:${t.player_id}:${t.currency}`);
+      }
       if (!`${t.key}`.includes(":replenish:")) continue;
       const key = `player:${t.player_id}:${t.currency}`;
       const [at, old] = [big(t.created_us), replenishedAtUs.get(key)];
@@ -229,7 +233,8 @@ function byTransaction(l: Ledger, start: VerificationState, size: () => number):
       dataset: l.dataset(after, through, false),
       through,
       earlier: {
-        keys: new Set(earlier.filter((t) => t.currency === AQC).map((t) => `${t.key}`)),
+        keys: new Set(earlier.map((t) => `${t.key}`)),
+        initialGrants,
         replenishedAtUs,
       },
       economySinceUs: SINCE,
@@ -317,7 +322,7 @@ function reference(l: Ledger) {
   const dated = reconcileDataset(dataset, {
     position: 0n,
     carries: new Map(),
-    earlier: { keys: new Set(), replenishedAtUs: new Map() },
+    earlier: { keys: new Set(), initialGrants: new Set(), replenishedAtUs: new Map() },
     economySinceUs: SINCE,
   }).discrepancies.filter((d) => d.code === "initial-grant-violation");
   const found = [...whole.discrepancies, ...dated];
@@ -390,6 +395,34 @@ const DAMAGE: Record<string, Damage> = {
     const t = some(l, rng, (x) => `${x.key}`.includes(":replenish:")) ?? some(l, rng)!;
     t.created_us = `${big(t.created_us) + rng.pick([1n, -1n, DAY_US, -DAY_US])}`;
   },
+  // Every row and balance fits it, and the key of the player's initial grant exists: in XTS.
+  "replenished without an AQC grant": (l, rng) => {
+    const g = some(l, rng, (x) => x.key === `grant:${x.player_id}:initial` && x.currency === XTS);
+    if (g === undefined) return;
+    const playerId = `${g.player_id}`;
+    let own = l.players.find((a) => a.player_id === playerId && a.currency === AQC);
+    if (own === undefined) {
+      own = { id: `${l.accounts.length + 1}`, owner_kind: "player", player_id: playerId };
+      own.currency = AQC;
+      l.accounts.push(own);
+    }
+    const last = l.transactions.at(-1)!;
+    const seq = `${big(last.seq) + 1n}`;
+    const facts = { playerId, requestId: id("d", 1), currency: AQC, amountMinor: 50_000n };
+    l.transactions.push({
+      ...{ ...g, seq, key: replenishKey(playerId, facts.requestId), currency: AQC },
+      ...{ digest: digestOf({ kind: "replenish", ...facts }), amount_minor: "50000" },
+      created_us: last.created_us,
+    });
+    const issuance = l.accounts.find((a) => a.owner_kind === "issuance" && a.currency === AQC)!;
+    for (const [leg, account_id, amount_minor] of [
+      ["1", issuance.id, "-50000"],
+      ["2", own.id, "50000"],
+    ]) {
+      l.entries.push({ tx_seq: seq, leg, account_id, currency: AQC, amount_minor });
+    }
+    l.project();
+  },
   epoch: (l, rng) => void (some(l, rng)!.authority_epoch = "2"),
   round: (l, rng) => {
     const t = some(l, rng, (x) => x.kind !== "grant");
@@ -442,6 +475,7 @@ describe("against the existing rules, over the whole ledger at once", () => {
         continue;
       }
       for (const r of all) expect([label, r.state]).toEqual([label, null]);
+      count(damage);
       count(`by ${one.by}`);
       if (one.by === "totals") {
         // Two sums that differ; which account it is, the reference says, or an incremental part.
@@ -472,6 +506,7 @@ describe("against the existing rules, over the whole ledger at once", () => {
       ...{ valid: 80, damaged: 150, "by transactions": 80, "by totals": 10, "by accounts": 30 },
       ...{ "player-balance-out-of-range": 5, "replenishment-rule-violation": 5 },
       ...{ "player-balance-mismatch": 5, "player-ledger-seq-mismatch": 5 },
+      "replenished without an AQC grant": 10,
     };
     for (const [what, min] of Object.entries(least)) {
       expect([what, (seen.get(what) ?? 0) >= min, seen.get(what)]).toEqual([

@@ -3163,7 +3163,7 @@ D-O6 (§55.3) required a periodic, fail-closed drift detection before any networ
 - **Lock table (static analysis, not run, not claimed complete).** Besides the migrator's advisory lock, large objects, nested writing savepoints and locks on many tables can use up the cluster-wide lock table. The effect is loss of availability, not of integrity.
 - **O-6 forced shutdown.** Any critical finding stops all runtimes and blocks their restart until an administrator corrects the database.
   - **Verified:** a setting stored by an **administrator** on any of the six roles is found and leads to STOP (§59.4).
-  - **Unverified:** that a compromised **role** can cause the same by storing a setting on its own login, or by creating a large object. Static analysis expects both. If so, one stolen credential, even the reader's, can keep the service down.
+  - **Unverified:** that a compromised **role** can cause the same by storing a setting on its own login, or by creating a large object. Static analysis expects both. If so, one stolen credential, even the reader's, can keep the service down. _(2027-01-01: both verified, §69.)_
 
 ### 60.4 Concurrent migration evidence
 
@@ -3348,7 +3348,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Stage B, A10:** on real Authorities, 10 openings were due in 29 windows with a pending repeat; all 10 were refused, none was shown and none opened later.
 - **Gap 1, a queued opening: corrected, 2026-12-30.** One that waited in the publication gate was still sent if the evidence was withdrawn meanwhile (seen 7 ms and 39 ms after the withdrawal). The gate now checks lease and evidence synchronously in the turn that sends the opening. A withdrawal is final, and no queued, later or join frame shows the round; the previous round's end and reveal are preserved. Limit: the Authority reads the verification records once a second, and what it has not read yet cannot hold an opening back. Focused run on Windows PostgreSQL 16.16: 205 passed, 0 failed, 2 skipped. Details: `server/README.md` §43.11.
 - **Gap 2, stake visibility, open:** the database takes a stake for a round that is stored but was never shown, until the lease expires or the round is interrupted. Owner decision, 2026-12-30: a mandatory P8-10 entry condition. Stakes only for a round whose opening was published and that is still eligible (`mayStake`); whether the database must enforce it too is to be assessed then.
-- **Open requirements (owner, 2026-12-31):** the gate correction is accepted as a local development checkpoint only, and **the requirement that no invalid opening is ever shown is NOT fully satisfied.** Open: the interval until the Authority learns of a recorded discrepancy (41 ms observed); stakes for a stored but unpublished round; a mandatory `mayStake` before P8-10; whether the database must enforce publication itself; the occasional time limit of concurrent-DDL case 12 (a weakness of the test). Table: `server/README.md` §43.10.
+- **Open requirements (owner, 2026-12-31):** the gate correction is accepted as a local development checkpoint only, and **the requirement that no invalid opening is ever shown is NOT fully satisfied.** Open: the interval until the Authority learns of a recorded discrepancy (41 ms observed); stakes for a stored but unpublished round; a mandatory `mayStake` before P8-10; whether the database must enforce publication itself; the occasional time limit of concurrent-DDL case 12 (a weakness of the test; corrected since, §69). Table: `server/README.md` §43.10.
 - **Also open:** Linux qualification; B-2 (owner, superuser, stolen verifier login).
 
 ## 67. P8-9 property qualification: 100,000 operation sequences (2026-12-31)
@@ -3365,7 +3365,7 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 
 ## 68. P8-9 backup, restore and older builds (2026-12-31)
 
-**Status: PASSED on Windows PostgreSQL 16.16 (focused; 18 tests, 0 failed).** Tests and documentation only. Procedure, results and limits: `server/README.md` §45. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+**Status: PASSED on Windows PostgreSQL 16.16 (focused; 18 tests, 0 failed).** Tests and documentation only. Committed locally as `04726aa`; not pushed. Procedure, results and limits: `server/README.md` §45. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
 
 - **Restore:** only into a new, prepared, empty database, in one transaction. Rows, sequences, migrations, schema objects and privileges are then identical, and all five runtime logins pass O-6 and A10.
 - **An unprepared target is refused,** and while it exists every other database of the cluster is refused too: the dump does not carry the owner and privileges of the database itself.
@@ -3373,7 +3373,30 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Older builds** (of migrations 0010 and 0013) refuse a database of 0014 in every program and change nothing.
 - **Way back:** no down-migrations. The backup from before the upgrade goes into another database and runs with the older build. Transactions after the backup are lost there; the upgraded original is kept.
 - **B-2 stays required before any deployment:** a backup from before a finding does not know it, and after a clean verification rounds open.
-- **Lease in the dump:** until it has expired, its holder's login and epoch are still valid in the copy. The procedure waits for the expiry with all old processes stopped.
+- **Lease in the dump:** until it has expired, its holder's login and epoch are still valid in the copy. The procedure requires all old processes to be stopped and the expiry to be shown in the copy, by the restoring server's clock, before any runtime gets its address.
 - **Not covered:** Linux, another cluster or major version, large databases, storage and encryption of backups.
+
+## 69. P8-9 focused corrections and readiness (2027-01-01)
+
+**Status: IMPLEMENTED, uncommitted; focused Windows runs on PostgreSQL 16.16 passed.** Results: `server/README.md` §46. No migration, privilege or dependency changed. **O-9 stays OPEN; P8-9 stays IN PROGRESS; P8-10 is NOT AUTHORIZED.**
+
+- **Currency (production defect, corrected):** the incremental verification accepted an initial grant in any currency as the condition of an AQC replenishment. It now needs one in the same account. Wallet, database, reconciler and full check were right before. Keys stay unique across currencies.
+- **Property qualification:** the 100,000 sequences of §67 ran before this correction and **must be repeated on the final code** in the consolidated qualification.
+- **J-4 (verified):** each of the eight logins can store an unsafe setting on itself, and each but the migrator's can cause a finding with a large object. Both stop every runtime, with exit 8, and block the restart until an administrator corrects the database. Availability is lost, not integrity. Recommended: keep the STOP. **Owner decision open** before any network activation.
+- **Concurrent-DDL case 12 (test defect, corrected):** no production change, no assertion or time limit changed.
+
+**What P8-9 still needs**
+
+| Item | Kind | When |
+| --- | --- | --- |
+| Further production corrections | None known | – |
+| The interval between a recorded discrepancy and the Authority's knowledge of it (41 ms observed; records are read once a second) | Owner decision: accept it or have it closed. From the record on, the database refuses stakes and further openings, so such a round can be shown but takes no new stake | Before P8-9 closes |
+| J-4, stake serialization, performance on the reference host | Owner decisions | J-4 before a network; the others with the Linux run |
+| Consolidated Windows qualification, with the 100,000 sequences on the final code | Run | Next, needs authorization |
+| Linux qualification, once, on the same commit | Run; needs an approved host | After Windows |
+
+**Entry conditions of P8-10, not of P8-9:** stakes only for a round that was published and is still eligible; `mayStake` mandatory, answered from the publication gate and the Authority's evidence; the privilege evidence asked before every protected ledger unit; rules for settling after a drain. Whether the database must know what was published is assessed there.
+
+**Before any deployment beyond isolated local development:** B-2 (signed evidence outside the database, under another administrator, with its key outside the database), separate operating-system accounts, `pg_hba.conf`, a commit-time guarantee to be evaluated.
 
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

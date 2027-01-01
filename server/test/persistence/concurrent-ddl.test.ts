@@ -843,7 +843,8 @@ describeA10("A10: concurrent schema changes on PostgreSQL", () => {
           statuses.push((await wallet.reserveStake({ ...own, ...stake })).status);
         }
         await admin.query("ANALYZE");
-        await admin.query("VACUUM");
+        // Without TRUNCATE false it also waits to cut empty pages off a catalog this check has read.
+        await admin.query("VACUUM (TRUNCATE false)");
         await admin.query("CREATE TEMPORARY TABLE a10_temporary (id int)");
       };
       const order: string[] = [];
