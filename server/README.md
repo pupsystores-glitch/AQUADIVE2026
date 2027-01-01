@@ -2843,7 +2843,7 @@ The privilege check (O-6) reads the catalog in several queries. A schema change 
 | `development` | 500/s; 15 s warm-up; 3 runs of 60 s, then one of `checkpoint_timeout` + 60 s, which must contain a checkpoint | Recorded, not enforced. Windows results are developmental                      |
 | `linux`       | The same                                                                                                      | Enforced. Refuses any other system, and needs the approved environment's label |
 
-**Limits:** arrivals are evenly spaced, so the burst of settlements at the end of a round is not shown. The generator runs in the process it measures and polls, so its CPU time is included. The environment for the final measurement is not decided.
+**Limits:** arrivals are evenly spaced. The burst of settlements at the end of a round and the stakes of a full round are workloads of their own (§47). The generator runs in the process it measures and polls, so its CPU time is included. The environment for the final measurement is not decided.
 
 **Smoke run (Stage B). This is NOT the qualification at 500 transactions per second and says nothing about it.** One tenth of the target rate, for 5 s, on a Windows laptop:
 
@@ -3492,3 +3492,44 @@ Without that state, 5 of 5 passed, and so did the whole file.
 - **Afterwards** the cluster's roles, connection limits, memberships and settings were as before, no test database was left, and the cluster was stopped.
 - **Not run:** the full regression, the 100,000 sequences, Linux, performance.
 - **Evidence** (outside the repository): `p89-final-corrections`.
+
+## 47. Settlement bursts, full rounds and the Linux harness (2027-01-01)
+
+**Status: test tooling only, uncommitted, on top of `c0591c7`.** No production source, migration, privilege, setting or dependency changed. **The performance qualification stays OPEN:** nothing was measured, neither on Windows nor on Linux. O-9 stays OPEN, P8-9 stays IN PROGRESS, P8-10 is NOT AUTHORIZED.
+
+### 47.1 Workloads
+
+`pg-performance.test.ts` runs one workload at a time, chosen by `AQUADIVE_PERF_WORKLOAD`. Settings, profiles and method are those of §40.3.
+
+| Workload              | Load (`development` and `linux`)                                                                                                                         | Criterion (owner, 2027-01-01), enforced by `linux`                                                                                              |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sustained` (default) | 500/s, unchanged                                                                                                                                         | p99 ≤ 20 ms, at least 99 % of the rate, nothing failed or not issued, consistent ledger                                                         |
+| `burst`               | 500, 1,250 and 4,096 settlements due at one moment, all losses or the mix of §40.3, 5 times each. From 2.4 s on, for 5 s, 250 stakes/s in the next round | Nothing failed or not issued; the burst done within 7.4 s; p99 of the stakes ≤ 20 ms; every bet settled once, balances exact, consistent ledger |
+| `capacity`            | 4,096 stakes in one round, evenly over 5 s (819.2/s), 5 times                                                                                            | **None approved.** It reports whether the round kept up and never fails for it. Only an inconsistent ledger fails                               |
+
+- **Nothing is held back:** the whole burst is issued at once, without a limit in flight. Latency counts from the moment it was due.
+- **Players:** 2,048 with two bets each, the two slots of the game.
+- **The stakes are judged twice:** over their whole window, and over the part that overlapped the burst if that has at least 100 stakes. A quiet rest cannot hide a slow part.
+- **Recorded in addition:** the distribution of the settlements, the queue every 200 ms, the time of the last settlement, WAL write and flush time, and the start and end of each run.
+- **New for every workload:** each bet has one stake and at most one settlement, and each player's balance is the sum of what the wallet answered, kept separately from the ledger.
+- **Limits:** the bets of a burst are placed before it, unmeasured. The rounds are fixtures without a dive, and no game decides the results. The stakes of a full round are evenly spaced; real players bunch.
+
+### 47.2 What the burst criteria imply
+
+Derived from the code and the schedule, not measured.
+
+- **About 5 s, not 7.4 s.** The pool gives up after 5 s without a connection (`connectionTimeoutMillis`), and that is a failed settlement. So the last of 4,096 needs its connection by then: some 820/s.
+- **About 2.5 s, for the stakes.** They begin at 2.4 s and wait in the same queue as the rest of the burst. For a p99 of 20 ms the burst must be over by about 2.47 s: some 1,660/s.
+
+### 47.3 The Linux harness
+
+Outside the repository, `%LOCALAPPDATA%\AQUADIVE-PGQ\harness-linux`: host check, private cluster, runner, sampler (waits every 100 ms, host every second), totals, manifests, cleanup. Its runbook and the host requirements are in the evidence folder `p89-linux-tooling`.
+
+- **A new cluster must be isolated first.** Every runtime refuses a cluster that is open to PUBLIC. `security-roles.test.ts`, run exclusively, leaves it isolated, so it comes before every other PostgreSQL suite.
+- **Lock waits are estimates from samples.** PostgreSQL 16 does not add up lock wait time itself.
+
+### 47.4 Local checks (Windows)
+
+- Without a database: 12 of 12 cases of the file, among them bursts and rounds on a virtual clock.
+- On the private PostgreSQL 16.16 cluster, profile `smoke` only: each workload passed, with a consistent ledger and equal balances. **Smoke runs are not measurements.**
+- The harness has never run on Linux.
