@@ -6,6 +6,9 @@
 // snapshot. The phase decides which sections exist, so a fact that is not disclosed yet has no
 // field to travel in; the protocol's encoder checks the same rule again on every frame.
 //
+// After the dive its section stays (P8-6): the start time, the last sample and the boosts, all
+// published while it lasted. `boostTicks` is absent if they cannot be stated completely.
+//
 // Never filled in: boost and depth are not published (V-3), so they are absent; there are no
 // creatures (OD-5 open), so there is no `world`. `feed` is the truth of this server, not a
 // placeholder: no bet can be placed on it (request-policy.ts), so there are 0 players and no stake.
@@ -45,8 +48,10 @@ export interface LiveRound {
   /** Set once the dive has started. */
   readonly startServerMs: string | null;
   readonly closesAtServerMs: string;
-  /** The last published sample (dive tick). */
+  /** The last published sample (dive tick); the dive itself starts at tick 0 with 1.00×. */
   readonly sample: { readonly tick: number; readonly multiplier: number } | null;
+  /** The dive ticks of all published boosts, in order, one per boost; null: they cannot be stated. */
+  readonly boostTicks: readonly number[] | null;
   readonly crash: { readonly tick: number; readonly multiplier: number } | null;
   readonly impact: { readonly tick: number; readonly jackpot: number } | null;
   readonly pickClosesAtServerMs: string | null;
@@ -73,6 +78,15 @@ const known = <T>(value: T | null): T => {
 };
 
 function sections(r: LiveRound): Partial<PublicSnapshotDraft> {
+  const dive = () => {
+    const { tick, multiplier } = known(r.sample);
+    return {
+      startServerMs: known(r.startServerMs),
+      tick,
+      multiplier: wireMultiplier(multiplier),
+      ...(r.boostTicks === null ? {} : { boostTicks: [...r.boostTicks] }),
+    };
+  };
   const impact = () => {
     const { tick, jackpot } = known(r.impact);
     return { tick, jackpotMultiplier: wireMultiplier(jackpot) };
@@ -80,21 +94,23 @@ function sections(r: LiveRound): Partial<PublicSnapshotDraft> {
   switch (r.phase) {
     case "betting":
       return { betting: { closesAtServerMs: r.closesAtServerMs } };
-    case "diving": {
-      const { tick, multiplier } = known(r.sample);
-      const startServerMs = known(r.startServerMs);
-      return { dive: { startServerMs, tick, multiplier: wireMultiplier(multiplier) } };
-    }
+    case "diving":
+      return { dive: dive() };
     case "crashed": {
       const { tick, multiplier } = known(r.crash);
-      return { crash: { tick, multiplier: wireMultiplier(multiplier) } };
+      return { dive: dive(), crash: { tick, multiplier: wireMultiplier(multiplier) } };
     }
     case "impact":
-      return { impact: impact() };
+      return { dive: dive(), impact: impact() };
     case "bonus":
-      return { impact: impact(), bonus: { pickClosesAtServerMs: known(r.pickClosesAtServerMs) } };
+      return {
+        dive: dive(),
+        impact: impact(),
+        bonus: { pickClosesAtServerMs: known(r.pickClosesAtServerMs) },
+      };
     case "reveal":
       return {
+        dive: dive(),
         impact: impact(),
         bonus: {
           pickClosesAtServerMs: known(r.pickClosesAtServerMs),

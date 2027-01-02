@@ -1,17 +1,18 @@
 // History strip — round-result chips (docs/07_UI_ARCHITECTURE.md §13.1).
 // Sprint 4, Commit U6: markup verbatim from the component shell; reads only
-// the wallet's history (a new array reference per settled round), so only a
-// new round result re-renders it (V3).
+// the session's history (a new array reference per settled round), so only a
+// new round result re-renders it (V3). The session decides where it comes from
+// (P8-6 FIX1): the wallet, or the server's list in the protocol v1 spectator.
 
 import { formatMultiplierValue } from "@/game/presentation";
 import { useStore } from "@/ui/hooks/use-store";
 import { gameSession } from "@/ui/session";
 import { STRINGS } from "@/ui/strings";
 
-const { wallet } = gameSession;
+const { history: source } = gameSession;
 
 export function HistoryStrip() {
-  const history = useStore(wallet, (w) => w.history);
+  const history = useStore(source, (h) => h);
 
   return (
     <div className="z-20 flex gap-1.5 overflow-x-auto px-4 pb-2">

@@ -44,13 +44,19 @@
 // lifetime: no fade-in, no second dip, no crossfade. Drawn last, so it covers
 // the whole canvas and nothing else; the DOM controls above the canvas are
 // not touched. Same at High and Low; reduced motion draws nothing.
+//
+// P8-6 phase 4: the protocol v1 spectator supplies the two inputs that used to
+// be local to a client: RenderState.reset (time since the opening's own tick,
+// forwarded by SceneRenderer in place of the queue's entry) and
+// shipImpact.burstSeed (the burst's random numbers). Without them, as in local
+// play, both effects are what they were.
 
 import { SHIP_WORLD_Y } from "@/shared/world";
 import { SHIP_CHAIN_ATTACH_DY, SHIP_IMPACT_FX_SECONDS } from "../constants";
 import type { Camera } from "../camera";
 import { FX_LIFETIME_SECONDS } from "../fx-queue";
 import { crashFxActive, drawCrashFx } from "../draw/crash-fx";
-import { drawShipImpact } from "../draw/impact-fx";
+import { drawShipImpact, seededRandom } from "../draw/impact-fx";
 import { drawSiltPlume, SILT_PLUME_LIFE } from "../draw/landing-fx";
 import {
   ANCHOR_WAKE_LAUNCH_START,
@@ -236,10 +242,11 @@ function drawJackpotBurst(
   time: RenderTime,
 ) {
   if (state.shipImpact === null) return;
-  const { elapsed } = state.shipImpact;
+  const { elapsed, burstSeed } = state.shipImpact;
   if (elapsed >= SHIP_IMPACT_FX_SECONDS) return;
   const life = Math.min(1, elapsed / SHIP_IMPACT_FX_SECONDS);
   const { w, h } = camera.viewport;
   const p = anchorPose(state.worldY, camera, time.animTime, landingSeconds(state));
-  drawShipImpact(ctx, p.x, p.y, w, h, elapsed, life);
+  const random = burstSeed === undefined ? undefined : seededRandom(burstSeed);
+  drawShipImpact(ctx, p.x, p.y, w, h, elapsed, life, random);
 }

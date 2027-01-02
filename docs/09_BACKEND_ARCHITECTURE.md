@@ -3409,4 +3409,17 @@ The existing concurrent-migration test used **superuser** runners, so it never p
 - **Not covered by the Linux qualification,** which tests `0f63d69`.
 - **Open in P8-5:** creatures (OD-5), seed delivery, 5,000 connections, a message for interrupted rounds, a run behind a gate with a real lease.
 
+## 71. P8-6 protocol v1 spectator client (2027-01-02)
+
+**Status: IMPLEMENTED LOCALLY, uncommitted; NOT ACCEPTED (manual verification pending).** Development only, loopback only, off by default. Details: `src/network/README.md`. **P8-5 and P8-9 stay IN PROGRESS, O-9 OPEN, P8-10 NOT AUTHORIZED.**
+
+- **Owner decisions (2027-01-02):** OD-10: the client-side replica stays, the engine is not changed (for this development spectator). S-1: `?net=spectate-v1` beside the v0 mode. S-2: boost and depth are not read from v1. S-3: protocol v1 stays DRAFT; this client is not its release.
+- **Built:** connection (`v1-connection.ts`) and timeline adapter (`v1-timeline.ts`) in front of the unchanged replica, renderer and session. Only `hello` and `sync.request` are sent.
+- **Authority:** published state and drawn state are separate. Nothing is drawn before its transition is published. An ending that was missed is "unknown", never a crash.
+- **FIX1, completed rounds (owner, 2027-01-02):** the history strip was built from each browser's animation events and so differed between clients. The server now keeps the last 12 completed rounds, entered at `round.ended`, and sends them as the optional `recentResults` in `welcome` and `sync.snapshot` (`src/protocol/README.md` §23). The v1 strip shows only this list. It is in memory; storing it in the database is deferred.
+- **Decorative sea life (owner, 2027-01-02, Option B):** the v1 spectator draws creatures generated from the public `roundId` alone (`src/network/cosmetic-world.ts`), with the engine's `rollCreature` and a random stream of their own. They are not the creatures of the server's simulation and say nothing about it. No decorative goldfish: each goldfish is a published boost, shown from the boost's own tick. The server and the protocol are unchanged by this. **OD-5 stays OPEN**: it concerns publishing the real world stream.
+- **Boosts on one tick (owner, 2027-01-02):** `boostTicks` lists a tick once per boost, at most three times (`src/protocol/README.md` §24).
+- **Short effects (owner, 2027-01-02, phase 4):** jackpot burst, betting-opening fade and crash shake run from the published event's tick, the burst's random numbers from the `roundId`. Client only; the server and the protocol are unchanged by this. The owner accepted phase 3 by manual check; phase 4 awaits one.
+- **Open:** interrupted rounds (OD-11), the real world stream (OD-5), everything listed for P8-5 in §70.
+
 *This document is a proposal. It becomes the backend's architectural source of truth only when the owner approves it. Until then Phase 8 is not started, and no milestone in §29 may begin without its own authorization.*

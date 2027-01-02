@@ -1,6 +1,19 @@
 // Public snapshot phase rules and private state (P8-1; docs/09 §12, §34.7, §34.8).
 import { describe, expect, it } from "vitest";
-import { PlayerPrivateStateSchema, PublicSnapshotSchema, type SnapshotPhase } from "./snapshot";
+import {
+  MAX_BOOST_TICKS,
+  MAX_BOOSTS_PER_TICK,
+  MAX_NESTING_DEPTH,
+  MAX_RECENT_RESULTS,
+  MAX_SERVER_FRAME_BYTES,
+} from "./limits";
+import { decodeServerFrame, encodeServerFrame } from "./codec";
+import {
+  PlayerPrivateStateSchema,
+  PublicSnapshotSchema,
+  RecentResultsSchema,
+  type SnapshotPhase,
+} from "./snapshot";
 
 const ROUND = "4b7c1e0d9a2f5836c1d4e7f0a3b6c9d2e5f8011427394a5b6c7d8e9fa0b1c2d3";
 const BET0 = "0193f6a2-7c1e-7b20-9c3d-5e6f70819203";
@@ -82,6 +95,150 @@ describe("public snapshot: sections by phase", () => {
     });
     expect(parsed).not.toHaveProperty("crashAt");
     expect(parsed).not.toHaveProperty("terminalTick");
+  });
+});
+
+describe("published boosts (P8-6 phase 2 amendment)", () => {
+  const diving = (boostTicks: unknown, fields: object = {}) =>
+    valid(snap("diving", { dive: { ...dive, ...fields, boostTicks } }));
+
+  it("accepts none, one, one on the sample's tick and the full length, unchanged", () => {
+    for (const list of [[], [1], [12, 433], [120, 347, 347], [1, 1, 1, 433, 433, 433]]) {
+      const parsed = PublicSnapshotSchema.parse(
+        snap("diving", { dive: { ...dive, boostTicks: list } }),
+      );
+      expect(parsed.dive!.boostTicks).toEqual(list);
+    }
+    const full = Array.from({ length: MAX_BOOST_TICKS }, (_, i) => i + 1);
+    expect(diving(full)).toBe(true);
+    expect(diving([...full, MAX_BOOST_TICKS + 1])).toBe(false);
+  });
+
+  it("one tick at most three times, wherever it stands in the list", () => {
+    expect(MAX_BOOSTS_PER_TICK).toBe(3);
+    for (const [before, after] of [
+      [[], []],
+      [[3, 3], [9]],
+      [
+        [3, 3, 3],
+        [6, 6, 6],
+      ],
+    ]) {
+      expect(diving([...before!, 5, 5, 5, ...after!])).toBe(true);
+      expect(diving([...before!, 5, 5, 5, 5, ...after!])).toBe(false);
+    }
+    // The total keeps its limit, however the boosts are spread.
+    const full = Array.from({ length: MAX_BOOST_TICKS }, (_, i) => 1 + Math.floor(i / 3));
+    expect(diving(full)).toBe(true);
+    expect(diving([...full, 400])).toBe(false);
+  });
+
+  it("absent is not empty: an earlier snapshot is valid and stays without the list", () => {
+    const parsed = PublicSnapshotSchema.parse(snap("diving", { dive }));
+    expect(parsed.dive).not.toHaveProperty("boostTicks");
+    // The ordering rules below are for snapshots with the list only.
+    expect(valid(snap("crashed", { dive: { ...dive, tick: 914 }, crash }))).toBe(true);
+  });
+
+  it.each([
+    ["a fourth boost on one tick", [5, 5, 5, 5]],
+    ["a falling order", [9, 5]],
+    ["a tick that comes back later", [5, 9, 5]],
+    ["tick 0 (the dive's start)", [0]],
+    ["a negative tick", [-1]],
+    ["a fraction", [5.5]],
+    ["text", ["5"]],
+    ["null inside", [null]],
+    ["a boost after the sample", [434]],
+    ["null", null],
+    ["an object", {}],
+    ["a number", 3],
+  ])("rejects %s while diving", (_name, list) => {
+    expect(diving(list)).toBe(false);
+  });
+
+  it.each([
+    ["crashed", { crash }, crash.tick],
+    ["impact", { impact }, impact.tick],
+    ["bonus", { impact, bonus: bonusOpen }, impact.tick],
+    ["reveal", { impact, bonus: bonusRevealed }, impact.tick],
+  ] as const)("%s: up to the published ending, never past it", (phase, sections, end) => {
+    const at = (boostTicks: number[], tick = 433) =>
+      valid(snap(phase, { ...sections, dive: { ...dive, tick, boostTicks } }));
+    expect(at([12, 433, end])).toBe(true);
+    expect(at([12, end + 1])).toBe(false);
+    expect(at([], end)).toBe(true);
+    expect(at([], end + 1)).toBe(false);
+  });
+
+  it("has no place before the dive", () => {
+    expect(valid(snap("betting", { betting, boostTicks: [] }))).toBe(true); // stripped
+    expect(
+      PublicSnapshotSchema.parse(snap("betting", { betting, boostTicks: [5] })),
+    ).not.toHaveProperty("boostTicks");
+    expect(valid(snap("betting", { betting, dive: { ...dive, boostTicks: [] } }))).toBe(false);
+  });
+
+  it("the longest list travels in a frame, and the encoder refuses an invalid one", () => {
+    const frame = (boostTicks: number[]) =>
+      encodeServerFrame({
+        ...{
+          v: 1,
+          t: "sync.snapshot",
+          seq: 1,
+          ts: "1",
+          re: "0193f6a2-8000-7000-a000-000000000001",
+        },
+        p: { snapshot: snap("diving", { dive: { ...dive, tick: 1290, boostTicks } }) },
+      } as unknown as Parameters<typeof encodeServerFrame>[0]);
+    const list = Array.from({ length: MAX_BOOST_TICKS }, (_, i) => 1290 - MAX_BOOST_TICKS + i);
+    const e = frame(list);
+    if (!e.ok) throw new Error(e.detail);
+    expect(e.frame.length).toBeLessThan(MAX_SERVER_FRAME_BYTES / 20);
+    expect(MAX_NESTING_DEPTH).toBeGreaterThanOrEqual(5);
+    expect(decodeServerFrame(e.frame)).toMatchObject({
+      ok: true,
+      msg: { p: { snapshot: { dive: { boostTicks: list } } } },
+    });
+    expect(frame([1291]).ok).toBe(false);
+  });
+});
+
+describe("recent results (P8-6 amendment)", () => {
+  const entry = (n: number | string, fields: object = {}) => ({
+    roundId: String(n).padStart(64, "a"),
+    roundNumber: String(n),
+    outcome: "crash",
+    multiplier: "3.641234567890123",
+    ...fields,
+  });
+  const ok = (list: unknown) => RecentResultsSchema.safeParse(list).success;
+
+  it("accepts an empty list, gaps in the numbers and the full length, and keeps exact values", () => {
+    expect(ok([])).toBe(true);
+    const list = [entry(18446), entry(12, { outcome: "jackpot", multiplier: "142.18" }), entry(9)];
+    expect(RecentResultsSchema.parse(list)).toEqual(list);
+    const full = Array.from({ length: MAX_RECENT_RESULTS }, (_, i) => entry(100 - i));
+    expect([MAX_RECENT_RESULTS, ok(full)]).toEqual([12, true]);
+    expect(ok([...full, entry(1)])).toBe(false);
+  });
+
+  it.each([
+    ["oldest first", [entry(1), entry(2)]],
+    ["10 after 9 (numbers, not text)", [entry(9), entry(10)]],
+    ["a repeated round", [entry(2), entry(2)]],
+    ["one id under two numbers", [entry(2), entry(1, { roundId: entry(2).roundId })]],
+    ["an unknown outcome", [entry(2, { outcome: "unknown" })]],
+    ["an interrupted round", [entry(2, { outcome: "interrupted" })]],
+    ["a number as multiplier", [entry(2, { multiplier: 3.64 })]],
+    ["a multiplier below 1", [entry(2, { multiplier: "0.5" })]],
+    ["no multiplier", [entry(2, { multiplier: undefined })]],
+    ["a UUID round id", [entry(2, { roundId: BET0 })]],
+    ["a bad round number", [entry("x"), entry("y")]],
+    ["null", null],
+    ["an object", {}],
+  ])("rejects %s", (_name, list) => {
+    expect(ok(list)).toBe(false);
   });
 });
 

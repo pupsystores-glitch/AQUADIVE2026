@@ -20,6 +20,11 @@
 // stage width (container units; the stage is an @container) on phones so a
 // two-digit multiplier still clears the chain. No renderer value is read
 // or changed.
+//
+// P8-6 phase 4 (protocol v1 spectator): the crash shake starts at the age the
+// crash already has (a negative animation delay, fixed when the crash is first
+// shown), so a client that joins during it sees the rest and one that joins
+// later sees none. In local play there is no delay and no style: unchanged.
 
 import { useMemo } from "react";
 import { formatMoney, formatMultiplier } from "@/game/presentation";
@@ -41,6 +46,10 @@ export function MultiplierOverlay() {
   const inDive = phase === "diving";
   const isIdle = phase === "idle";
   const showCrash = phase === "crashed";
+  const crashDelay = useMemo(() => {
+    const elapsed = showCrash ? gameSession.crashElapsed() : null;
+    return elapsed === null ? undefined : `${-elapsed}s`;
+  }, [showCrash]);
 
   const potentialWin = useMemo(() => {
     const playing = slots.filter((s) => s.participating);
@@ -61,7 +70,7 @@ export function MultiplierOverlay() {
         className={`mt-1 text-[length:clamp(2.25rem,calc((50cqw_-_3.5rem)/3.4),3.75rem)] leading-none font-black tabular-nums text-gold multiplier-glow ${
           showCrash ? "crash-shake text-danger" : ""
         }`}
-        style={{ fontVariantNumeric: "tabular-nums" }}
+        style={{ fontVariantNumeric: "tabular-nums", animationDelay: crashDelay }}
       >
         {formatMultiplier(multiplier)}
       </div>

@@ -1,6 +1,6 @@
 // AQUADIVE network protocol v1 — DRAFT (P8-1). The only public surface of
 // `src/protocol`; see README.md. Pure TypeScript: imports nothing but `zod`.
-// Nothing in the application imports it yet.
+// In the application only the spectator's v1 network layer imports it (src/network/v1-*.ts, P8-6).
 
 export {
   MAX_PROTOCOL_MAJOR,
@@ -119,9 +119,11 @@ export {
 export {
   PlayerPrivateStateSchema,
   PublicSnapshotSchema,
+  RecentResultsSchema,
   SnapshotPhaseSchema,
   type PlayerPrivateStateV1,
   type PublicSnapshotV1,
+  type RecentResultV1,
   type SnapshotPhase,
 } from "./snapshot";
 

@@ -12,11 +12,21 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { decodeServerFrame } from "../../../src/protocol";
+import {
+  decodeServerFrame,
+  MAX_BOOST_TICKS,
+  MAX_BOOSTS_PER_TICK,
+  MAX_RECENT_RESULTS,
+} from "../../../src/protocol";
 import { buildApp } from "../../src/app";
 import { ENV, IDENTITY_ENV } from "../../src/config";
 import { FAIRNESS_DEV_VECTORS_V1 } from "../../src/fairness";
-import { PublicRoundStream } from "../../src/gateway/broadcast";
+import {
+  BOOSTS_KEPT,
+  BOOSTS_PER_TICK,
+  PublicRoundStream,
+  RESULTS_KEPT,
+} from "../../src/gateway/broadcast";
 import { GatewayConnection, MAX_UNSENT_BYTES } from "../../src/gateway/connection";
 import { isLoopbackPeer } from "../../src/gateway/server";
 import type { GatewaySocket } from "../../src/gateway/socket";
@@ -65,14 +75,20 @@ function shapes(count: number, seed: number): Shape[] {
     // The shortest and the longest possible dives are in every run.
     const ticks = i === 0 ? 1 : i === 3 ? 1290 : 1 + Math.floor(r() * (r() < 0.1 ? 1290 : 250));
     const value = (base: number, span: number) => base + r() * span + 0.000123456789;
-    const boosts = new Set<number>();
-    while (r() < 0.5) boosts.add(1 + Math.floor(r() * ticks));
+    // One, two or three on a tick, and rarely the same tick again: never more than three.
+    const boosts: number[] = [];
+    while (r() < 0.5) {
+      const tick = 1 + Math.floor(r() * ticks);
+      for (let n = 1 + Math.floor(r() * 3); n > 0; n--) {
+        if (boosts.filter((b) => b === tick).length < BOOSTS_PER_TICK) boosts.push(tick);
+      }
+    }
     return {
       ticks,
       crashAt: floor ? null : ticks === 1 ? 1 : value(1 + ticks / 500, 0.001),
       jackpot: floor ? value(50, 400) : null,
       chests: floor ? [value(1, 9), value(1, 9), value(1, 9)] : null,
-      boosts: [...boosts].sort((a, b) => a - b),
+      boosts: boosts.sort((a, b) => a - b),
     };
   });
 }
@@ -216,6 +232,8 @@ class Follower {
   seq = 0;
   errors: Json[] = [];
   snapshots: Json[] = [];
+  /** Completed rounds, newest first: the last list received, then one more per `round.ended`. */
+  history: Json[] = [];
   syncs = 0;
 
   take(text: string): Json {
@@ -230,6 +248,7 @@ class Follower {
     switch (m.t) {
       case "welcome":
       case "sync.snapshot":
+        this.history = p.recentResults;
         if (p.snapshot) this.adopt(p.snapshot);
         else this.view = null;
         break;
@@ -291,13 +310,16 @@ class Follower {
     } else if (t === "round.ended") {
       expect(["crashed", "reveal"]).toContain(v.phase);
       r.ended = p;
+      const multiplier = p.crashMultiplier ?? p.jackpotMultiplier;
+      const { roundId, outcome } = p;
+      this.history = [{ roundId, outcome, multiplier }, ...this.history].slice(0, 12);
       this.view = null;
     } else throw new Error(`unexpected ${t}`);
   }
 
   private adopt(s: Json) {
     this.snapshots.push(s);
-    const at = s.dive ?? s.crash ?? s.impact;
+    const at = s.crash ?? s.impact ?? s.dive;
     this.view = {
       roundId: s.roundId,
       phase: s.phase,
@@ -445,6 +467,39 @@ function expected(rounds: readonly Script[], tick: number) {
   return [id, phase === "chests" ? "reveal" : phase, r.exit - r.dive, value, chests];
 }
 
+/** The snapshot's `dive` at `tick`, from the script alone; `from`: the frame before the last one. */
+function expectedDive(rounds: readonly Script[], tick: number, from: number) {
+  const now = truth(rounds, tick);
+  if (now === null || now.phase === "betting") return undefined;
+  const { r, phase } = now;
+  return {
+    startServerMs: expect.any(String),
+    boostTicks: r.boosts.filter((b) => r.dive + b <= tick),
+    // The last sample, or any tick before the ending if that came in a later frame.
+    ...(phase === "diving"
+      ? { tick: tick - r.dive, multiplier: String(r.at(tick - r.dive)) }
+      : { tick: expect.any(Number), multiplier: expect.any(String) }),
+    ...(phase !== "diving" && from < r.exit
+      ? from >= r.dive
+        ? { tick: from - r.dive, multiplier: String(r.at(from - r.dive)) }
+        : { tick: 0, multiplier: "1" }
+      : {}),
+  };
+}
+
+/** The script's completed rounds at `tick`, newest first. */
+const completed = (rounds: readonly Script[], tick: number) =>
+  rounds
+    .filter((r) => r.ends <= tick)
+    .slice(-12)
+    .reverse()
+    .map((r) => ({
+      roundId: r.roundId,
+      roundNumber: String(r.number),
+      outcome: r.jackpot === null ? "crash" : "jackpot",
+      multiplier: String(r.crashAt ?? r.jackpot),
+    }));
+
 // ---- Acceptance ----------------------------------------------------------------------------------
 
 describe("a v1 client follows the public rounds", () => {
@@ -460,7 +515,10 @@ describe("a v1 client follows the public rounds", () => {
     const steps = [6, 6, 7, 11, 23, 60];
     const last = rounds.at(-1)!;
     let current = 0;
+    let diveChecks = 0;
+    let boostsSeen = 0;
     for (let tick = 0; tick < last.ends;) {
+      const from = tick;
       tick = Math.min(last.ends, tick + steps[Math.floor(r() * steps.length)]!);
       const before = [main.follower.texts.length, other.follower.texts.length];
       await t.to(tick);
@@ -481,9 +539,24 @@ describe("a v1 client follows the public rounds", () => {
         expect(main.follower.snapshots.length + main.follower.errors.length).toBeGreaterThan(n);
         resyncs += 1;
       }
+      // The dive in a snapshot taken now: the published boosts, no more and no fewer.
+      const seen = t.stream.snapshot();
+      if (seen !== null) {
+        const dive = expectedDive(rounds, tick, from);
+        expect(seen.dive).toEqual(dive);
+        if (dive !== undefined) diveChecks += 1;
+        boostsSeen += dive?.boostTicks.length ?? 0;
+        const live = main.follower.rounds.get(seen.roundId);
+        if (dive !== undefined) expect(seen.dive!.boostTicks).toEqual(live.boosts);
+      }
       const want = expected(rounds, tick);
       expect(main.follower.core).toEqual(want);
       expect(other.follower.core).toEqual(want);
+      // Completed rounds: the server's list, and what any client makes of its messages.
+      const done = completed(rounds, tick);
+      expect(t.stream.recentResults()).toEqual(done);
+      const core = (h: Json[]) => h.map((x) => [x.roundId, x.outcome, x.multiplier]);
+      for (const c of [main, other]) expect(core(c.follower.history)).toEqual(core(done));
 
       // Secrecy: nothing of this tick's messages is ahead of the script.
       while (current < rounds.length - 1 && rounds[current]!.ends <= tick) current += 1;
@@ -504,6 +577,8 @@ describe("a v1 client follows the public rounds", () => {
     }
     expect(t.failures).toEqual([]);
     expect(t.stream.stale).toBe(0);
+    expect(diveChecks).toBeGreaterThan(5000);
+    expect(boostsSeen).toBeGreaterThan(5000);
     expect(joins).toBeGreaterThan(200);
     expect(resyncs).toBeGreaterThan(200);
     expect([...phases].sort()).toEqual(
@@ -562,6 +637,11 @@ describe("a v1 client follows the public rounds", () => {
     for (const k of [floor.opensAt, floor.dive, floor.exit, floor.exit + 90]) await t.to(k);
     expect(c.follower.view.pickCloses).toBe(at(floor.exit + 444));
     c.sync();
+    // How long ago the dive ended can be told from one snapshot.
+    expect(c.follower.snapshots.at(-1)).toMatchObject({
+      dive: { startServerMs: at(floor.dive), tick: 0, multiplier: "1", boostTicks: [] },
+      serverTimeMs: at(floor.exit + 90),
+    });
     expect(c.follower.snapshots.at(-1).bonus).toEqual({
       pickClosesAtServerMs: at(floor.exit + 444),
     });
@@ -646,6 +726,8 @@ describe("withdrawn openings", () => {
     expect(c.follower.errors.at(-1).p).toEqual({ code: "server-busy", retryable: true });
     const late = t.join();
     expect(late.follower.snapshots).toEqual([]);
+    // No live round, and still the two completed ones; never the withdrawn one.
+    expect(late.follower.history).toEqual(completed(rounds.slice(0, 2), 1e9));
     const all = [...c.follower.texts, ...late.follower.texts].join("\n");
     for (const s of rounds.slice(2)) expect(all).not.toContain(s.roundId);
     // The scheduler's own early announcement of round 3 was in an approved frame.
@@ -783,6 +865,152 @@ describe("older, missing and contradictory frames", () => {
     await b.poll();
     b.stop();
     expect([stream.state, stream.snapshot(), got.length]).toEqual(["open", null, n]);
+    expect(stream.recentResults()).toEqual([]);
+  });
+
+  it("completed rounds: at round.ended and not before, once, and as a copy", async () => {
+    expect(RESULTS_KEPT).toBe(MAX_RECENT_RESULTS);
+    const ticks = [r1.opensAt, r1.dive + 5, r1.exit, r1.exit + 90, r1.ends - 1, r1.ends, r2.exit];
+    const frames = await framesAt(ticks);
+    const { stream } = listen();
+    for (const [i, f] of frames.entries()) {
+      stream.accept(f);
+      stream.accept(f); // repeated
+      expect(stream.recentResults()).toEqual(completed(ONE, ticks[i]!));
+    }
+    expect(stream.recentResults()).toMatchObject([{ outcome: "jackpot", multiplier: "88.5" }]);
+    stream.recentResults().length = 0;
+    expect(stream.recentResults()).toHaveLength(1);
+    // A new process has none of them.
+    expect(listen().stream.recentResults()).toEqual([]);
+  });
+
+  describe("published boosts in the snapshot (P8-6 phase 2)", () => {
+    const boosted = (boosts: number[], ticks = 200) =>
+      timeline([
+        { ticks, crashAt: 1.5, jackpot: null, chests: null, boosts },
+        { ticks: 60, crashAt: 1.25, jackpot: null, chests: null, boosts: [] },
+      ]) as [Script, Script];
+    const play = async (rounds: Script[], ticks: number[]) => {
+      const frames = await framesAt(ticks, rounds);
+      const s = listen();
+      const dives = frames.map((f) => {
+        s.stream.accept(f);
+        return s.stream.snapshot()?.dive;
+      });
+      return { ...s, dives };
+    };
+
+    it("just before, on and after each boost; kept after the crash; gone with the round", async () => {
+      const [a, b] = boosted([20, 21, 90, 199]);
+      const d = a.dive;
+      const at = [
+        a.opensAt,
+        d,
+        d + 19,
+        d + 20,
+        d + 22,
+        d + 89,
+        d + 90,
+        d + 198,
+        a.exit,
+        a.ends - 1,
+      ];
+      const { stream, dives } = await play([a, b], [...at, a.ends, b.dive, b.dive + 3]);
+      expect(dives.map((x) => x?.boostTicks)).toEqual([
+        ...[undefined, [], [], [20], [20, 21], [20, 21], [20, 21, 90], [20, 21, 90]],
+        ...[[20, 21, 90, 199], [20, 21, 90, 199], undefined, [], []],
+      ]);
+      // The boost of the crash's own frame comes after the last sample.
+      expect(dives[8]).toMatchObject({ tick: 198 });
+      // A snapshot is a copy.
+      stream.snapshot()!.dive!.boostTicks!.push(1);
+      expect(stream.snapshot()!.dive!.boostTicks).toEqual([]);
+    });
+
+    it("two and three boosts on one tick are listed, one entry each", async () => {
+      const [a, b] = boosted([20, 20, 90, 90, 90]);
+      const ticks = [a.opensAt, a.dive + 10, a.dive + 30, a.dive + 100, a.exit, a.ends, b.dive + 3];
+      const { stream, got, dives } = await play([a, b], ticks);
+      const all = [20, 20, 90, 90, 90];
+      expect(dives.map((x) => x?.boostTicks)).toEqual([
+        ...[undefined, [], [20, 20], all, all, undefined, []],
+      ]);
+      const sent = got.filter((m) => m.t === "round.boost").map((m) => m.p.tick);
+      expect(sent).toEqual(all);
+      expect(stream.state).toBe("open");
+    });
+
+    it("a fourth on one tick is beyond the protocol: no list until the next round", async () => {
+      expect(BOOSTS_PER_TICK).toBe(MAX_BOOSTS_PER_TICK);
+      const [a, b] = boosted([20, 20, 20, 20, 90]);
+      const { stream, dives } = await play(
+        [a, b],
+        [a.opensAt, a.dive + 30, a.dive + 100, a.ends, b.dive + 3],
+      );
+      expect(dives.map((x) => x?.boostTicks)).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        [],
+      ]);
+      expect(dives[2]).not.toHaveProperty("boostTicks");
+      expect(stream.state).toBe("open");
+    });
+
+    it("a list longer than the protocol's is not sent", async () => {
+      expect(BOOSTS_KEPT).toBe(MAX_BOOST_TICKS);
+      const many = (n: number) => boosted(Array.from({ length: n }, (_, i) => i + 1));
+      for (const [n, kept] of [
+        [BOOSTS_KEPT, BOOSTS_KEPT],
+        [BOOSTS_KEPT + 1, undefined],
+      ] as const) {
+        const [a, b] = many(n);
+        const { dives } = await play([a, b], [a.opensAt, a.dive + 80, a.dive + 160]);
+        expect(dives.at(-1)!.boostTicks?.length).toBe(kept);
+      }
+    });
+
+    it("a stream that starts inside a dive states the boosts only if there were none", async () => {
+      const [a] = boosted([20]);
+      for (const [tick, list] of [
+        [a.dive + 10, []],
+        [a.dive + 30, undefined],
+        [a.exit + 5, undefined],
+      ] as const) {
+        const [f] = await framesAt([tick], [a]);
+        const { stream } = listen();
+        stream.accept(JSON.stringify({ ...JSON.parse(f!), join: true, events: [] }));
+        expect(stream.snapshot()!.dive!.boostTicks).toEqual(list);
+      }
+    });
+
+    it("a boost from the future, out of order or uncounted ends the stream", async () => {
+      const [a] = boosted([20, 60]);
+      const ticks = [a.opensAt, a.dive + 30, a.dive + 70];
+      const frames = await framesAt(ticks, [a]);
+      const move = (tick: number) => {
+        const f = JSON.parse(frames[2]!);
+        f.events.find((e: Json) => e.type === "round.boost").tick = a.dive + tick;
+        return JSON.stringify(f);
+      };
+      for (const [bad, ok] of [
+        [move(71), false],
+        [move(30), false],
+        [move(12), false],
+        [leak(frames[2]!, { boosts: 1 }), false],
+        [leak(frames[2]!, { boosts: 3 }), false],
+        [move(70), true],
+      ] as const) {
+        const { stream, got } = listen();
+        for (const f of [frames[0]!, frames[1]!]) stream.accept(f);
+        const n = got.length;
+        stream.accept(bad);
+        expect(stream.state).toBe(ok ? "open" : "failed");
+        if (!ok) expect([got.length, stream.snapshot()]).toEqual([n, null]);
+      }
+    });
   });
 
   it("refuses a commitment that is not one", () => {
@@ -851,6 +1079,7 @@ describe("the exception: off by default, loopback only", () => {
     cleanups.push(() => s.close());
     const { client, welcome } = await handshake(s.wsUrl);
     expect(welcome.p).not.toHaveProperty("snapshot");
+    expect(welcome.p).not.toHaveProperty("recentResults");
     client.send(clientFrame("sync.request", {}));
     expect(JSON.parse(await client.next())).toMatchObject({ p: { code: "server-busy" } });
     client.close();
@@ -1051,6 +1280,9 @@ describe("the harness with the real isolated Authority (compiled)", () => {
     expect(known.has(hash)).toBe(true);
     const snapshot = JSON.parse(late.client.messages[0]!).p.snapshot;
     expect(snapshot).toMatchObject({ roundId: seen[1]![0], phase: "diving" });
+    expect(JSON.parse(late.client.messages[0]!).p.recentResults).toEqual([
+      { roundId: seen[0]![0], roundNumber: "1", outcome: "crash", multiplier: CRASH[0] },
+    ]);
 
     // No other 64-hex value, and no crash point before its own message.
     const allowed = new Set([hash, ...seen.map(([id]) => id)]);

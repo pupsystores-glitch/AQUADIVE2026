@@ -20,14 +20,23 @@
 // - An older frame changes nothing (`stale`). A gap, a contradiction between events and state, or
 //   a frame that cannot be read ends the stream for good (`failed`): no guess, no retry.
 // - `round.admitted` precedes its opening, so it is never sent; its chain index is kept until then.
+// - The snapshot also lists the live round's published boosts (P8-6), by dive tick, one entry per
+//   boost: two goldfish on one tick are the same tick twice. A stream that started after a boost
+//   does not know its tick, and the protocol has limits: then there is no list, rather than one
+//   with a hole. The list goes with its round.
 // - Not sent, because it is not published or not decided: the seed (V-2), boost and depth (V-3),
 //   the creature id (V-4), creatures (OD-5), and the end of a round that is interrupted (v1 has no
 //   message for it; OD-11). After an interruption there is simply no live round.
+// - Completed rounds (P8-6): the last `RESULTS_KEPT` rounds whose `round.ended` was published here,
+//   newest first, with the values of that message. A round enters in the same step as its
+//   `round.ended`, once, and never otherwise: a live, withdrawn or interrupted round has none. In
+//   memory only: a new process starts with an empty list.
 //
 // Server times are derived from the tick in the frame and this process's clock when it arrived.
 // They are late by the delivery delay (milliseconds) and are for display only; ticks are exact.
 
 import { SERVER_TICK_HZ } from "../config";
+import type { SessionServerMessageInput } from "../protocol";
 import { buildEvent, buildState, type SpectateEvent, type SpectateState } from "./spectate/frames";
 import {
   buildPublicSnapshot,
@@ -48,10 +57,16 @@ export interface PublicRoundSubscriber {
   roundSourceLost(): void;
 }
 
+export type RecentResultDraft = NonNullable<
+  Extract<SessionServerMessageInput, { t: "sync.snapshot" }>["p"]["recentResults"]
+>[number];
+
 /** What a connection needs of the stream. */
 export interface PublicRounds {
   /** The live round as published so far; null when there is none to report. */
   snapshot(): PublicSnapshotDraft | null;
+  /** The latest completed rounds, newest first; they are there without a live round too. */
+  recentResults(): RecentResultDraft[];
   subscribe(subscriber: PublicRoundSubscriber): () => void;
 }
 
@@ -63,6 +78,16 @@ export interface PublicRoundStreamOptions {
   /** Called once if the stream fails, after its connections were told. */
   readonly onFailure?: (reason: string) => void;
 }
+
+/** The protocol's `MAX_RECENT_RESULTS` (a test compares them; the encoder refuses a longer list). */
+export const RESULTS_KEPT = 12;
+
+/** The protocol's `MAX_BOOST_TICKS` (compared by a test too): no dive can have more. */
+export const BOOSTS_KEPT = 149;
+/** The protocol's `MAX_BOOSTS_PER_TICK` (compared too): no tick can have more. */
+export const BOOSTS_PER_TICK = 3;
+/** Every dive starts here: known with `round.dive`, before the first `round.sync`. */
+const DIVE_START = Object.freeze({ tick: 0, multiplier: 1 });
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const PHASE: Readonly<Record<string, LiveRound["phase"]>> = {
@@ -103,6 +128,7 @@ export class PublicRoundStream implements PublicRounds {
   readonly #subscribers = new Set<PublicRoundSubscriber>();
   #state: PublicRoundStreamState = "open";
   #round: LiveRound | null = null;
+  #results: readonly RecentResultDraft[] = [];
   #admitted: { readonly number: number; readonly chainIndex: number } | null = null;
   /** The last frame applied (null before the first). */
   #last: { readonly seq: number; readonly tick: number } | null = null;
@@ -136,6 +162,10 @@ export class PublicRoundStream implements PublicRounds {
   snapshot(): PublicSnapshotDraft | null {
     if (this.#round === null) return null;
     return buildPublicSnapshot(this.#round, this.#chain, Math.round(this.#now()));
+  }
+
+  recentResults(): RecentResultDraft[] {
+    return [...this.#results];
   }
 
   /** From now on `subscriber` gets every frame's messages. Nothing is replayed (see `snapshot`). */
@@ -205,6 +235,7 @@ export class PublicRoundStream implements PublicRounds {
 
     const messages: PublicMessageDraft[] = [];
     let round = this.#round;
+    let results = this.#results;
     let waiting = this.#waiting;
     let admitted = this.#admitted;
 
@@ -214,6 +245,7 @@ export class PublicRoundStream implements PublicRounds {
       for (const event of events) {
         if (event.seq <= seq) continue;
         check(event.seq === seq + 1, "event-gap");
+        check(event.round === null || event.tick <= state.tick, "event-ahead");
         seq = event.seq;
         if (event.type === "round.admitted") {
           admitted = { number: num(event.round), chainIndex: num(event.chainIndex) };
@@ -234,7 +266,12 @@ export class PublicRoundStream implements PublicRounds {
           });
         } else if (event.type.startsWith("round.") && !(round === null && waiting)) {
           check(round !== null && event.round === round.number, "round-mismatch");
+          const { number } = round!;
           round = step(round!, event, at, messages);
+          const ended = messages.at(-1);
+          if (event.type === "round.ended" && ended?.t === "round.ended") {
+            results = [resultOf(number, ended.p), ...results].slice(0, RESULTS_KEPT);
+          }
         }
       }
       check(seq === state.lastSeq, "event-gap");
@@ -257,7 +294,8 @@ export class PublicRoundStream implements PublicRounds {
           round.roundId === shown.roundId &&
           round.chainIndex === shown.chainIndex &&
           round.diveStartTick === shown.bettingClosesAtTick &&
-          round.phase === PHASE[shown.phase],
+          round.phase === PHASE[shown.phase] &&
+          (round.boostTicks === null || round.boostTicks.length === shown.boosts),
         "state-mismatch",
       );
       if (shown.phase === "diving") {
@@ -276,6 +314,7 @@ export class PublicRoundStream implements PublicRounds {
     }
 
     this.#round = round;
+    this.#results = results;
     this.#waiting = waiting;
     this.#admitted = admitted;
     this.#last = { seq: state.lastSeq, tick: state.tick };
@@ -306,6 +345,7 @@ export class PublicRoundStream implements PublicRounds {
       closesAtServerMs: at(diveStartTick),
       startServerMs: null,
       sample: null,
+      boostTicks: [],
       crash: null,
       impact: null,
       pickClosesAtServerMs: null,
@@ -313,6 +353,17 @@ export class PublicRoundStream implements PublicRounds {
     };
   }
 }
+
+/** A completed round, with the values its `round.ended` carries. */
+const resultOf = (
+  number: number,
+  p: Extract<PublicMessageDraft, { t: "round.ended" }>["p"],
+): RecentResultDraft => ({
+  roundId: p.roundId,
+  roundNumber: String(number),
+  outcome: p.outcome,
+  multiplier: p.outcome === "crash" ? p.crashMultiplier : p.jackpotMultiplier,
+});
 
 /** The live round after one of its events; appends the event's message. Null once it has ended. */
 function step(
@@ -330,12 +381,17 @@ function step(
       check(tick === 0, "dive-tick");
       const startServerMs = at(event.tick);
       out.push({ v: 1, t: "round.dive", p: { roundId, startServerMs } });
-      return { ...r, phase: "diving", startServerMs };
+      return { ...r, phase: "diving", startServerMs, sample: DIVE_START };
     }
-    case "round.boost":
+    case "round.boost": {
       from("diving");
+      const ticks = r.boostTicks;
+      check(tick > r.sample!.tick && tick >= (ticks?.at(-1) ?? 0), "boost-tick");
       out.push({ v: 1, t: "round.boost", p: { roundId, tick } });
-      return r;
+      const listable =
+        ticks !== null && ticks.length < BOOSTS_KEPT && ticks.at(-BOOSTS_PER_TICK) !== tick;
+      return { ...r, boostTicks: listable ? [...ticks, tick] : null };
+    }
     case "round.crashed": {
       from("diving");
       const multiplier = num(event.crashAt);
@@ -412,7 +468,9 @@ function adopt(
     diveStartTick: s.bettingClosesAtTick,
     closesAtServerMs: at(s.bettingClosesAtTick),
     startServerMs: phase === "betting" ? null : at(s.bettingClosesAtTick),
-    sample: null,
+    sample: phase === "betting" ? null : DIVE_START,
+    // The state counts the boosts but does not say when they were.
+    boostTicks: s.boosts === 0 ? [] : null,
     crash: phase === "crashed" ? { tick, multiplier: num(s.crashAt) } : null,
     impact: phase === "impact" ? { tick, jackpot: num(s.jackpot) } : null,
     pickClosesAtServerMs: null,

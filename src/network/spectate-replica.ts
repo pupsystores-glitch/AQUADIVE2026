@@ -14,15 +14,32 @@
 // multiplier → crash check → descent → collision → floor check). A test runs the real GameEngine
 // next to the replica and requires identical multiplier, boost and depth on every tick.
 //
-// What the replica deliberately does NOT have (owner decision OD-5, world disclosure): creatures.
-// The server keeps no world stream public, so no sea life is drawn in spectator mode and a boost
-// appears without its goldfish. The anchor depth is derived (not disclosed): it is a function of
+// What the replica deliberately does NOT have (owner decision OD-5, world disclosure): the server's
+// creatures. It keeps no world stream public. v0 draws no sea life; protocol v1 draws decoration
+// made from public data (below). The anchor depth is derived (not disclosed): it is a function of
 // public facts up to the current tick only, so it reveals nothing about a later tick.
 //
 // Mid-dive join: boosts before the join are not known (only their count). The replica then
 // rebuilds the boost level from each server multiplier sample ((sample − curve) / bonus factor)
 // and marks the round `exact: false`; the depth may lag, and is clamped below the sea floor until
 // the server discloses the impact.
+//
+// Shared picture (P8-6 phase 1, protocol v1 only). The running tick count starts when this client
+// connects, so it cannot be the animation clock: two clients would sway differently at the same
+// moment. In protocol v1 the clock is therefore `visualOffset(roundId)` + the ticks since the round
+// opened, the chain breaks at the published crash tick, and betting always shows 1.00× without
+// boost. The clock jumps where a round opens, on the cut to the surface view. v0 keeps its clock
+// (the server's own tick) and, like the local engine, the last values through the betting window.
+//
+// Sea life (P8-6 phase 3, protocol v1 only). The dive shows the round's decorative creatures
+// (cosmetic-world.ts), made once per round, and a goldfish for each boost at the boost's own tick and
+// depth. The pickups are made while the dive is integrated, so a client that joins later has the
+// same ones: a flight under way continues, a finished one is not seen again. They are for the
+// renderer only and never read here. The renderer moves everything by the shared clock.
+//
+// Short effects (P8-6 phase 4, protocol v1 only). The fade of a betting opening and the jackpot burst
+// are given to the renderer by the ticks since the published event, with the burst's random numbers
+// made from the round id. A client that joins during one sees the rest of it; after it, nothing.
 
 import {
   BETTING_WINDOW_SECONDS,
@@ -46,12 +63,32 @@ import {
 // report for the alternative (two barrel exports = an engine change that needs authorization).
 import { descentSpeed } from "@/engine/domain/descent";
 import { multiplierAt } from "@/engine/domain/multiplier";
-import type { RenderState, RenderTime } from "@/rendering/render-state";
+import type { RenderCreature, RenderState, RenderTime } from "@/rendering/render-state";
 import { CHAIN_MAX_DEPTH } from "@/shared/world";
+import { burstSeed, cosmeticWorld, pickupFish, pickupGrowth } from "./cosmetic-world";
 import type { SpectateFrame, WireEvent, WireRound } from "./spectate-wire";
 
 /** The engine's fixed tick (the same double as src/engine/clock.ts TICK_SECONDS). */
 export const TICK = 1 / 60;
+/** `state.state` of the frames made from protocol v1 (v1-timeline.ts). */
+const PROTOCOL_V1 = "protocol-v1";
+/** Range of a round's first visual tick: under an hour, and above the ticks drawn before round 1. */
+const VISUAL_OFFSET_MIN = 600;
+const VISUAL_OFFSET_RANGE = 215_400;
+
+/**
+ * The animation tick at which a round opens: the same for every client, different from round to
+ * round (FNV-1a of the public round id). It only picks a starting phase; it says nothing of the
+ * round's outcome.
+ */
+export function visualOffset(roundId: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < roundId.length; i++) {
+    h = Math.imul(h ^ roundId.charCodeAt(i), 0x01000193);
+  }
+  return VISUAL_OFFSET_MIN + ((h >>> 0) % VISUAL_OFFSET_RANGE);
+}
+
 /** The engine's whole-tick quantization (state-machine.ts `ticksFor`). */
 const ticksFor = (ms: number): number => Math.round(ms / 1000 / TICK);
 export const BETTING_TICKS = ticksFor(BETTING_WINDOW_SECONDS * 1000);
@@ -80,8 +117,10 @@ interface Timeline {
   chainIndex: number | null;
   readonly openedAt: number;
   readonly diveAt: number;
-  /** Global ticks of the boosts known (events); `exact` iff every boost of the dive is here. */
-  readonly boostTicks: Set<number>;
+  /** Boosts known (events) per global tick; `exact` iff every boost of the dive is here. */
+  readonly boostTicks: Map<number, number>;
+  /** Their number: several goldfish can be collected on one tick, and each is a boost. */
+  boosts: number;
   exact: boolean;
   exit: Exit | null;
   bonusAt: number | null;
@@ -100,6 +139,15 @@ interface Dive {
   worldY: number;
   boost: number;
   multiplier: number;
+  /** What the renderer gets: the decoration, then the goldfish of every boost so far. */
+  readonly creatures: RenderCreature[];
+  readonly pickups: Pickup[];
+}
+
+interface Pickup {
+  readonly fish: RenderCreature;
+  readonly fullSize: number;
+  readonly tick: number;
 }
 
 export interface ReplicaDiagnostics {
@@ -113,6 +161,8 @@ export interface ReplicaDiagnostics {
   readonly maxSampleError: number;
   readonly divergences: number;
   readonly scheduler: string | null;
+  /** Decorative creatures of the dive shown, and goldfish of its boosts so far (protocol v1). */
+  readonly seaLife: { readonly decorative: number; readonly pickups: number } | null;
   /** Full resets (another server run seen on a reconnect). */
   readonly resets: number;
 }
@@ -128,7 +178,9 @@ export class SpectatorReplica {
   #rendered: number | null = null;
   #current: Timeline | null = null;
   #dive: Dive | null = null;
-  /** Last depth/multiplier/boost shown — kept across the betting window, as the engine does. */
+  /** The decoration of the round last shown: made once per round. */
+  #sea: { readonly roundId: string; readonly creatures: readonly RenderCreature[] } | null = null;
+  /** Last depth/multiplier/boost shown — v0 keeps them across betting, as the engine does. */
   #worldY = 0;
   #boost = 0;
   #multiplier = 1;
@@ -191,27 +243,45 @@ export class SpectatorReplica {
   getRenderState(): RenderState {
     const p = this.#phaseAt(this.#rendered);
     const t = this.#current;
+    const sinceExit = t !== null && t.exit !== null ? (this.#rendered ?? -1) - t.exit.tick : -1;
     const impact =
-      t !== null &&
-      t.exit?.kind === "floor" &&
-      this.#rendered !== null &&
-      this.#rendered >= t.exit.tick
-        ? { elapsed: (this.#rendered - t.exit.tick) * TICK }
+      t?.exit?.kind === "floor" && sinceExit >= 0
+        ? {
+            elapsed: sinceExit * TICK,
+            ...(this.#shared ? { burstSeed: burstSeed(t.roundId, sinceExit) } : {}),
+          }
         : null;
-    return {
+    const state: RenderState = {
       phase: PHASE[p],
       worldY: this.#worldY,
       depthRatio: Math.min(1, this.#worldY / CHAIN_MAX_DEPTH),
       boost: this.#boost,
-      creatures: NO_CREATURES,
+      creatures: this.#dive?.creatures ?? NO_CREATURES,
       crashed: p === "crashed",
       shipImpact: impact,
     };
+    if (!this.#shared) return state;
+    if (p === "betting") {
+      // The published opening, not the first frame of it that this client happens to draw.
+      const since = t === null ? null : { elapsed: (this.#rendered! - t.openedAt) * TICK };
+      return { ...state, reset: since };
+    }
+    if (p !== "crashed") return state;
+    // The published crash tick, not the first crashed frame this client happens to draw.
+    const startedAt = this.#animTimeAt(t!.exit!.tick);
+    return {
+      ...state,
+      chainSnap: { startedAt, elapsed: this.#animTimeAt(this.#rendered!) - startedAt },
+    };
   }
 
-  /** The renderer clock (engine getRenderTime: simulation time = ticks × TICK). */
+  /**
+   * The renderer clock: simulation time as in the engine's getRenderTime (v0), or the shared
+   * visual clock of the round (protocol v1).
+   */
   getRenderTime(): RenderTime {
-    return { animTime: (this.#rendered ?? 0) * TICK, frameDt: this.#lastFrameDt };
+    const animTime = this.#rendered === null ? 0 : this.#animTimeAt(this.#rendered);
+    return { animTime, frameDt: this.#lastFrameDt };
   }
 
   /** The HUD state of the rendered tick (engine getPublicState, spectator: no participant). */
@@ -246,6 +316,7 @@ export class SpectatorReplica {
 
   diagnostics(): ReplicaDiagnostics {
     const t = this.#current;
+    const d = this.#dive;
     return {
       roundNumber: t?.number ?? null,
       roundId: t?.roundId ?? null,
@@ -257,6 +328,13 @@ export class SpectatorReplica {
       maxSampleError: this.#maxSampleError,
       divergences: this.#divergences,
       scheduler: this.#schedulerState,
+      seaLife:
+        d === null || !this.#shared
+          ? null
+          : {
+              decorative: d.creatures.length - d.pickups.length,
+              pickups: d.pickups.length,
+            },
       resets: this.#resets,
     };
   }
@@ -289,7 +367,8 @@ export class SpectatorReplica {
       case "round.admitted":
         break;
       case "round.boost":
-        t.boostTicks.add(e.tick);
+        t.boostTicks.set(e.tick, (t.boostTicks.get(e.tick) ?? 0) + 1);
+        t.boosts += 1;
         break;
       case "round.crashed":
         t.exit = { kind: "crash", tick: e.tick, crashAt: e.crashAt };
@@ -327,7 +406,7 @@ export class SpectatorReplica {
         r.phase === "betting",
       );
       this.#timelines.set(r.number, t);
-    } else if (resync && t.boostTicks.size !== r.boosts) {
+    } else if (resync && t.boosts !== r.boosts) {
       t.exact = false; // a reconnect missed boosts of this round
     }
     if (t.roundId !== r.roundId) {
@@ -337,7 +416,7 @@ export class SpectatorReplica {
       t.exact = false;
     }
     t.chainIndex = r.chainIndex;
-    if (t.boostTicks.size !== r.boosts && r.phase === "diving") t.exact = false;
+    if (t.boosts !== r.boosts && r.phase === "diving") t.exact = false;
     const start = r.phaseStartTick;
     switch (r.phase) {
       case "crashed":
@@ -370,6 +449,27 @@ export class SpectatorReplica {
   }
 
   // ---- Presentation ----------------------------------------------------------------------------
+
+  /** Protocol v1: what is drawn depends on the round and its tick alone. */
+  get #shared(): boolean {
+    return this.#schedulerState === PROTOCOL_V1;
+  }
+
+  /** The animation clock (s) at `tick` of the round being shown. */
+  #animTimeAt(tick: number): number {
+    if (!this.#shared) return tick * TICK;
+    // Before the first round this client knows (the playout delay): count towards its opening.
+    const t = this.#current ?? this.#firstTimeline();
+    return t === null ? 0 : (visualOffset(t.roundId) + (tick - t.openedAt)) * TICK;
+  }
+
+  #firstTimeline(): Timeline | null {
+    let first: Timeline | null = null;
+    for (const t of this.#timelines.values()) {
+      if (first === null || t.openedAt < first.openedAt) first = t;
+    }
+    return first;
+  }
 
   #timelineAt(tick: number): Timeline | null {
     let best: Timeline | null = null;
@@ -410,6 +510,12 @@ export class SpectatorReplica {
       const from = this.#phaseAt(tick - 1);
       this.#current = next;
       this.#dive = null;
+      if (this.#shared) {
+        // A client that saw the last dive shows the same betting window as one that did not.
+        this.#worldY = 0;
+        this.#boost = 0;
+        this.#multiplier = 1;
+      }
       if (emit) {
         this.events.emit("stateChanged", { roundId: next.number, from, to: "betting" });
         this.events.emit("bettingOpened", { roundId: next.number });
@@ -440,7 +546,11 @@ export class SpectatorReplica {
     let d = this.#dive;
     if (d === null || d.round !== t.number || d.tick > tick) {
       // entry(diving): the engine's world reset.
-      d = { round: t.number, tick: t.diveAt, worldY: 0, boost: 0, multiplier: 1 };
+      d = {
+        ...{ round: t.number, tick: t.diveAt, worldY: 0, boost: 0, multiplier: 1 },
+        creatures: this.#shared ? [...this.#seaOf(t.roundId)] : NO_CREATURES,
+        pickups: [],
+      };
       this.#dive = d;
       this.#show(d);
     }
@@ -467,9 +577,12 @@ export class SpectatorReplica {
         return;
       }
       d.multiplier = m;
-      // 3. descent; 4. collision (a disclosed boost at this tick).
+      // 3. descent; 4. collision (the disclosed boosts of this tick, one by one as the engine does).
       d.worldY += descentSpeed(m) * (1 + d.boost * BOOST_SPEED_FACTOR) * TICK;
-      if (t.boostTicks.has(g)) d.boost = Math.min(1, d.boost + BOOST_GAIN_PER_GOLDFISH);
+      for (let n = t.boostTicks.get(g) ?? 0; n > 0; n--) {
+        d.boost = Math.min(1, d.boost + BOOST_GAIN_PER_GOLDFISH);
+        if (this.#shared) addPickup(d, t);
+      }
       // 5. sea floor — only where the server disclosed the impact.
       if (t.exit !== null && t.exit.kind === "floor" && g === t.exit.tick) {
         if (t.exact && d.worldY < CHAIN_MAX_DEPTH) this.#divergences += 1;
@@ -511,7 +624,16 @@ export class SpectatorReplica {
     return m;
   }
 
+  /** The round's decoration; the same array until another round is shown. */
+  #seaOf(roundId: string): readonly RenderCreature[] {
+    if (this.#sea?.roundId !== roundId) {
+      this.#sea = { roundId, creatures: cosmeticWorld(roundId) };
+    }
+    return this.#sea.creatures;
+  }
+
   #show(d: Dive): void {
+    for (const p of d.pickups) p.fish.size = p.fullSize * pickupGrowth(d.tick - p.tick);
     this.#worldY = d.worldY;
     this.#boost = d.boost;
     this.#multiplier = d.multiplier;
@@ -548,7 +670,16 @@ const PHASE: Record<EngineStateName, RenderState["phase"]> = {
  */
 const CLIENT_OUTCOME = { crash: "crashed", floor: "jackpot" } as const;
 
-const NO_CREATURES = Object.freeze([]) as unknown as RenderState["creatures"];
+const NO_CREATURES = Object.freeze([]) as unknown as RenderCreature[];
+
+/** The goldfish of a boost at the dive's tick and depth, beside the tick's earlier ones. */
+function addPickup(d: Dive, t: Timeline): void {
+  let nth = 0;
+  while (d.pickups.at(-1 - nth)?.tick === d.tick) nth += 1;
+  const fish = pickupFish(t.roundId, d.tick - t.diveAt, nth, d.worldY);
+  d.pickups.push({ fish, fullSize: fish.size, tick: d.tick });
+  d.creatures.push(fish);
+}
 
 function newTimeline(
   number: number,
@@ -563,7 +694,8 @@ function newTimeline(
     chainIndex: null,
     openedAt,
     diveAt,
-    boostTicks: new Set(),
+    boostTicks: new Map(),
+    boosts: 0,
     exact,
     exit: null,
     bonusAt: null,

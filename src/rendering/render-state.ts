@@ -40,8 +40,12 @@ export interface RenderState {
   readonly boost: number;
   readonly creatures: readonly RenderCreature[];
   readonly crashed: boolean;
-  /** Seconds since ship impact (renderer-clock based), or null when no FX is active. */
-  readonly shipImpact: { readonly elapsed: number } | null;
+  /**
+   * Seconds since ship impact (renderer-clock based), or null when no FX is active. `burstSeed`
+   * (P8-6 phase 4): what this frame's jackpot sparks and bolts are drawn from, so that two clients
+   * can draw the same ones; absent (the local engine): Math.random.
+   */
+  readonly shipImpact: { readonly elapsed: number; readonly burstSeed?: number } | null;
   /**
    * E-X7 — chain-snap timing while crashed. Renderer-owned: the engine never
    * sets it. SceneRenderer derives it from the phase transition and the
@@ -50,6 +54,12 @@ export interface RenderState {
    * instead, so there is only ever one crash clock.
    */
   readonly chainSnap?: ChainSnapTiming | null;
+  /**
+   * P8-6 phase 4: seconds since betting opened, for the round-reset fade (F7), or null before any
+   * opening. Supplied by a caller that knows the opening's own time, it wins over the FX queue's
+   * entry; the local engine leaves it undefined.
+   */
+  readonly reset?: { readonly elapsed: number } | null;
 }
 
 /** When the chain snapped, on the animation clock (E-X7). */

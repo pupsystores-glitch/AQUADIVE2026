@@ -3548,12 +3548,13 @@ Authority relay → `SpectateBroadcaster` → `PublicationGate` → `PublicRound
 | ---------------------- | --------------------------------------------------------------------------------------- |
 | `broadcast.ts`         | Checks an approved frame again, turns its events into v1 messages, keeps the live round |
 | `snapshot-builder.ts`  | Builds the public snapshot from the live round                                          |
-| `sync.ts`              | Snapshot in `welcome`; answer to `sync.request`                                         |
+| `sync.ts`              | Snapshot and completed rounds in `welcome`; answer to `sync.request`                    |
 
 ### 48.2 Rules
 
 - **One frame, one turn.** A frame is checked completely, then applied, then sent. A snapshot is exactly the state after the messages its connection already has, so nothing is lost or repeated around a phase change.
 - **Join, reconnect, resync** are the same: a full snapshot, then the stream. `lastSeq` and `roundId` of a request are ignored. Without a live round the answer is `server-busy`.
+- **Completed rounds (P8-6 FIX1).** The stream keeps the last 12 rounds whose `round.ended` it published, with the exact values of that message, and sends them as `recentResults` in `welcome` (also without a live round) and `sync.snapshot`. Live, withdrawn and interrupted rounds never enter. In memory only: a restart begins with an empty list.
 - **`round.sync`** is sent once per frame while diving, at the broadcaster's 10 Hz, whatever the round will do.
 - **Older frames** change nothing. A gap, a contradiction or an unreadable frame ends the stream for good; its connections are closed with 1011. A revoked gate does the same.
 - **Early facts stay inside:** `round.admitted` precedes its opening and is not sent, so a withdrawn opening leaves no trace in v1.
@@ -3574,7 +3575,7 @@ node dev/spectate-dev.cjs --protocol-v1 1 --allow-origin http://127.0.0.1:5173
 
 ### 48.4 Tests
 
-`test/gateway/public-stream.test.ts`, 30 cases: 1,000 scripted rounds through the real broadcaster, gate and connections, with random joins and resyncs; secrecy and rhythm; withdrawn openings; faults; the restrictions; a real loopback socket; and the harness with the real Authority on vector chain A.
+`test/gateway/public-stream.test.ts`, 31 cases: 1,000 scripted rounds through the real broadcaster, gate and connections, with random joins and resyncs; secrecy and rhythm; withdrawn openings; faults; the restrictions; a real loopback socket; and the harness with the real Authority on vector chain A.
 
 ### 48.5 Still missing in P8-5
 

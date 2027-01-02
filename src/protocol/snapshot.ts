@@ -15,6 +15,9 @@
 // | bonus     | —       | opt. | opt.  | —     | yes    | yes   | — (hidden)   |
 // | reveal    | —       | opt. | opt.  | —     | yes    | yes   | yes          |
 //
+// After the dive its section may stay (P8-6): the start time says how long ago it ended, and
+// `boostTicks` how deep it was. Both repeat what was published during the dive.
+//
 // No world data before the dive: disclosing the world at betting open is the
 // rejected option W-C (docs/09 §16.7).
 //
@@ -38,7 +41,14 @@ import {
   TickSchema,
 } from "./ids";
 import { ServerTimeMsSchema } from "./envelope";
-import { MAX_FEED_PLAYERS, MAX_PENDING_REQUEST_IDS, MAX_SNAPSHOT_FEED_ENTRIES } from "./limits";
+import {
+  MAX_BOOST_TICKS,
+  MAX_BOOSTS_PER_TICK,
+  MAX_FEED_PLAYERS,
+  MAX_PENDING_REQUEST_IDS,
+  MAX_RECENT_RESULTS,
+  MAX_SNAPSHOT_FEED_ENTRIES,
+} from "./limits";
 import { AmountMinorSchema, CurrencyCodeSchema, StakeMinorSchema } from "./money";
 import { MultiplierSchema } from "./multiplier";
 import {
@@ -72,6 +82,20 @@ const PHASE_SECTIONS: Record<SnapshotPhase, { required: Section[]; optional: Sec
   reveal: { required: ["impact", "bonus"], optional: ["dive", "world"] },
 };
 
+/**
+ * The dive ticks of the boosts already published (`round.boost`), in order, one entry per boost
+ * (P8-6 amendment): `[120, 347, 347]` is one boost at 120 and two at 347. Empty: there was none so
+ * far. Absent: the server does not say.
+ */
+export const BoostTicksSchema = z
+  .array(TickSchema)
+  .max(MAX_BOOST_TICKS)
+  .refine((list) => list.every((t, i) => t >= (i === 0 ? 1 : list[i - 1]!)), "not in order")
+  .refine(
+    (list) => list.every((t, i) => t !== list[i - MAX_BOOSTS_PER_TICK]),
+    "too many on one tick",
+  );
+
 const SECTIONS: readonly Section[] = ["betting", "dive", "world", "crash", "impact", "bonus"];
 
 export const PublicSnapshotSchema = z
@@ -91,6 +115,7 @@ export const PublicSnapshotSchema = z
         // Absent when the server does not publish them (P8-5 amendment V-3).
         boost: BoostSchema.optional(),
         worldY: WorldYSchema.optional(),
+        boostTicks: BoostTicksSchema.optional(),
       })
       .optional(),
     world: z.object({ fromTick: TickSchema, creatures: CreatureListSchema }).optional(),
@@ -125,6 +150,24 @@ export const PublicSnapshotSchema = z
         });
       }
     }
+    if (s.dive?.boostTicks !== undefined) {
+      // While diving nothing is published past the sample; afterwards nothing past the ending.
+      const end = (s.crash ?? s.impact)?.tick;
+      if (end !== undefined && s.dive.tick > end) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["dive", "tick"],
+          message: "after the ending",
+        });
+      }
+      if ((s.dive.boostTicks.at(-1) ?? 0) > (end ?? s.dive.tick)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["dive", "boostTicks"],
+          message: "beyond the published dive",
+        });
+      }
+    }
     const chestsShown = s.bonus?.chests !== undefined;
     if (chestsShown !== (s.phase === "reveal")) {
       ctx.addIssue({
@@ -136,6 +179,44 @@ export const PublicSnapshotSchema = z
   });
 
 export type PublicSnapshotV1 = z.output<typeof PublicSnapshotSchema>;
+
+/** A completed round (`round.ended` was published): what it was and how it ended, no more. */
+export const RecentResultSchema = z.object({
+  roundId: RoundIdSchema,
+  roundNumber: RoundNumberSchema,
+  outcome: z.enum(["crash", "jackpot"]),
+  /** The published crash or jackpot multiplier, unchanged. */
+  multiplier: MultiplierSchema,
+});
+export type RecentResultV1 = z.output<typeof RecentResultSchema>;
+
+/** Counter strings have no leading zeros, so the longer one is the larger one. Never throws. */
+const isBelow = (a: string, b: string): boolean =>
+  a.length === b.length ? a < b : a.length < b.length;
+
+/** The latest completed rounds, newest first, each once. */
+export const RecentResultsSchema = z
+  .array(RecentResultSchema)
+  .max(MAX_RECENT_RESULTS)
+  .refine(
+    (list) => list.every((r, i) => i === 0 || isBelow(r.roundNumber, list[i - 1]!.roundNumber)),
+    "not newest first",
+  )
+  .refine((list) => new Set(list.map((r) => r.roundId)).size === list.length, "duplicate round");
+
+/** The live round is not over: neither it nor a later one can be among the completed rounds. */
+export function resultsPrecede(p: {
+  snapshot?: { roundId: string; roundNumber: string };
+  recentResults?: readonly { roundId: string; roundNumber: string }[];
+}): boolean {
+  const { snapshot: live, recentResults = [] } = p;
+  return (
+    live === undefined ||
+    recentResults.every(
+      (r) => r.roundId !== live.roundId && isBelow(r.roundNumber, live.roundNumber),
+    )
+  );
+}
 
 const betBase = { slot: SlotSchema, betId: BetIdSchema, amountMinor: StakeMinorSchema };
 

@@ -3,10 +3,12 @@
 // Disabled by default. Spectator mode is on only when ALL of these hold:
 //   1. a DEV build (production builds fold the flag to false and drop the network code path);
 //   2. the build-time switch VITE_AQUADIVE_NET_DEV=1 (unset by default);
-//   3. `?net=spectate` in the page URL, with the spectator parameters strictly well-formed
+//   3. `?net=spectate` (the v0 channel) or `?net=spectate-v1` (protocol v1, a DRAFT; P8-6) in the
+//      page URL, with the spectator parameters strictly well-formed
 //      (see parseSpectatorQuery);
 //   4. the page itself is served from a loopback host (127.0.0.1, localhost, [::1]).
-// The server address is fixed to ws://127.0.0.1:<port>/dev/spectate/ws; only the port may be
+// The server address is fixed to ws://127.0.0.1:<port>/dev/spectate/ws (v0) or
+// ws://127.0.0.1:<port>/ws (v1); only the port may be
 // chosen (`?netport=`, default 8791). Nothing here can point the client at a LAN or public host.
 //
 // Strict spectator parameters (owner directive 2026-12-03). Spectator-specific parameters are
@@ -19,7 +21,16 @@
 export const DEFAULT_SPECTATE_PORT = 8791;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+/** `net` value → what the client speaks and the server's fixed path. */
+const MODES = {
+  spectate: { protocol: "v0", path: "/dev/spectate/ws" },
+  "spectate-v1": { protocol: "v1", path: "/ws" },
+} as const;
+type Mode = keyof typeof MODES;
+export type SpectatorProtocol = (typeof MODES)[Mode]["protocol"];
+
 export interface SpectatorConfig {
+  readonly protocol: SpectatorProtocol;
   readonly url: string;
   readonly port: number;
 }
@@ -48,7 +59,7 @@ export interface SpectatorConfigError {
 
 type QueryVerdict =
   | { readonly kind: "none" }
-  | { readonly kind: "ok"; readonly port: number }
+  | { readonly kind: "ok"; readonly mode: Mode; readonly port: number }
   | { readonly kind: "error"; readonly code: SpectatorConfigErrorCode; readonly reason: string };
 
 const KNOWN_KEYS = ["net", "netport"] as const;
@@ -67,7 +78,7 @@ function isSpectatorKey(key: string): boolean {
 /**
  * The strict reading of the page query's spectator parameters. Pure; never throws.
  *   none  — the query does not touch spectator mode (no spectator-like key, no "spectate" value);
- *   ok    — exactly `net=spectate` and at most one valid `netport`;
+ *   ok    — exactly `net=spectate` or `net=spectate-v1`, and at most one valid `netport`;
  *   error — anything else that touches spectator mode.
  */
 function parseSpectatorQuery(search: string): QueryVerdict {
@@ -118,15 +129,18 @@ function parseSpectatorQuery(search: string): QueryVerdict {
     }
     return fail("bad-net-value", '"spectate" appears in the URL but not as "net=spectate".');
   }
-  if (net !== "spectate") {
-    return fail("bad-net-value", `"net" must be exactly "spectate" (got "${net}").`);
+  if (net !== "spectate" && net !== "spectate-v1") {
+    return fail(
+      "bad-net-value",
+      `"net" must be exactly "spectate" or "spectate-v1" (got "${net}").`,
+    );
   }
-  if (rawPort === undefined) return { kind: "ok", port: DEFAULT_SPECTATE_PORT };
+  if (rawPort === undefined) return { kind: "ok", mode: net, port: DEFAULT_SPECTATE_PORT };
   const port = Number(rawPort);
   if (!PORT_RE.test(rawPort) || port < 1024 || port > 65535) {
     return fail("bad-netport", `"netport" must be an integer 1024–65535 (got "${rawPort}").`);
   }
-  return { kind: "ok", port };
+  return { kind: "ok", mode: net, port };
 }
 
 /** The spectator configuration, or null when spectator mode is off. Pure. */
@@ -135,7 +149,8 @@ export function resolveSpectatorConfig(inputs: FlagInputs): SpectatorConfig | nu
   if (typeof inputs.hostname !== "string" || !LOOPBACK_HOSTS.has(inputs.hostname)) return null;
   const q = parseSpectatorQuery(inputs.search ?? "");
   if (q.kind !== "ok") return null;
-  return Object.freeze({ url: `ws://127.0.0.1:${q.port}/dev/spectate/ws`, port: q.port });
+  const { protocol, path } = MODES[q.mode];
+  return Object.freeze({ protocol, url: `ws://127.0.0.1:${q.port}${path}`, port: q.port });
 }
 
 /** The page's flag inputs (browser only; null on the server). */

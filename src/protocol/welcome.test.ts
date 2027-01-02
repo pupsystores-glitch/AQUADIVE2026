@@ -87,6 +87,64 @@ describe("welcome without a snapshot (P8-2 exception)", () => {
   });
 });
 
+describe("recentResults in welcome and sync.snapshot (P8-6 amendment)", () => {
+  const LIVE = 18446; // the golden snapshot's round number
+  const result = (n: number) => ({
+    roundId: n.toString(16).padStart(64, "b"),
+    roundNumber: String(n),
+    outcome: "crash",
+    multiplier: "1.8461234567",
+  });
+  /** A golden frame with `recentResults` put into its payload. */
+  const withResults = (name: string, recentResults: unknown) => {
+    const frame = JSON.parse(golden(name));
+    return { ...frame, p: { ...frame.p, recentResults } };
+  };
+  const decode = (m: unknown) => decodeServerFrame(JSON.stringify(m));
+  const sync = GOLDEN_V1.find((g) => g.frame.includes('"t":"sync.snapshot"'))!.name;
+
+  it("is optional: every earlier frame decodes without it, and nothing is filled in", () => {
+    for (const name of [AMENDMENT_FRAME, "welcome spectator", sync]) {
+      const d = decodeServerFrame(golden(name));
+      if (!d.ok) throw new Error(d.detail);
+      expect(d.msg.p).not.toHaveProperty("recentResults");
+    }
+  });
+
+  it("round-trips with a live round and without one", () => {
+    for (const name of [AMENDMENT_FRAME, "welcome spectator", sync]) {
+      for (const list of [[], [result(LIVE - 1), result(LIVE - 2)]]) {
+        const message = withResults(name, list);
+        const d = decode(message);
+        if (!d.ok) throw new Error(`${name}: ${d.detail}`);
+        expect(d.msg.p).toMatchObject({ recentResults: list });
+        const encoded = encodeServerFrame(d.msg);
+        expect(encoded.ok && JSON.parse(encoded.frame)).toEqual(message);
+      }
+    }
+  });
+
+  it("never holds the live round or a later one", () => {
+    for (const name of ["welcome spectator", sync]) {
+      const { roundId, roundNumber } = JSON.parse(golden(name)).p.snapshot;
+      expect(roundNumber).toBe(String(LIVE));
+      for (const bad of [result(LIVE), result(LIVE + 1), { ...result(LIVE - 1), roundId }]) {
+        expect(decode(withResults(name, [bad]))).toMatchObject({ ok: false, code: "malformed" });
+      }
+    }
+  });
+
+  it("a server cannot encode more than the schema lists; 13 entries are refused", () => {
+    for (const extra of [{ serverSeed: "x" }, { terminalTick: 5 }, { stake: "1" }]) {
+      const leak = withResults(AMENDMENT_FRAME, [{ ...result(5), ...extra }]);
+      expect(encodeServerFrame(leak as never)).toMatchObject({ ok: false, code: "malformed" });
+    }
+    const many = Array.from({ length: 13 }, (_, i) => result(100 - i));
+    expect(decode(withResults(AMENDMENT_FRAME, many))).toMatchObject({ ok: false });
+    expect(decode(withResults(AMENDMENT_FRAME, null))).toMatchObject({ ok: false });
+  });
+});
+
 describe("pre-amendment golden frames (compatibility)", () => {
   const preAmendment = GOLDEN_V1.filter(
     (g) => g.name !== AMENDMENT_FRAME && !LATER_AMENDMENT_FRAMES.includes(g.name),

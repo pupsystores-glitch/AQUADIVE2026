@@ -7,6 +7,7 @@ const on = { dev: true, envFlag: "1", search: "?net=spectate", hostname: "127.0.
 describe("spectator feature flag", () => {
   it("is on only with DEV, VITE_AQUADIVE_NET_DEV=1, ?net=spectate and a loopback page host", () => {
     expect(resolveSpectatorConfig(on)).toEqual({
+      protocol: "v0",
       url: "ws://127.0.0.1:8791/dev/spectate/ws",
       port: 8791,
     });
@@ -29,6 +30,39 @@ describe("spectator feature flag", () => {
       expect(
         resolveSpectatorConfig({ ...on, search: `?net=spectate&netport=${encodeURIComponent(p)}` }),
       ).toBeNull();
+    }
+  });
+});
+
+describe("protocol v1 mode (P8-6, S-1)", () => {
+  const v1 = { ...on, search: "?net=spectate-v1" };
+
+  it("is a separate value with its own fixed address, behind the same gates", () => {
+    expect(resolveSpectatorConfig(v1)).toEqual({
+      protocol: "v1",
+      url: "ws://127.0.0.1:8791/ws",
+      port: 8791,
+    });
+    expect(resolveSpectatorConfig({ ...v1, search: "?net=spectate-v1&netport=9100" })?.url).toBe(
+      "ws://127.0.0.1:9100/ws",
+    );
+    expect(resolveSpectatorConfig({ ...v1, dev: false })).toBeNull();
+    expect(resolveSpectatorConfig({ ...v1, envFlag: undefined })).toBeNull();
+    expect(resolveSpectatorConfig({ ...v1, hostname: "192.168.1.5" })).toBeNull();
+  });
+
+  it("is as strict as v0: anything close to it is an error, never the other mode", () => {
+    for (const search of [
+      "?net=spectate-V1",
+      "?net=spectate-v2",
+      "?net=spectate_v1",
+      "?net=spectate-v1%20",
+      "?net=spectate-v1%26netport=8795",
+      "?net=spectate-v1&net=spectate",
+      "?net=spectate-v1&netport=80",
+    ]) {
+      expect(resolveSpectatorConfig({ ...on, search }), search).toBeNull();
+      expect(diagnoseSpectatorConfig({ ...on, search }), search).not.toBeNull();
     }
   });
 });

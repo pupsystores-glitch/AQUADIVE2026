@@ -8,7 +8,11 @@
 
 **P8-5 amendment (owner decisions V-1 … V-5, 2027-01-02):** the round id is 64 hex digits; `reveal`, `boost`, `worldY` and `creatureId` are optional; `commitment.hash` is the chain's commitment (§22).
 
-This is a pure TypeScript contract library. It imports only `zod` (v3 API, the installed 3.25.76) and itself. Nothing in the frontend application imports it, so it has no effect on the running game. Since P8-2 the independent `server/` package consumes it from this source (through `server/src/protocol.ts`, never a copy). `index.ts` is the only public surface.
+**P8-6 amendment (owner decision, 2027-01-02):** `welcome` and `sync.snapshot` may carry `recentResults`, the latest completed rounds (§23). No other message or rule changed.
+
+**P8-6 phase 2 amendment (owner decision, 2027-01-02):** `snapshot.dive` may carry `boostTicks`, the boosts already published (§24). No other message or rule changed.
+
+This is a pure TypeScript contract library. It imports only `zod` (v3 API, the installed 3.25.76) and itself. In the frontend only the development spectator's v1 layer imports it (`src/network/v1-*.ts`, P8-6); production builds drop it, so it has no effect on the running game. Since P8-2 the independent `server/` package consumes it from this source (through `server/src/protocol.ts`, never a copy). `index.ts` is the only public surface.
 
 A protocol contract is not its runtime enforcement. **This library does not implement** authentication, sessions, rate limits, WebSocket networking, ordering, replay protection, idempotency storage, ledger transactions, cashout authority, settlement, provable fairness or the RTP fix. It defines and validates the frames that those later milestones will exchange (§16 lists who owns what).
 
@@ -97,22 +101,22 @@ Creature ids are **server** ids (the engine restarts its ids per fresh engine, d
 
 ### Session (one connection)
 
-| Type                 | `re`     | Payload                                                                                                                                        |
-| -------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, player? }` — no `snapshot` when the server has no authoritative round (§20)           |
-| `auth.ok`            | required | `{ playerId?, player? }` — at least one; before the wallet (P8-9) only `playerId` (§21)                                                        |
-| `sync.snapshot`      | required | `{ snapshot, player? }` — `player` for authenticated sessions (there is no replay buffer, so lost private acknowledgements are recovered here) |
-| `pong`               | required | `{ clientTs, serverTimeMs }`                                                                                                                   |
-| `bet.accepted`       | required | `{ betId, roundId, slot, amountMinor, currency, balanceMinor }`                                                                                |
-| `bet.rejected`       | required | `{ roundId, slot, code }`                                                                                                                      |
-| `bet.cashedOut`      | required | `{ betId, roundId, slot, tick, multiplier, payoutMinor, currency, balanceMinor }`                                                              |
-| `bet.lost`           | —        | `{ betId, roundId, slot }`                                                                                                                     |
-| `bet.jackpot`        | —        | `{ betId, roundId, slot, jackpotMultiplier, bonusEligible: true }`                                                                             |
-| `bet.settled`        | —        | `{ betId, roundId, slot, finalMultiplier, payoutMinor, currency, balanceMinor }`                                                               |
-| `bonus.pickAccepted` | required | `{ roundId, chestId }`                                                                                                                         |
-| `bonus.pickRejected` | required | `{ roundId, code }`                                                                                                                            |
-| `wallet.balance`     | —        | `{ balanceMinor, currency, ledgerSeq }`                                                                                                        |
-| `error`              | optional | `{ code, retryable }`                                                                                                                          |
+| Type                 | `re`     | Payload                                                                                                                                                                     |
+| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, recentResults?, player? }` — no `snapshot` when the server has no authoritative round (§20); completed rounds: §23 |
+| `auth.ok`            | required | `{ playerId?, player? }` — at least one; before the wallet (P8-9) only `playerId` (§21)                                                                                     |
+| `sync.snapshot`      | required | `{ snapshot, recentResults?, player? }` — `player` for authenticated sessions (there is no replay buffer, so lost private acknowledgements are recovered here)              |
+| `pong`               | required | `{ clientTs, serverTimeMs }`                                                                                                                                                |
+| `bet.accepted`       | required | `{ betId, roundId, slot, amountMinor, currency, balanceMinor }`                                                                                                             |
+| `bet.rejected`       | required | `{ roundId, slot, code }`                                                                                                                                                   |
+| `bet.cashedOut`      | required | `{ betId, roundId, slot, tick, multiplier, payoutMinor, currency, balanceMinor }`                                                                                           |
+| `bet.lost`           | —        | `{ betId, roundId, slot }`                                                                                                                                                  |
+| `bet.jackpot`        | —        | `{ betId, roundId, slot, jackpotMultiplier, bonusEligible: true }`                                                                                                          |
+| `bet.settled`        | —        | `{ betId, roundId, slot, finalMultiplier, payoutMinor, currency, balanceMinor }`                                                                                            |
+| `bonus.pickAccepted` | required | `{ roundId, chestId }`                                                                                                                                                      |
+| `bonus.pickRejected` | required | `{ roundId, code }`                                                                                                                                                         |
+| `wallet.balance`     | —        | `{ balanceMinor, currency, ledgerSeq }`                                                                                                                                     |
+| `error`              | optional | `{ code, retryable }`                                                                                                                                                       |
 
 `bet.jackpot` + `bet.settled` encode the draft "one settlement per bet at bonus resolution" (OD-20, not decided).
 
@@ -128,6 +132,8 @@ Creature ids are **server** ids (the engine restarts its ids per fresh engine, d
 | impact  | —        | optional | optional | —        | required | —        | —             |
 | bonus   | —        | optional | optional | —        | required | required | **forbidden** |
 | reveal  | —        | optional | optional | —        | required | required | required      |
+
+After the dive, the optional `dive` section repeats what was published during it: the start time and the last sample (§24).
 
 No world data before the dive: disclosing the world at betting open is the rejected option W-C (docs/09 §16.7). `PlayerPrivateStateV1` = `{ currency, balanceMinor, ledgerSeq, round?: { roundId, bets (≤ 2, one per slot, by state open / cashedOut / lost / jackpotPending / jackpotSettled / voided), pick? }, pendingRequestIds (≤ 8) }`; it travels only in session messages.
 
@@ -309,7 +315,7 @@ zod v3 validation dominates (for the largest snapshot ≈ 100 µs of ≈ 147 µs
 
 ## 19. Tests
 
-`welcome.test.ts` covers the P8-2 amendment (§20): the welcome without a snapshot, that `null` or `{}` is not an absent snapshot, that `sync.snapshot` still requires one, and a pinned fingerprint proving the 43 earlier golden frames are byte-identical to P8-1 (`402376c`). `auth-ok.test.ts` covers the P8-8 amendment (§21): `{}` refused, the new frame round-trips, the earlier `{ player }` frame still decodes, the server encoder refuses placeholder wallet fields beside `playerId`, `auth.resume` still accepts only `ticket`, and a pinned fingerprint proving the 44 earlier golden frames are byte-identical to `fcdc165`. `errors.test.ts` covers the retryability contract (§9.1): outcome consistency of every registry entry, the carrier rule, the encoder refusing a transient code on `bet.rejected`, and the conservative classification of unknown codes. `money`, `multiplier`, `ids`, `envelope`, `codec`, `messages`, `snapshot`, `compat` and `security` (`*.test.ts`) cover docs/20 §5.3 tests 1 – 10 and §5.4 gates 3 and 6: 10^5 seeded hostile inputs per direction never throw; every type has accept and reject fixtures; the golden corpus round-trips byte for byte; public schemas match a committed field allow-list; prototype keys never reach a prototype; the audience separation is a compile-time error; idempotency fixtures; and an import-boundary check (protocol source imports only `zod`; nothing outside `src/protocol` imports it).
+`welcome.test.ts` covers the P8-2 amendment (§20): the welcome without a snapshot, that `null` or `{}` is not an absent snapshot, that `sync.snapshot` still requires one, and a pinned fingerprint proving the 43 earlier golden frames are byte-identical to P8-1 (`402376c`). `auth-ok.test.ts` covers the P8-8 amendment (§21): `{}` refused, the new frame round-trips, the earlier `{ player }` frame still decodes, the server encoder refuses placeholder wallet fields beside `playerId`, `auth.resume` still accepts only `ticket`, and a pinned fingerprint proving the 44 earlier golden frames are byte-identical to `fcdc165`. `errors.test.ts` covers the retryability contract (§9.1): outcome consistency of every registry entry, the carrier rule, the encoder refusing a transient code on `bet.rejected`, and the conservative classification of unknown codes. `money`, `multiplier`, `ids`, `envelope`, `codec`, `messages`, `snapshot`, `compat` and `security` (`*.test.ts`) cover docs/20 §5.3 tests 1 – 10 and §5.4 gates 3 and 6: 10^5 seeded hostile inputs per direction never throw; every type has accept and reject fixtures; the golden corpus round-trips byte for byte; public schemas match a committed field allow-list; prototype keys never reach a prototype; the audience separation is a compile-time error; idempotency fixtures; and an import-boundary check (protocol source imports only `zod`; outside `src/protocol` only the listed `src/network` files import it, through `index.ts`).
 
 ## 20. Amendment: optional welcome snapshot (P8-2 exception, 2026-11-18)
 
@@ -358,4 +364,35 @@ zod v3 validation dominates (for the largest snapshot ≈ 100 µs of ≈ 147 µs
 - **Absent is not empty:** `null`, `""` and `{}` are refused. A server never sends a placeholder.
 - **`terminalTick`** is the dive's last tick, of the crash or the impact, as the golden frames always had it.
 - **Golden corpus:** no frame added. The round id changed in the frames that carry one, nothing else (`welcome.test.ts` checks the pin with the old id put back).
-- **Compatibility:** a frame with a UUID round id is no longer valid. No decoder is deployed (no network client before P8-6).
+- **Compatibility:** a frame with a UUID round id is no longer valid. No decoder is deployed. The P8-6 spectator is a development client on loopback, not a release (owner decision S-3).
+
+## 23. Amendment: completed rounds (P8-6 FIX1, 2027-01-02)
+
+**Owner decision (2027-01-02):** the server is the source of the completed-round history. The protocol stays **DRAFT v1**; this is not a release.
+
+| Item          | Rule                                                                                                                                                      |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Schema        | `recentResults` is optional in `welcome` and `sync.snapshot`, beside `snapshot`: at most 12 entries (`MAX_RECENT_RESULTS`), newest first, each round once |
+| Entry         | `{ roundId, roundNumber, outcome: "crash" \| "jackpot", multiplier }`; `multiplier` is the value published in `round.ended`, unchanged                    |
+| Secrecy       | Only rounds whose `round.ended` was published. With a `snapshot`, an entry for its round or a later one is refused. No seed, no chests, no player data    |
+| No live round | `welcome` can carry it without a `snapshot`. `sync.snapshot` still requires a snapshot; without a live round the answer stays `server-busy`               |
+| Not present   | The server does not report completed rounds. An empty list means there are none yet. `null` is refused                                                    |
+| Golden corpus | Unchanged: no frame added or altered                                                                                                                      |
+| Compatibility | Every earlier frame is still valid. An earlier decoder drops the unknown field and works as before                                                        |
+
+## 24. Amendment: published boosts and the dive after its end (P8-6 phase 2, 2027-01-02)
+
+**Owner decision (2027-01-02):** a client that joins inside a round can rebuild the dive. The protocol stays **DRAFT v1**; this is not a release.
+
+| Item           | Rule                                                                                                                                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Schema         | `boostTicks` is optional in `snapshot.dive`: dive ticks as JSON integers from 1, never falling, one entry per boost, at most 149 (`MAX_BOOST_TICKS`)                                                                                         |
+| Limit          | One boost is one goldfish, and no dive can spawn more than 149 creatures. A test recomputes it from the engine's tuning                                                                                                                      |
+| Same tick      | Two goldfish can be collected on one tick: the tick is then listed twice (`[120, 347, 347]`), at most three times (`MAX_BOOSTS_PER_TICK`, recomputed by a test). On the stream they are separate `round.boost` messages with their own `seq` |
+| Order in time  | While diving: no entry after `dive.tick`. After a crash or an impact: no entry, and no `dive.tick`, after the ending's tick. Checked only if the list is present                                                                             |
+| Empty, absent  | `[]`: no boost has been published in this dive. Absent: the server does not say, and the client stays approximate. `null` is refused                                                                                                         |
+| After the dive | The server sends `dive` in `crashed`, `impact`, `bonus` and `reveal` too (the schema always allowed it). `serverTimeMs − startServerMs` is the dive's age, so the client knows how long ago it ended                                         |
+| Secrecy        | Only boosts whose `round.boost` was published. No boost level, no depth, no creature, nothing about a later tick                                                                                                                             |
+| Not listed     | A stream that started after a boost, or a dive beyond the limits: the list is absent until the next round                                                                                                                                    |
+| Golden corpus  | Unchanged: no frame added or altered                                                                                                                                                                                                         |
+| Compatibility  | Every earlier frame is still valid. An earlier decoder drops the unknown field and works as before                                                                                                                                           |

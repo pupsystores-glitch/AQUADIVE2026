@@ -74,6 +74,23 @@ export const MAX_FEED_ENTRIES = 50;
 /** Most recent feed entries in a public snapshot. */
 export const MAX_SNAPSHOT_FEED_ENTRIES = 20;
 
+/** Most completed rounds in `recentResults` (P8-6 amendment). */
+export const MAX_RECENT_RESULTS = 12;
+
+/**
+ * Most boosts in a snapshot's `dive.boostTicks` (P8-6 amendment). A boost is one goldfish, and a
+ * dive cannot spawn more creatures than this: triggers from 60 px to below 4,200 + 900 + 19.2 px
+ * (floor, look-ahead, the fastest last tick), at least 52 − 18 px apart. A test recomputes it.
+ */
+export const MAX_BOOST_TICKS = 149;
+
+/**
+ * Most boosts on one tick (P8-6 amendment): the same tick at most this often in `dive.boostTicks`.
+ * Four goldfish come from spawn triggers more than 3 × (52 − 18) px apart; the random placement
+ * (80 px) and the fastest tick (19.2 px) cannot bring them together. A test recomputes it.
+ */
+export const MAX_BOOSTS_PER_TICK = 3;
+
 /** Most creatures in one `round.world` frame or snapshot world disclosure. */
 export const MAX_CREATURES_PER_FRAME = 64;
 

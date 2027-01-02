@@ -8,9 +8,9 @@
 //
 // | Type                 | `re`     | Payload |
 // |----------------------|----------|---------|
-// | `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, player? }` |
+// | `welcome`            | required | `{ protocol, sessionId, serverTimeMs, tickHz, snapshot?, recentResults?, player? }` |
 // | `auth.ok`            | required | `{ playerId?, player? }` — at least one (P8-8 amendment) |
-// | `sync.snapshot`      | required | `{ snapshot, player? }` — `player` for authenticated sessions |
+// | `sync.snapshot`      | required | `{ snapshot, recentResults?, player? }` — `player` for authenticated sessions |
 // | `pong`               | required | `{ clientTs, serverTimeMs }` |
 // | `bet.accepted`       | required | `{ betId, roundId, slot, amountMinor, currency, balanceMinor }` |
 // | `bet.rejected`       | required | `{ roundId, slot, code }` |
@@ -49,7 +49,12 @@ import { WireErrorCodeSchema } from "../errors";
 import { MAX_SAFE_COUNTER, MAX_TICK_HZ } from "../limits";
 import { AmountMinorSchema, CurrencyCodeSchema, StakeMinorSchema } from "../money";
 import { MultiplierSchema } from "../multiplier";
-import { PlayerPrivateStateSchema, PublicSnapshotSchema } from "../snapshot";
+import {
+  PlayerPrivateStateSchema,
+  PublicSnapshotSchema,
+  RecentResultsSchema,
+  resultsPrecede,
+} from "../snapshot";
 import { MAX_PROTOCOL_MAJOR } from "../version";
 
 // `welcome.snapshot` is optional (owner-approved P8-1 Draft v1 exception for
@@ -59,14 +64,21 @@ import { MAX_PROTOCOL_MAJOR } from "../version";
 // round number, commitment, phase or game state). A welcome without a
 // snapshot gives no permission for `bet.place`, `bet.cashout` or `bonus.pick`,
 // and `player` is never sent on a connection that has not authenticated.
-export const WelcomePayload = z.object({
-  protocol: integerIn(1, MAX_PROTOCOL_MAJOR),
-  sessionId: SessionIdSchema,
-  serverTimeMs: ServerTimeMsSchema,
-  tickHz: integerIn(1, MAX_TICK_HZ),
-  snapshot: PublicSnapshotSchema.optional(),
-  player: PlayerPrivateStateSchema.optional(),
-});
+//
+// `recentResults` (P8-6 amendment, 2027-01-02; src/protocol/README.md §23): the latest completed
+// rounds, newest first. It stands beside `snapshot`, so a server without a live round can still send
+// it. Absent: the server does not report completed rounds. Empty: there are none yet.
+export const WelcomePayload = z
+  .object({
+    protocol: integerIn(1, MAX_PROTOCOL_MAJOR),
+    sessionId: SessionIdSchema,
+    serverTimeMs: ServerTimeMsSchema,
+    tickHz: integerIn(1, MAX_TICK_HZ),
+    snapshot: PublicSnapshotSchema.optional(),
+    recentResults: RecentResultsSchema.optional(),
+    player: PlayerPrivateStateSchema.optional(),
+  })
+  .refine(resultsPrecede, { path: ["recentResults"], message: "round is not completed" });
 
 // `auth.ok` acknowledges a successful `auth.resume`: the connection is now
 // bound to one authenticated player (P8-8 amendment, owner directive OD-18.15
@@ -86,10 +98,13 @@ export const AuthOkPayload = z
   })
   .refine((p) => p.playerId !== undefined || p.player !== undefined, "empty auth.ok");
 
-export const SyncSnapshotPayload = z.object({
-  snapshot: PublicSnapshotSchema,
-  player: PlayerPrivateStateSchema.optional(),
-});
+export const SyncSnapshotPayload = z
+  .object({
+    snapshot: PublicSnapshotSchema,
+    recentResults: RecentResultsSchema.optional(),
+    player: PlayerPrivateStateSchema.optional(),
+  })
+  .refine(resultsPrecede, { path: ["recentResults"], message: "round is not completed" });
 
 export const PongPayload = z.object({
   clientTs: integerIn(0, MAX_SAFE_COUNTER),

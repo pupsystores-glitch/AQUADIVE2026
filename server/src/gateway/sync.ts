@@ -5,9 +5,10 @@
 // stream. There is no replay buffer, so `lastSeq` and `roundId` of a `sync.request` are not needed
 // to answer it and are not trusted for anything. The answer never depends on them.
 //
-// - `welcome` carries the snapshot of the live round, if there is one;
-// - `sync.request` is answered with `sync.snapshot`, or, without a live round, with the same
-//   `server-busy` as on a server without rounds (transient: ask again).
+// - `welcome` carries the snapshot of the live round, if there is one, and the latest completed
+//   rounds (P8-6), also without a live round;
+// - `sync.request` is answered with `sync.snapshot` (the same two), or, without a live round, with
+//   the same `server-busy` as on a server without rounds (transient: ask again).
 //
 // `player` is never sent: no wallet stands behind this gateway.
 
@@ -20,13 +21,16 @@ export type SyncSnapshotDraft = Omit<
   "seq" | "ts"
 >;
 
-/** The welcome with the live round's snapshot; unchanged if there is none. */
+/** The welcome with the live round's snapshot and the completed rounds; unchanged without a source. */
 export function withSnapshot(
   welcome: WelcomeDraft,
   rounds: PublicRounds | undefined,
 ): WelcomeDraft {
-  const snapshot = rounds?.snapshot() ?? null;
-  return snapshot === null ? welcome : { ...welcome, p: { ...welcome.p, snapshot } };
+  if (rounds === undefined) return welcome;
+  const snapshot = rounds.snapshot();
+  const recentResults = rounds.recentResults();
+  const p = { ...welcome.p, ...(snapshot === null ? {} : { snapshot }), recentResults };
+  return { ...welcome, p };
 }
 
 /** The answer to `sync.request`; null: there is no live round to report. */
@@ -35,5 +39,7 @@ export function answerSync(
   rounds: PublicRounds | undefined,
 ): SyncSnapshotDraft | null {
   const snapshot = rounds?.snapshot() ?? null;
-  return snapshot === null ? null : { v: 1, t: "sync.snapshot", re: request.id, p: { snapshot } };
+  if (rounds === undefined || snapshot === null) return null;
+  const p = { snapshot, recentResults: rounds.recentResults() };
+  return { v: 1, t: "sync.snapshot", re: request.id, p };
 }

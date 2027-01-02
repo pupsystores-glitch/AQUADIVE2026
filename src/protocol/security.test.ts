@@ -25,7 +25,7 @@ import {
 } from "./messages/client";
 import { PUBLIC_SERVER_MESSAGES, type PublicServerMessageInput } from "./messages/server-public";
 import { SESSION_SERVER_MESSAGES, type SessionServerMessageInput } from "./messages/server-session";
-import { PublicSnapshotSchema } from "./snapshot";
+import { PublicSnapshotSchema, RecentResultsSchema } from "./snapshot";
 import { fuzzInputs } from "./test/fuzz";
 import { GOLDEN_V1 } from "./test/golden-v1";
 
@@ -244,6 +244,7 @@ const PUBLIC_ALLOW_LIST: Record<string, string[]> = {
     "dive.multiplier",
     "dive.boost",
     "dive.worldY",
+    "dive.boostTicks",
     "world",
     "world.fromTick",
     "world.creatures",
@@ -316,6 +317,17 @@ describe("7 — secrecy: public schemas match the committed allow-list", () => {
       "pickClosesAtServerMs",
       "pickWindowMs",
     ]);
+  });
+
+  it("recentResults (P8-6) carries a round's identity and its ending, nothing else", () => {
+    const fields = ["roundId", "roundNumber", "outcome", "multiplier"];
+    expect(fieldPaths(RecentResultsSchema)).toEqual(fields.map((f) => `[].${f}`));
+    for (const t of ["welcome", "sync.snapshot"] as const) {
+      const paths = fieldPaths(SESSION_SERVER_MESSAGES[t].payload);
+      expect(paths.filter((p) => p.startsWith("recentResults")).sort()).toEqual(
+        ["recentResults", ...fields.map((f) => `recentResults[].${f}`)].sort(),
+      );
+    }
   });
 
   it("a server cannot encode a hidden value into a public frame", () => {
@@ -514,11 +526,23 @@ describe("import boundary (docs/20 §5.4 gate 3)", () => {
     }
   });
 
-  it("nothing outside src/protocol imports it yet", () => {
+  // P8-6: exactly these files, through the one public surface. Every other file stays shut out.
+  const ALLOWED = [
+    "network/test/v1-rounds.ts",
+    "network/v1-connection.test.ts",
+    "network/v1-connection.ts",
+    "network/v1-timeline.test.ts",
+    "network/v1-timeline.ts",
+    "network/v1-two-clients.test.ts",
+  ];
+
+  it("outside src/protocol only the spectator's v1 network layer imports it, by its index", () => {
     for (const file of walk(srcDir)) {
       if (file.startsWith(protocolDir + sep)) continue;
+      const allowed = ALLOWED.includes(relative(srcDir, file).split(sep).join("/"));
       for (const spec of specifiers(file)) {
-        expect(spec.startsWith("@/protocol")).toBe(false);
+        if (allowed && spec === "@/protocol") continue;
+        expect(spec.startsWith("@/protocol"), `${file}: ${spec}`).toBe(false);
         if (spec.startsWith("."))
           expect(resolve(dirname(file), spec).startsWith(protocolDir)).toBe(false);
       }

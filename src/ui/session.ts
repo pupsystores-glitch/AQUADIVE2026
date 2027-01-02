@@ -94,6 +94,7 @@ import {
 } from "@/engine";
 import { spectatorRuntime } from "@/ui/network-instance";
 import { DEFAULT_BET } from "@/game/constants";
+import type { HistoryEntry } from "@/game/types";
 import { SceneRenderer, type RenderState, type RenderTime } from "@/rendering/scene-renderer";
 import { createAudioHost, type AudioHost, type AudioHostOptions } from "@/ui/audio-host";
 import { audioDiagnostics } from "@/ui/audio-diagnostics-instance";
@@ -111,6 +112,7 @@ import {
   type SoundSettingsStorageResolver,
   type SoundSettingsStore,
 } from "@/ui/store/sound-settings-store";
+import { createStore, type ReadableStore } from "@/ui/store/store";
 import {
   createWalletStore,
   isPlaceableStake,
@@ -231,6 +233,11 @@ export interface GameSession {
   readonly engine: GameEngine;
   /** The settlement layer (§10): session-scoped, subscribed at construction. */
   readonly wallet: WalletStore;
+  /**
+   * P8-6 FIX1: the completed rounds the history strip shows, newest first. Local play and the v0
+   * spectator: the wallet's history. Protocol v1 spectator: the server's list and nothing else.
+   */
+  readonly history: ReadableStore<readonly HistoryEntry[]>;
   /** Win flashes + dev rejection diagnostics (§12): session-scoped, subscribed at construction. */
   readonly notifications: NotificationStore;
   /** The engine public-state mirror (§11): read-only; written only by the session (driver per-frame sync, plus one write on attach). */
@@ -268,6 +275,12 @@ export interface GameSession {
    * cancel. A throwing callback is logged and does not affect the frame.
    */
   whenFrameRendered(callback: () => void): () => void;
+  /**
+   * P8-6 phase 4: how long ago (s) the crash shown by the last frame happened, if the runtime knows
+   * the crash's own time (protocol v1 spectator). Null otherwise: always in local play, where the
+   * crash is seen as it happens.
+   */
+  crashElapsed(): number | null;
   /**
    * The single command edge for components (§8). placeBet is dropped unless
    * its slot is 0 or 1 and its amount is a valid stake (M1-D1/D2: whole
@@ -313,6 +326,25 @@ export interface SessionRuntime {
   attach(sink: EngineDriverSink): void;
   detach(): void;
   submit(command: EngineCommand): void;
+  /** The server's completed rounds, if the runtime receives them (protocol v1). */
+  readonly history?: ReadableStore<readonly PublishedResult[]> | null;
+}
+
+/** A completed round as the server published it; `multiplier` is the wire text. */
+export interface PublishedResult {
+  readonly outcome: "crash" | "jackpot";
+  readonly multiplier: string;
+}
+
+/** The server's completed rounds as the strip's entries. Subscribed for the session's lifetime. */
+function publishedHistory(
+  source: ReadableStore<readonly PublishedResult[]>,
+): ReadableStore<readonly HistoryEntry[]> {
+  const read = () =>
+    source.get().map((r) => ({ mult: Number(r.multiplier), crashed: r.outcome === "crash" }));
+  const store = createStore<readonly HistoryEntry[]>(read());
+  source.subscribe(() => store.set(read()));
+  return store;
 }
 
 /** The session deps that do not build an engine (renderer, stores, audio, diagnostics seams). */
@@ -351,6 +383,9 @@ function assembleSession(
             )
         : undefined,
   });
+  const history: ReadableStore<readonly HistoryEntry[]> = runtime.history
+    ? publishedHistory(runtime.history)
+    : { get: () => wallet.get().history, subscribe: wallet.subscribe };
   // Notifications subscribe second, also for the session's lifetime (V2):
   // flash triggers come from the wallet (after its snapshot is written);
   // the round-transition clears run after the wallet's per-round resets.
@@ -411,6 +446,8 @@ function assembleSession(
   engine.events.on("bettingOpened", () => forwardFx("reset"));
   // V7: resolved per attach, never here (SSR-safe construction).
   const resolveReducedMotion = deps.reducedMotion ?? browserReducedMotion;
+  // P8-6 phase 4: the last frame's crash clock, for the DOM's crash shake.
+  let crashElapsed: number | null = null;
   // LA1: one-shot callbacks after the next drawn frame.
   const frameWaiters: (() => void)[] = [];
   const notifyFrameWaiters = () => {
@@ -425,6 +462,7 @@ function assembleSession(
 
   return {
     wallet,
+    history,
     notifications,
     round: round.store,
     betInputs,
@@ -438,6 +476,7 @@ function assembleSession(
         if (i >= 0) frameWaiters.splice(i, 1);
       };
     },
+    crashElapsed: () => crashElapsed,
     submit: (command) => {
       if (!acceptsCommands) return;
       if (command.type === "placeBet") {
@@ -477,6 +516,7 @@ function assembleSession(
         frame: (state, time) => {
           audioRender = state;
           audioTime = time;
+          crashElapsed = state.chainSnap?.elapsed ?? null;
           const w = canvas.clientWidth;
           const h = canvas.clientHeight;
           const ratio = window.devicePixelRatio || 1;

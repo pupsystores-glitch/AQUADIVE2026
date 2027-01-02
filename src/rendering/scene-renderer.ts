@@ -118,8 +118,9 @@ export class SceneRenderer {
     const view = this.withChainSnap(presentState(state), time.animTime);
     // V1: stamp queued FX on this frame's animTime; the crash entry shares the break time.
     this.fx.update(time.animTime, view.chainSnap?.startedAt ?? null);
-    // V6 (F7): hand the layers the queue's own reset entry — no copy, no second clock.
-    this.fxFlags.reset = this.fx.active("reset");
+    // V6 (F7): hand the layers the queue's own reset entry — no copy, no second clock. P8-6: a
+    // caller-supplied time of the opening wins, as chainSnap does.
+    this.fxFlags.reset = view.reset !== undefined ? view.reset : this.fx.active("reset");
     this.camera.setViewport(w, h);
     this.camera.follow(view.worldY);
     this.camera.setPresentationOffset(presentationOffsetY(view.worldY, w, h));

@@ -2,12 +2,14 @@
 // runtime exists (src/ui/network-instance.ts); otherwise it renders nothing. Shows the connection
 // state, the server's round number, the Authority's full 64-hex round id, the rendered/server
 // ticks and the replica checks, so two windows can be compared. Text only; nothing from the wire
-// is ever rendered as HTML.
+// is ever rendered as HTML. With protocol v1 (P8-6) it also shows, apart from each other, what the
+// server published and what is drawn from it.
 //
 // A malformed spectator URL (DEV only, src/ui/network-instance.ts) renders a full-page blocking
 // configuration error instead; the local engine is not started (CanvasStage).
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import type { SpectatorStatus } from "@/network/spectator-runtime";
 import { spectatorConfigError, spectatorRuntime } from "@/ui/network-instance";
 
 const noopSubscribe = () => () => {};
@@ -45,11 +47,12 @@ export function DevNetworkBadge() {
       data-rendered-tick={r.renderedTick ?? ""}
       data-exact={String(r.exact)}
       data-divergences={r.divergences}
+      data-protocol={s.protocol}
       className="pointer-events-none absolute bottom-2 left-2 z-30 max-w-[calc(100%-1rem)] rounded-md bg-black/60 px-2 py-1 font-mono text-[10px] leading-tight text-white"
     >
       <div>
         <span className={live ? "text-emerald-300" : "text-amber-300"}>
-          ● SPECTATOR (loopback dev) · {s.connection}
+          ● SPECTATOR{s.server ? " v1 DRAFT" : ""} (loopback dev) · {s.connection}
         </span>{" "}
         · bets disabled
       </div>
@@ -58,6 +61,7 @@ export function DevNetworkBadge() {
         {r.exact ? "exact" : "approx"} · div {r.divergences} · chk {r.samplesChecked}
       </div>
       <div className="break-all opacity-80">id {r.roundId ?? "–"}</div>
+      {s.server && <V1Lines server={s.server} visual={s.visual} seaLife={r.seaLife} />}
       {s.counters.refused > 0 && (
         <div className="text-amber-300">
           refused {s.counters.refused} (last: {s.counters.lastRefusal}) · reconnects{" "}
@@ -65,6 +69,57 @@ export function DevNetworkBadge() {
         </div>
       )}
     </div>
+  );
+}
+
+type Server = NonNullable<SpectatorStatus["server"]>;
+type Result = NonNullable<Server["result"]>;
+
+const resultText = (r: Result) =>
+  r.outcome === "unknown"
+    ? `#${r.roundNumber} ending not received`
+    : `#${r.roundNumber} ${r.outcome} ${r.multiplier}× at tick ${r.tick}`;
+
+/** Protocol v1: the published state and the drawn one, never mixed. */
+function V1Lines({
+  server,
+  visual,
+  seaLife,
+}: {
+  server: Server;
+  visual: SpectatorStatus["visual"];
+  seaLife: SpectatorStatus["replica"]["seaLife"];
+}) {
+  const { phase, sample, result, previous } = server;
+  return (
+    <>
+      <div
+        data-testid="dev-network-server"
+        data-phase={phase}
+        data-round={server.roundNumber ?? ""}
+        data-round-id={server.roundId ?? ""}
+        data-sample={sample ? `${sample.tick}:${sample.multiplier}` : ""}
+        data-result={result ? resultText(result) : ""}
+        data-previous={previous ? resultText(previous) : ""}
+      >
+        server: {phase === "none" ? "waiting for round" : `#${server.roundNumber} ${phase}`}
+        {phase === "diving" && sample && ` · tick ${sample.tick} · ${sample.multiplier}×`}
+        {result && ` · ${resultText(result)}`} · boost/depth {server.boost}
+      </div>
+      {previous && <div>previous: {resultText(previous)}</div>}
+      <div data-testid="dev-network-visual">
+        drawn ({visual.exact ? "exact" : "approx"}): {visual.phase} · {visual.multiplier.toFixed(4)}
+        × · boost {visual.boost.toFixed(2)} · depth {Math.round(visual.depth)}
+      </div>
+      <div
+        data-testid="dev-network-sea-life"
+        data-decorative={seaLife?.decorative ?? ""}
+        data-pickups={seaLife?.pickups ?? ""}
+      >
+        sea life: decorative, from the round id (not the server&apos;s creatures)
+        {seaLife && ` · ${seaLife.decorative} · goldfish = boosts: ${seaLife.pickups}`}
+      </div>
+    </>
   );
 }
 

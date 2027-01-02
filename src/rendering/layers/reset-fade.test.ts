@@ -144,6 +144,42 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// ----- P8-6 phase 4: a caller that knows when betting opened -----
+
+describe("F7 with the opening's time supplied (RenderState.reset)", () => {
+  it("draws the queue's fade for the same elapsed time, from any first frame, and never replays it", () => {
+    const local = sceneRenderer();
+    local.r.trigger("reset");
+    for (let i = 0; i < FADE_FRAMES + 5; i++) {
+      const t = 5 + i * STEP;
+      const queued = local.frame(betting(), t);
+      // A renderer whose first frame ever is this one, also if its own queue says "just opened".
+      const joined = sceneRenderer();
+      joined.r.trigger("reset");
+      const supplied = joined.frame({ ...betting(), reset: { elapsed: i * STEP } }, t);
+      expect(fades(supplied)).toEqual(fades(queued));
+      expect(fades(supplied)).toHaveLength(i < FADE_FRAMES ? 1 : 0);
+    }
+  });
+
+  it("null (no opening yet) draws none; undefined leaves the queue in charge", () => {
+    const { r, frame } = sceneRenderer();
+    r.trigger("reset");
+    expect(fades(frame({ ...betting(), reset: null }, 1))).toEqual([]);
+    expect(fades(frame({ ...betting(), reset: undefined }, 1 + STEP))).toHaveLength(1);
+  });
+
+  it("reduced motion and the other phases draw none", () => {
+    const reset = { elapsed: 0.1 };
+    const reduced = sceneRenderer(390, 844, { reducedMotion: true, quality: "high" });
+    expect(fades(reduced.frame({ ...betting(), reset }, 1))).toEqual([]);
+    const { frame } = sceneRenderer();
+    for (const phase of ["diving", "crashed", "cashed", "bonus"] as const) {
+      expect(fades(frame(state(phase, 900, { reset }), 1))).toEqual([]);
+    }
+  });
+});
+
 // ----- 1. Envelope -----
 
 describe("F7 envelope", () => {
